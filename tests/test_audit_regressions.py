@@ -849,7 +849,9 @@ def test_audio_cap_split_preserves_silence_streak_for_next_barge_in() -> None:
         )
 
     for cap_ms, voiced_frames in ((15000, 463), (1000, 25)):
-        pipe = AudioGatePipeline(AudioSettings(max_utterance_ms=cap_ms), active=True)
+        pipe = AudioGatePipeline(
+            AudioSettings(max_utterance_ms=cap_ms, silence_release_frames=12), active=True
+        )
         events = (
             pipe.push_pcm16(_tone(voiced_frames))
             + pipe.push_pcm16(bytes(1024 * 12))

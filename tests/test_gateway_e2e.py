@@ -72,6 +72,139 @@ def test_gateway_audio_ws_emits_barge_in_and_transcript() -> None:
         assert ev2["type"] == "transcript.final"
         assert ev2["text"] == "停下"
         assert ev2["is_stop"] is True
+        assert ev2["reason"] == "flush"
+        assert ev2["chunk_truncated"] is False
+        assert ev2["chunk_index"] == 0
+
+
+def test_gateway_audio_ws_streams_partials_and_chunk_truncation_metadata() -> None:
+    cfg = replace(
+        AppSettings(),
+        audio=replace(AppSettings().audio, max_utterance_ms=1000, partial_interval_ms=400),
+    )
+    app = create_gateway_app(cfg, asr=MockASRBackend(["打开", "打开浏览器", "打开浏览器并搜索"]))
+    client = TestClient(app)
+
+    t = np.arange(int(16000 * 1.25), dtype=np.float32) / 16000.0
+    speech = (
+        np.clip(0.2 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0, -32768, 32767)
+        .astype(np.int16)
+        .tobytes()
+    )
+
+    with client.websocket_connect("/ws/audio") as ws:
+        ws.send_json({"type": "state", "active": False, "tts_active": False})
+        ws.send_bytes(speech)
+        ws.send_json({"type": "flush"})
+        received = [ws.receive_json() for _ in range(5)]
+
+    types = [m["type"] for m in received]
+    assert "speech_start" in types
+    assert "transcript.partial" in types
+    finals = [m for m in received if m["type"] == "transcript.final"]
+    assert len(finals) == 2
+    assert finals[0]["chunk_truncated"] is True
+    assert finals[0]["reason"] == "max_utterance"
+    assert finals[0]["chunk_index"] == 0
+    assert finals[1]["chunk_truncated"] is False
+    assert finals[1]["reason"] == "flush"
+    assert finals[1]["chunk_index"] == 1
+    assert finals[0]["utterance_id"] == finals[1]["utterance_id"]
+
+
+def test_gateway_audio_ws_isolates_timeout_oserror_sanitizes_errors_and_caps_partial_rate() -> None:
+    import httpx
+
+    from mysky.audio import ASRBackend
+
+    tone = (np.sin(2.0 * np.pi * 440.0 * np.arange(16000) / 16000.0) * 6000).astype("<i2").tobytes()
+
+    # 1) Partial TimeoutError/OSError degrades silently and final transcript still succeeds.
+    for exc_cls in (TimeoutError, OSError):
+
+        class _FlakyPartialASR(ASRBackend):
+            def __init__(self, err: type[Exception]) -> None:
+                self._err = err
+                self.calls = 0
+
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                self.calls += 1
+                if self.calls == 1:
+                    raise self._err("partial backend failed")
+                return "STOP"
+
+        asr = _FlakyPartialASR(exc_cls)
+        cfg = replace(AppSettings(), audio=replace(AppSettings().audio, partial_interval_ms=250))
+        with (
+            TestClient(create_gateway_app(cfg, asr=asr)) as client,
+            client.websocket_connect("/ws/audio") as ws,
+        ):
+            ws.send_bytes(tone[: 12 * 1024])
+            ws.send_json({"type": "flush"})
+            _ = ws.receive_json()
+            final = ws.receive_json()
+        assert asr.calls == 2
+        assert final["type"] == "transcript.final"
+        assert final["is_stop"] is True
+
+    # 2) Final ASR backend failure never crashes WS or leaks internal backend URLs.
+    class _LeakASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            raise httpx.ConnectError("failed http://internal-asr.invalid/v1")
+
+    with (
+        TestClient(create_gateway_app(AppSettings(), asr=_LeakASR())) as client,
+        client.websocket_connect("/ws/audio") as ws,
+    ):
+        ws.send_bytes(tone[: 12 * 1024])
+        _ = ws.receive_json()
+        ws.send_json({"type": "flush"})
+        err_msg = ws.receive_json()
+    assert err_msg["type"] == "transcript.error"
+    assert "internal-asr.invalid" not in err_msg["detail"]
+
+    # 3) Client partial_interval_ms=1 is clamped to floor so 1s audio cannot amplify into 30+ ASR calls.
+    class _CountASR(ASRBackend):
+        calls = 0
+
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            self.calls += 1
+            return f"p-{self.calls}"
+
+    counter = _CountASR()
+    with (
+        TestClient(create_gateway_app(AppSettings(), asr=counter)) as client,
+        client.websocket_connect("/ws/audio") as ws,
+    ):
+        ws.send_json({"type": "state", "active": False, "partial_interval_ms": 1})
+        ws.send_bytes(tone[: 32 * 1024])
+        ws.send_json({"type": "flush"})
+        for _ in range(20):
+            m = ws.receive_json()
+            if m["type"] == "transcript.final":
+                break
+    assert counter.calls <= 6
+
+    # 4) Active multi-chunk utterance with 1-char trailing chunk is NEVER silently dropped.
+    cfg_multi = replace(AppSettings(), audio=replace(AppSettings().audio, max_utterance_ms=1000))
+    asr_multi = MockASRBackend(["帮我打开浏览器", "吧"])
+    long_tone = (
+        (np.sin(2.0 * np.pi * 440.0 * np.arange(20000) / 16000.0) * 6000).astype("<i2").tobytes()
+    )
+    with (
+        TestClient(create_gateway_app(cfg_multi, asr=asr_multi)) as client,
+        client.websocket_connect("/ws/audio") as ws,
+    ):
+        ws.send_json({"type": "state", "active": True, "tts_active": False})
+        ws.send_bytes(long_tone)
+        ws.send_json({"type": "flush"})
+        evts = [ws.receive_json() for _ in range(3)]
+    finals_multi = [e for e in evts if e["type"] == "transcript.final"]
+    assert len(finals_multi) == 2
+    assert finals_multi[0]["chunk_truncated"] is True
+    assert finals_multi[1]["chunk_truncated"] is False
+    assert finals_multi[1]["text"] == "吧"
+    assert finals_multi[0]["utterance_id"] == finals_multi[1]["utterance_id"]
 
 
 @pytest.mark.asyncio

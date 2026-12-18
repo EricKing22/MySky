@@ -24,6 +24,7 @@ from ..audio import (
     is_stop_phrase,
     should_suppress_transcript,
 )
+from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from ..config import AppSettings
 from ..protocol import (
     PROTOCOL_VERSION,
@@ -524,6 +525,15 @@ def create_gateway_app(
                     ctrl = _parse_json_safe(pkt["text"])
                     if ctrl.get("type") == "state":
                         gate.active = bool(ctrl.get("active", False))
+                        if "tts_active" in ctrl:
+                            gate.tts_active = bool(ctrl.get("tts_active"))
+                        elif not gate.active:
+                            gate.tts_active = False
+                        raw_partial = ctrl.get("partial_interval_ms")
+                        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
+                            gate.partial_interval_ms = (
+                                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
+                            )
                     elif ctrl.get("type") == "flush":
                         for ev in gate.flush():
                             await _emit_audio_event(
@@ -564,12 +574,34 @@ async def _emit_audio_event(
         await ws.send_json(
             {
                 "type": ev.kind,
-                "utterance_id": ev.utterance_id,
                 "rms": round(ev.rms, 5),
                 "vad_prob": round(ev.vad_prob, 3),
                 "snr_ratio": round(ev.snr_ratio, 2),
+                "utterance_id": ev.utterance_id,
             }
         )
+        return
+    if ev.kind == "utterance_partial":
+        if asr is None or not ev.pcm16:
+            return
+        try:
+            partial_text = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
+        except WebSocketDisconnect:
+            raise
+        except Exception:
+            # Interim partial errors degrade silently without disrupting final transcription.
+            return
+        if partial_text:
+            await ws.send_json(
+                {
+                    "type": "transcript.partial",
+                    "text": partial_text,
+                    "bytes": len(ev.pcm16),
+                    "chunk_index": ev.chunk_index,
+                    "utterance_id": ev.utterance_id,
+                    "audio_incomplete": bool(getattr(ev, "damaged", False)),
+                }
+            )
         return
     if ev.kind == "utterance_end":
         transcript = ""
@@ -601,10 +633,10 @@ async def _emit_audio_event(
                 "text": transcript,
                 "is_stop": is_stop_phrase(transcript),
                 "bytes": len(ev.pcm16),
-                "utterance_id": ev.utterance_id,
+                "reason": ev.reason or "silence",
                 "chunk_index": ev.chunk_index,
                 "chunk_truncated": bool(ev.truncated),
-                "reason": ev.reason or "silence",
+                "utterance_id": ev.utterance_id,
                 "audio_incomplete": bool(getattr(ev, "damaged", False)),
             }
         )
