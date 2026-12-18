@@ -15,6 +15,29 @@ COORD_MAX = 1000
 SCROLL_DELTA_LIMIT = 20
 MODIFIER_KEYS: frozenset[str] = frozenset({"cmd", "ctrl", "alt", "shift"})
 
+# Closed set of wire-safe client rejection codes accepted in gateway session history.
+WIRE_REJECTION_CODES: frozenset[str] = frozenset(
+    {
+        "blocked:protected_foreground",
+        "blocked:unverified_foreground",
+        "blocked:window_id_unavailable",
+        "blocked:foreground_changed",
+        "blocked:foreground_title_changed",
+        "blocked:human_takeover",
+        "blocked:stale_sample",
+        "blocked:clipboard_changed",
+        "blocked:bounds_failed",
+        "blocked:prep_failed",
+        "blocked:guide_mode",
+        "blocked:loop_guard",
+        "blocked:invalid_hotkey",
+        "blocked:safety_policy",
+        "confirmation_required",
+        "user_denied",
+        "denied",
+    }
+)
+
 _KEY_ALIASES: dict[str, str] = {
     "command": "cmd",
     "meta": "cmd",
@@ -287,6 +310,12 @@ class DesktopAction:
             end_target = NormCoord.from_raw(data["end_x"], data["end_y"])
 
         text = str(data.get("text") or data.get("app") or data.get("url") or "").strip()
+        if "\x00" in text:
+            raise ProtocolError("Action 'text' must not contain NUL bytes")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ProtocolError("Action 'text' contains invalid UTF-8 surrogate") from exc
         if kind in {ActionKind.TYPE_TEXT, ActionKind.OPEN_APP} and not text:
             raise ProtocolError(f"Action '{kind.value}' requires non-empty 'text'")
 
@@ -400,3 +429,12 @@ class FrameRecord:
     jpeg_bytes: bytes
     digest: str
     window_title: str = ""
+    window_app: str = ""
+    window_owner: str = ""
+    window_id: str = ""
+    window_readable: bool = True
+    window_stable: bool = True
+    pre_window_title: str = ""
+    pre_window_app: str = ""
+    pre_window_owner: str = ""
+    pre_window_id: str = ""

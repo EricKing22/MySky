@@ -5,13 +5,13 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -27,6 +27,8 @@ from ..audio import (
 from ..config import AppSettings
 from ..protocol import (
     PROTOCOL_VERSION,
+    WIRE_REJECTION_CODES,
+    ActionKind,
     ActionProposal,
     FrameRecord,
     ProtocolError,
@@ -101,6 +103,63 @@ def _opt_strict_int(
     if min_value is not None and val < min_value:
         raise ProtocolError(f"Wire field '{key}' must be >= {min_value}, got {val}")
     return val
+
+
+_VALID_ACTION_KINDS: frozenset[str] = frozenset(kind.value for kind in ActionKind)
+_DISPATCH_EXIT_RC_RE = re.compile(r"^-?\d{1,6}$")
+_DISPATCH_EXC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+_SAFE_RECEIPT_DETAIL_RE = re.compile(
+    r"^(?:"
+    r"(?:x11|macos) (?:click|double_click|right_click|move) \(-?\d+, -?\d+\)"
+    r"|(?:x11|macos) drag \(-?\d+,-?\d+\)->\(-?\d+,-?\d+\)"
+    r"|(?:x11|macos) scroll dx=-?\d+ dy=-?\d+"
+    r"|(?:x11|macos) (?:type|paste|replace) \d+ chars"
+    r"|(?:x11|macos) hotkey [A-Za-z0-9_+.-]{1,48}"
+    r"|moved to \(-?\d+, -?\d+\)"
+    r"|(?:click|double_click|right_click) (?:hit '[A-Za-z0-9 _-]{1,32}' )?"
+    r"at \(-?\d+, -?\d+\)(?: \(no button hit\))?"
+    r"|dragged \(-?\d+, -?\d+\) -> \(-?\d+, -?\d+\)"
+    r"|scrolled dx=-?\d+ dy=-?\d+"
+    r"|(?:typed|replaced with) \d+ chars"
+    r"|hotkey [A-Za-z0-9_+.-]{1,48}"
+    r"|waited \d+ms"
+    r"|aborted before input"
+    r"|done|ask|noop|annotate|ok|blocked|failed"
+    r")$"
+)
+
+
+def _is_valid_dispatch_error_detail(detail: str) -> bool:
+    if detail.startswith("dispatch_timeout:"):
+        return detail[len("dispatch_timeout:") :] in _VALID_ACTION_KINDS
+    if detail.startswith("dispatch_exit_error:"):
+        parts = detail.split(":")
+        if len(parts) != 3 or not parts[2].startswith("rc="):
+            return False
+        return parts[1] in _VALID_ACTION_KINDS and bool(
+            _DISPATCH_EXIT_RC_RE.fullmatch(parts[2][3:])
+        )
+    if detail.startswith("dispatch_error:"):
+        parts = detail.split(":")
+        if len(parts) != 3:
+            return False
+        return parts[1] in _VALID_ACTION_KINDS and bool(_DISPATCH_EXC_NAME_RE.fullmatch(parts[2]))
+    return False
+
+
+def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool) -> str:
+    """Keep only bounded, allowlisted receipt details in session history (never raw argv/stderr)."""
+    detail = str(raw or "").strip()[:160]
+    if detail and (
+        detail in WIRE_REJECTION_CODES
+        or _is_valid_dispatch_error_detail(detail)
+        or _SAFE_RECEIPT_DETAIL_RE.fullmatch(detail)
+    ):
+        return detail
+    if ok:
+        return "ok"
+    return "blocked" if blocked else "failed"
 
 
 def _reset_session(
@@ -319,12 +378,16 @@ def create_gateway_app(
             return
 
         if mtype == "action.receipt":
+            ok_val = bool(msg.get("ok"))
+            blocked_val = bool(msg.get("blocked", False))
             session.history.append(
                 {
-                    "action_id": str(msg.get("action_id") or ""),
-                    "ok": bool(msg.get("ok")),
-                    "detail": str(msg.get("detail") or "")[:160],
-                    "blocked": bool(msg.get("blocked", False)),
+                    "action_id": str(msg.get("action_id") or "")[:64],
+                    "ok": ok_val,
+                    "detail": _sanitize_receipt_detail(
+                        msg.get("detail"), ok=ok_val, blocked=blocked_val
+                    ),
+                    "blocked": blocked_val,
                 }
             )
             return
@@ -467,7 +530,10 @@ def create_gateway_app(
                                 ws, ev, active_asr, gate.active, cfg.audio.sample_rate
                             )
                     elif ctrl.get("type") == "reset":
-                        gate.reset()
+                        gate.reset(
+                            mark_tail_damaged=True,
+                            force_damaged=bool(ctrl.get("speech_dropped", False)),
+                        )
                 elif pkt.get("bytes") is not None:
                     for ev in gate.push_pcm16(pkt["bytes"]):
                         await _emit_audio_event(
@@ -498,6 +564,7 @@ async def _emit_audio_event(
         await ws.send_json(
             {
                 "type": ev.kind,
+                "utterance_id": ev.utterance_id,
                 "rms": round(ev.rms, 5),
                 "vad_prob": round(ev.vad_prob, 3),
                 "snr_ratio": round(ev.snr_ratio, 2),
@@ -509,16 +576,24 @@ async def _emit_audio_event(
         if asr is not None and ev.pcm16:
             try:
                 transcript = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
-            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            except WebSocketDisconnect:
+                raise
+            except Exception as exc:
                 await ws.send_json(
                     {
                         "type": "transcript.error",
-                        "detail": f"ASR backend failed: {exc}",
+                        "detail": f"ASR backend failed ({type(exc).__name__})",
                         "bytes": len(ev.pcm16),
+                        "utterance_id": ev.utterance_id,
                     }
                 )
                 return
-        if transcript and should_suppress_transcript(transcript, active=active):
+        if (
+            transcript
+            and ev.chunk_index == 0
+            and not ev.truncated
+            and should_suppress_transcript(transcript, active=active)
+        ):
             return
         await ws.send_json(
             {
@@ -526,5 +601,10 @@ async def _emit_audio_event(
                 "text": transcript,
                 "is_stop": is_stop_phrase(transcript),
                 "bytes": len(ev.pcm16),
+                "utterance_id": ev.utterance_id,
+                "chunk_index": ev.chunk_index,
+                "chunk_truncated": bool(ev.truncated),
+                "reason": ev.reason or "silence",
+                "audio_incomplete": bool(getattr(ev, "damaged", False)),
             }
         )

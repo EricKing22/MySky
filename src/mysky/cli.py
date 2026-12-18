@@ -1,10 +1,13 @@
-"""Unified CLI entry point for MySky (`mysky gateway|run|demo|doctor`)."""
+"""Unified CLI entry point for MySky (`mysky gateway|run|ui|demo|doctor`)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import logging
+import os
+import re
 import sys
 from dataclasses import replace
 
@@ -12,10 +15,45 @@ import uvicorn
 
 from . import __version__
 from .client import MySkyController
-from .config import AppSettings
+from .config import AppSettings, same_gateway_origin
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
+from .ui_server import DEFAULT_UI_PORT, create_ui_app
+
+_LOG_QUERY_RE = re.compile(r"(/[^\s\"']*)\?[^\s\"']*")
+
+
+class _RedactUiLogsFilter(logging.Filter):
+    """Strip query strings and redact the UI session token from Uvicorn server logs."""
+
+    def __init__(self, secret_token: str) -> None:
+        super().__init__()
+        self._secret = secret_token
+
+    def _scrub(self, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = _LOG_QUERY_RE.sub(r"\1", value)
+        if self._secret and self._secret in cleaned:
+            cleaned = cleaned.replace(self._secret, "[REDACTED]")
+        return cleaned
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = str(self._scrub(record.msg))
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._scrub(a) for a in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {k: self._scrub(v) for k, v in record.args.items()}
+        return True
+
+
+def _install_ui_log_redaction(secret_token: str) -> _RedactUiLogsFilter:
+    flt = _RedactUiLogsFilter(secret_token)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).addFilter(flt)
+    return flt
 
 
 def _cli_confirm(action: DesktopAction, reason: str) -> bool:
@@ -58,6 +96,21 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gateway-url", default=None)
     run.add_argument("--mode", choices=["supervised", "guide", "autonomous"], default=None)
     run.add_argument(
+        "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
+    )
+
+    ui = sub.add_parser("ui", help="Start the local UI daemon for the MySky desktop capsule")
+    ui.add_argument(
+        "--host", default="127.0.0.1", help="Loopback bind host (127.0.0.1, localhost, or ::1)"
+    )
+    ui.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_UI_PORT,
+        help=f"Bind port (default: {DEFAULT_UI_PORT}; use 0 for ephemeral)",
+    )
+    ui.add_argument("--gateway-url", default=None, help="Target MySky gateway WebSocket URL")
+    ui.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
     )
 
@@ -137,9 +190,56 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(app, host=gw.host, port=gw.port)
         return 0
 
+    if args.command == "ui":
+        host = (args.host or "127.0.0.1").strip()
+        if host.lower() not in {"127.0.0.1", "localhost", "::1"}:
+            print(
+                f"Refusing to bind local UI daemon to non-loopback host {host!r}; "
+                "use 127.0.0.1, localhost, or ::1.",
+                file=sys.stderr,
+            )
+            return 2
+        target_gw = args.gateway_url or settings.gateway_url
+        gw_cfg = settings.gateway
+        if (
+            args.gateway_url
+            and gw_cfg.auth_token
+            and not same_gateway_origin(args.gateway_url, settings.gateway_url)
+        ):
+            gw_cfg = replace(gw_cfg, auth_token="")
+        cfg = replace(settings, gateway=gw_cfg, gateway_url=target_gw)
+        try:
+            app = create_ui_app(cfg, virtual_runtime=bool(args.virtual))
+        except ValueError as exc:
+            print(f"Invalid UI configuration: {exc}", file=sys.stderr)
+            return 2
+        if sys.stderr.isatty() and not os.environ.get("MYSKY_UI_TOKEN", "").strip():
+            # Expose per-process token ONLY on an interactive terminal for standalone browser launch.
+            print(
+                f"MySky UI token (pass via X-MySky-UI-Token or #token=...): "
+                f"{app.state.mysky_ui_token}",
+                file=sys.stderr,
+                flush=True,
+            )
+        config = uvicorn.Config(app, host=host, port=args.port, access_log=False)
+        log_filter = _install_ui_log_redaction(app.state.mysky_ui_token)
+        try:
+            uvicorn.Server(config).run()
+        finally:
+            for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+                logging.getLogger(name).removeFilter(log_filter)
+        return 0
+
     if args.command == "run":
         safety = replace(settings.safety, mode=args.mode or settings.safety.mode)
-        cfg = replace(settings, safety=safety)
+        gw_cfg = settings.gateway
+        if (
+            args.gateway_url
+            and gw_cfg.auth_token
+            and not same_gateway_origin(args.gateway_url, settings.gateway_url)
+        ):
+            gw_cfg = replace(gw_cfg, auth_token="")
+        cfg = replace(settings, gateway=gw_cfg, safety=safety)
         runtime = VirtualDesktopRuntime() if args.virtual else LocalDesktopRuntime()
         ctrl = MySkyController(runtime, cfg, confirm_callback=_cli_confirm)
         summary = asyncio.run(ctrl.run_goal(args.goal, gateway_url=args.gateway_url))

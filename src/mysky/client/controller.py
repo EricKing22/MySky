@@ -13,12 +13,19 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+from subprocess import (
+    CalledProcessError as _SubprocessCalledProcessError,
+)
+from subprocess import (
+    TimeoutExpired as _SubprocessTimeoutError,
+)
 from typing import Any
 
 import websockets
 
-from ..config import AppSettings
+from ..config import AppSettings, same_gateway_origin
 from ..protocol import (
+    READ_ONLY_ACTIONS,
     TERMINAL_ACTIONS,
     ActionKind,
     DesktopAction,
@@ -29,6 +36,7 @@ from ..protocol import (
     parse_strict_int,
 )
 from ..runtime import DesktopRuntime
+from ..runtime.base import DispatchAborted, WindowInfo
 from ..safety import SafetyGuard
 
 
@@ -112,13 +120,13 @@ class ScreenMonitor:
         self._last_emit_mono = 0.0
 
     def capture_now(self) -> FrameRecord:
-        now = time.monotonic()
         self._frame_seq += 1
         frame = self.runtime.capture_frame(
             self._frame_seq,
             max_width=self.max_width,
             quality=self.jpeg_quality,
         )
+        now = time.monotonic()
         self._last_digest = frame.digest
         self._last_capture_mono = now
         self._last_emit_mono = now
@@ -129,7 +137,6 @@ class ScreenMonitor:
         now = time.monotonic()
         if self._last_capture_mono > 0.0 and (now - self._last_capture_mono) < self.interval_s:
             return None
-        self._last_capture_mono = now
         force_emit = (now - self._last_emit_mono) >= self.heartbeat_s
         frame = self.runtime.capture_if_changed(
             self._frame_seq + 1,
@@ -138,10 +145,12 @@ class ScreenMonitor:
             max_width=self.max_width,
             quality=self.jpeg_quality,
         )
+        done_mono = time.monotonic()
+        self._last_capture_mono = done_mono
         if frame is not None:
             self._frame_seq = frame.frame_seq
             self._last_digest = frame.digest
-            self._last_emit_mono = now
+            self._last_emit_mono = done_mono
         return frame
 
     def time_until_next_poll(self) -> float:
@@ -160,10 +169,12 @@ class MySkyController:
         settings: AppSettings,
         *,
         confirm_callback: Callable[[DesktopAction, str], bool] | None = None,
+        on_step: Callable[[int, DesktopAction, ExecutionReceipt], None] | None = None,
     ) -> None:
         self.runtime = runtime
         self.settings = settings
         self._confirm_callback = confirm_callback
+        self._on_step = on_step
         self.guard = self._new_guard()
         self.monitor = self._new_monitor()
         self.revision = 0
@@ -244,18 +255,24 @@ class MySkyController:
                 if not task.done():
                     task.cancel()
 
-    async def _acquire_step_frame(self, step: int, active_rev: int) -> FrameRecord | None:
-        """Step 1 captures immediately; Step 2+ strictly respects `max_fps` and `poll_changed()`."""
+    async def _acquire_step_frame(
+        self, step: int, active_rev: int, *, force: bool = False
+    ) -> FrameRecord | None:
+        """Step 1 initial capture runs immediately; retries and Step 2+ strictly respect `max_fps`."""
         tok = _CURRENT_RUN_TOKEN.get()
         monitor = (tok.monitor if tok is not None else None) or self.monitor
-        if step == 1:
+        if step == 1 and not force:
             return await asyncio.to_thread(monitor.capture_now)
         while not self._is_cancelled(active_rev):
             wait_s = monitor.time_until_next_poll()
-            if wait_s > 0.0 and await self._sleep_or_cancel(wait_s):
-                return None
+            if wait_s > 0.0:
+                if await self._sleep_or_cancel(wait_s):
+                    return None
+                continue
             if self._is_cancelled(active_rev):
                 return None
+            if force:
+                return await asyncio.to_thread(monitor.capture_now)
             frame = await asyncio.to_thread(monitor.poll_changed)
             if frame is not None:
                 return frame
@@ -290,6 +307,40 @@ class MySkyController:
         await self._send_cancel_best_effort(ws, token.revision)
         return self._fail(goal, steps, token.revision, "cancelled", receipts)
 
+    @staticmethod
+    def _wire_rejection_code(reason: str, *, blocked: bool, denied: bool) -> str:
+        """Map local rejection text to a fixed wire-safe enum code (never leaks window titles)."""
+        low = reason.lower()
+        if denied:
+            return "confirmation_required" if "confirmation required" in low else "user_denied"
+        if "protected" in low:
+            return "blocked:protected_foreground"
+        if "unable to verify foreground window" in low:
+            return "blocked:unverified_foreground"
+        if "foreground window identity unavailable" in low:
+            return "blocked:window_id_unavailable"
+        if "foreground title changed" in low:
+            return "blocked:foreground_title_changed"
+        if "foreground window changed" in low:
+            return "blocked:foreground_changed"
+        if "takeover" in low or "pointer moved" in low:
+            return "blocked:human_takeover"
+        if "stale pre-dispatch" in low:
+            return "blocked:stale_sample"
+        if "clipboard" in low:
+            return "blocked:clipboard_changed"
+        if "display bounds" in low:
+            return "blocked:bounds_failed"
+        if "action preparation" in low:
+            return "blocked:prep_failed"
+        if "guide mode" in low:
+            return "blocked:guide_mode"
+        if "loop guard" in low:
+            return "blocked:loop_guard"
+        if "invalid hotkey" in low:
+            return "blocked:invalid_hotkey"
+        return "blocked:safety_policy" if blocked else "denied"
+
     async def _reject_action(
         self,
         ws: Any,
@@ -303,16 +354,48 @@ class MySkyController:
         denied: bool,
         receipts: list[ExecutionReceipt],
     ) -> ControllerRunSummary:
-        receipt = ExecutionReceipt(
+        local_receipt = ExecutionReceipt(
             action_id=action_id,
             ok=False,
             detail=reason,
             blocked=blocked,
             denied=denied,
         )
-        receipts.append(receipt)
-        await ws.send(json.dumps({"type": "action.receipt", **receipt.to_dict()}))
+        wire_receipt = ExecutionReceipt(
+            action_id=action_id,
+            ok=False,
+            detail=self._wire_rejection_code(reason, blocked=blocked, denied=denied),
+            blocked=blocked,
+            denied=denied,
+        )
+        receipts.append(local_receipt)
+        await ws.send(json.dumps({"type": "action.receipt", **wire_receipt.to_dict()}))
         return self._fail(goal, step, active_rev, reason, receipts)
+
+    async def _record_title_reobserve(
+        self,
+        ws: Any,
+        *,
+        action_id: str,
+        reason: str,
+        receipts: list[ExecutionReceipt],
+    ) -> None:
+        local_receipt = ExecutionReceipt(
+            action_id=action_id,
+            ok=False,
+            detail=reason,
+            blocked=True,
+            denied=False,
+        )
+        wire_receipt = ExecutionReceipt(
+            action_id=action_id,
+            ok=False,
+            detail="blocked:foreground_title_changed",
+            blocked=True,
+            denied=False,
+        )
+        receipts.append(local_receipt)
+        await ws.send(json.dumps({"type": "action.receipt", **wire_receipt.to_dict()}))
 
     @staticmethod
     def _expect_wire(
@@ -344,19 +427,104 @@ class MySkyController:
 
     _DISPATCH_SAMPLE_MAX_AGE_S = 0.25
     _DISPATCH_STALE_RETRIES = 2
+    _UNSTABLE_FRAME_RETRIES = 3
+    _TITLE_CHANGE_RETRIES = 2
+    _TITLE_CHANGED_PRE_DISPATCH = "blocked: foreground title changed during pre-dispatch check"
+
+    @staticmethod
+    def _window_is_protected(guard: SafetyGuard, fg: WindowInfo) -> str | None:
+        for candidate in (fg.app_name, fg.owner_name, fg.title):
+            if candidate and guard.is_protected_window(candidate):
+                return fg.title or fg.app_name or fg.owner_name
+        return None
+
+    @staticmethod
+    def _frame_window_violation(guard: SafetyGuard, frame: FrameRecord) -> str | None:
+        for candidate in (
+            frame.pre_window_app,
+            frame.pre_window_owner,
+            frame.pre_window_title,
+            frame.window_app,
+            frame.window_owner,
+            frame.window_title,
+        ):
+            if candidate and guard.is_protected_window(candidate):
+                return "blocked: protected foreground window"
+        if not frame.window_readable or not (
+            frame.window_id or frame.window_title or frame.window_app or frame.window_owner
+        ):
+            return "blocked: unable to verify foreground window"
+        return None
+
+    @staticmethod
+    def _matches_captured_window(live_fg: WindowInfo, frame: FrameRecord) -> bool:
+        return (
+            live_fg.window_id == frame.window_id
+            and live_fg.app_name == frame.window_app
+            and live_fg.owner_name == frame.window_owner
+            and live_fg.title == frame.window_title
+        )
+
+    @staticmethod
+    def _is_same_window_title_update(live_fg: WindowInfo, frame: FrameRecord) -> bool:
+        return bool(
+            frame.window_id
+            and live_fg.window_id == frame.window_id
+            and live_fg.app_name == frame.window_app
+            and live_fg.owner_name == frame.window_owner
+            and live_fg.title != frame.window_title
+        )
+
+    @classmethod
+    def _validate_live_window(
+        cls,
+        guard: SafetyGuard,
+        fg: WindowInfo,
+        *,
+        expected_window: WindowInfo | None = None,
+        require_window_id: bool = False,
+    ) -> str | None:
+        if cls._window_is_protected(guard, fg) is not None:
+            return "blocked: protected foreground window"
+        if not fg.readable or not (fg.window_id or fg.title or fg.app_name or fg.owner_name):
+            return "blocked: unable to verify foreground window"
+        if require_window_id and not fg.window_id:
+            return "blocked: foreground window identity unavailable"
+        if expected_window is not None and fg != expected_window:
+            if (
+                expected_window.window_id
+                and fg.window_id == expected_window.window_id
+                and fg.app_name == expected_window.app_name
+                and fg.owner_name == expected_window.owner_name
+            ):
+                return cls._TITLE_CHANGED_PRE_DISPATCH
+            return "blocked: foreground window changed during pre-dispatch check"
+        return None
+
+    @staticmethod
+    def _safe_error_code(exc: Exception) -> str:
+        if isinstance(exc, _SubprocessTimeoutError):
+            return "timeout"
+        if isinstance(exc, _SubprocessCalledProcessError):
+            return f"exit_{exc.returncode}"
+        return type(exc).__name__
 
     def _sample_live_invariants_sync(
         self,
         fallback_title: str,
         token: _RunToken,
+        *,
+        verify_prep: Callable[[], None] | None = None,
+        verify_prep_fast: Callable[[], None] | None = None,
+        expected_window: WindowInfo | None = None,
+        require_window_id: bool = False,
     ) -> tuple[_DispatchOutcome, str]:
-        """Verify live pointer and foreground window under a bounded freshness budget.
+        """Verify live pointer, foreground window identity, and optional staged prep under a cap.
 
-        Samples `pointer_before -> foreground_window -> pointer_after` so neither a slow
-        pointer query (stale window) nor a slow window query (stale pointer / human takeover
-        mid-query) can slip past pre-dispatch safety checks. If a clean sample exceeds the
-        freshness budget (e.g. cold macOS `osascript` startup), retries up to
-        `_DISPATCH_STALE_RETRIES` times before failing closed.
+        Samples `[verify_prep ->] pointer_before -> foreground_window -> pointer_after [->
+        verify_prep -> foreground_window_final -> pointer_final -> verify_prep_fast]` so neither a
+        slow pointer query, slow/unreadable window query, mid-check focus switch into a protected
+        or distinct window, nor clipboard tamper/human takeover can slip past pre-dispatch safety.
         """
         guard = token.guard or self.guard
         last_span_ms = 0.0
@@ -364,20 +532,46 @@ class MySkyController:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
 
+            if verify_prep is not None:
+                try:
+                    verify_prep()
+                except DispatchAborted as exc:
+                    outcome = (
+                        _DispatchOutcome.CANCELLED
+                        if exc.kind == "cancelled"
+                        else _DispatchOutcome.BLOCKED
+                    )
+                    return outcome, exc.reason
+                if token.is_cancelled():
+                    return _DispatchOutcome.CANCELLED, "cancelled"
+
             ptr_before = self.runtime.pointer_position()
             t_after_ptr1 = time.monotonic()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
 
-            win_title = self.runtime.foreground_window().title or fallback_title
+            fg = self.runtime.foreground_window()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
 
             ptr_after = self.runtime.pointer_position()
-            sample_span = time.monotonic() - t_after_ptr1
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
 
+            win_err = self._validate_live_window(
+                guard,
+                fg,
+                expected_window=expected_window,
+                require_window_id=require_window_id,
+            )
+            title_changed_err: str | None = None
+            if win_err == self._TITLE_CHANGED_PRE_DISPATCH:
+                title_changed_err = win_err
+                win_err = None
+            if win_err is not None:
+                return _DispatchOutcome.BLOCKED, win_err
+
+            win_title = fg.title or fg.app_name or fallback_title
             for sample_ptr in (ptr_before, ptr_after):
                 verdict = guard.check_live_dispatch_invariants(
                     window_title=win_title,
@@ -394,6 +588,81 @@ class MySkyController:
                         f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check",
                     )
 
+            if verify_prep is not None:
+                try:
+                    verify_prep()
+                except DispatchAborted as exc:
+                    outcome = (
+                        _DispatchOutcome.CANCELLED
+                        if exc.kind == "cancelled"
+                        else _DispatchOutcome.BLOCKED
+                    )
+                    return outcome, exc.reason
+                if token.is_cancelled():
+                    return _DispatchOutcome.CANCELLED, "cancelled"
+
+                fg_final = self.runtime.foreground_window()
+                if token.is_cancelled():
+                    return _DispatchOutcome.CANCELLED, "cancelled"
+                win_err_final = self._validate_live_window(
+                    guard,
+                    fg_final,
+                    expected_window=expected_window if expected_window is not None else fg,
+                    require_window_id=require_window_id,
+                )
+                if win_err_final == self._TITLE_CHANGED_PRE_DISPATCH:
+                    title_changed_err = win_err_final
+                    win_err_final = None
+                if win_err_final is not None:
+                    return _DispatchOutcome.BLOCKED, win_err_final
+                if fg_final != fg:
+                    if (
+                        fg.window_id
+                        and fg_final.window_id == fg.window_id
+                        and fg_final.app_name == fg.app_name
+                        and fg_final.owner_name == fg.owner_name
+                    ):
+                        title_changed_err = self._TITLE_CHANGED_PRE_DISPATCH
+                    else:
+                        return (
+                            _DispatchOutcome.BLOCKED,
+                            "blocked: foreground window changed during pre-dispatch check",
+                        )
+
+                ptr_final = self.runtime.pointer_position()
+                if token.is_cancelled():
+                    return _DispatchOutcome.CANCELLED, "cancelled"
+                if guard.detect_human_takeover(ptr_final):
+                    return (
+                        _DispatchOutcome.BLOCKED,
+                        "Human pointer takeover detected; yielding control",
+                    )
+                for ref_ptr in (ptr_before, ptr_after):
+                    if ref_ptr is not None and ptr_final is not None:
+                        drift_px = math.hypot(ptr_final[0] - ref_ptr[0], ptr_final[1] - ref_ptr[1])
+                        if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
+                            return (
+                                _DispatchOutcome.BLOCKED,
+                                f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check",
+                            )
+
+                if verify_prep_fast is not None:
+                    try:
+                        verify_prep_fast()
+                    except DispatchAborted as exc:
+                        outcome = (
+                            _DispatchOutcome.CANCELLED
+                            if exc.kind == "cancelled"
+                            else _DispatchOutcome.BLOCKED
+                        )
+                        return outcome, exc.reason
+                    if token.is_cancelled():
+                        return _DispatchOutcome.CANCELLED, "cancelled"
+
+            if title_changed_err is not None:
+                return _DispatchOutcome.BLOCKED, title_changed_err
+
+            sample_span = time.monotonic() - t_after_ptr1
             last_span_ms = sample_span * 1000.0
             if sample_span <= self._DISPATCH_SAMPLE_MAX_AGE_S:
                 return _DispatchOutcome.DISPATCHED, ""
@@ -409,33 +678,95 @@ class MySkyController:
         action_id: str,
         fallback_title: str,
         token: _RunToken,
+        *,
+        expected_window: WindowInfo | None = None,
     ) -> tuple[_DispatchOutcome, ExecutionReceipt | None, str]:
         """Resolve display geometry first, verify fresh live invariants & cancel, then dispatch."""
         guard = token.guard or self.guard
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, None, "cancelled"
 
-        # Resolve display bounds & target coordinates BEFORE final live safety checks so no
-        # blocking geometry query can execute between verification and the first OS input.
-        # Fail closed if coordinate-bearing actions cannot resolve valid display bounds.
+        is_mutating = action.kind not in READ_ONLY_ACTIONS
+        require_wid = is_mutating and self.runtime.requires_stable_window_id()
+        bound_window = expected_window if is_mutating else None
+
+        # Resolve display bounds & pre-stage blocking OS preparation (clipboard writes, etc.)
+        # BEFORE final live safety checks so no blocking query executes before first OS input.
         try:
             bounds = self.runtime.resolve_action_bounds(action)
         except Exception as exc:
-            return _DispatchOutcome.BLOCKED, None, f"blocked: display bounds query failed ({exc})"
+            return (
+                _DispatchOutcome.BLOCKED,
+                None,
+                f"blocked: display bounds query failed ({self._safe_error_code(exc)})",
+            )
+        try:
+            prep = self.runtime.prepare_action(action)
+        except Exception as exc:
+            return (
+                _DispatchOutcome.BLOCKED,
+                None,
+                f"blocked: action preparation failed ({self._safe_error_code(exc)})",
+            )
 
-        with self.runtime.pin_screen_bounds(bounds):
+        def _recheck_mid_dispatch(expected_moved_ptr: tuple[int, int] | None) -> None:
+            if token.is_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if expected_moved_ptr is not None:
+                guard.record_dispatched_pointer(expected_moved_ptr)
+            status, detail = self._sample_live_invariants_sync(
+                fallback_title,
+                token,
+                expected_window=bound_window,
+                require_window_id=require_wid,
+            )
+            if status is _DispatchOutcome.CANCELLED:
+                raise DispatchAborted("cancelled", detail)
+            if status is _DispatchOutcome.DISPATCHED:
+                return
+            if detail == self._TITLE_CHANGED_PRE_DISPATCH:
+                detail = "blocked: foreground window changed during pre-dispatch check"
+            raise DispatchAborted("blocked", detail)
+
+        pinned_prep: dict[str, Any] = dict(prep) if prep is not None else {}
+        pinned_prep["_recheck"] = _recheck_mid_dispatch
+        pinned_prep["_is_cancelled"] = token.is_cancelled
+
+        with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(pinned_prep):
             try:
                 expected_ptr = self.runtime.expected_pointer_after(action)
             except Exception:
                 expected_ptr = None
 
-            status, detail = self._sample_live_invariants_sync(fallback_title, token)
+            has_verify = self.runtime.has_action_prep_verification(pinned_prep)
+            verify_prep = (
+                (lambda: self.runtime.verify_action_prep(pinned_prep)) if has_verify else None
+            )
+            verify_prep_fast = (
+                (lambda: self.runtime.verify_action_prep_fast(pinned_prep)) if has_verify else None
+            )
+            status, detail = self._sample_live_invariants_sync(
+                fallback_title,
+                token,
+                verify_prep=verify_prep,
+                verify_prep_fast=verify_prep_fast,
+                expected_window=bound_window,
+                require_window_id=require_wid,
+            )
             if status is not _DispatchOutcome.DISPATCHED:
                 return status, None, detail
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
 
-            receipt = self.runtime.dispatch(action, action_id)
+            try:
+                receipt = self.runtime.dispatch(action, action_id)
+            except DispatchAborted as exc:
+                outcome = (
+                    _DispatchOutcome.CANCELLED
+                    if exc.kind == "cancelled"
+                    else _DispatchOutcome.BLOCKED
+                )
+                return outcome, None, exc.reason
 
         # Update only this run's isolated baseline using the deterministic dispatched target —
         # never blindly trust a post-dispatch readback that may already reflect human takeover.
@@ -477,7 +808,7 @@ class MySkyController:
         active_rev = token.revision
         url = gateway_url or self.settings.gateway_url
         headers: dict[str, str] = {}
-        if self.settings.gateway.auth_token:
+        if self.settings.gateway.auth_token and same_gateway_origin(url, self.settings.gateway_url):
             headers["Authorization"] = f"Bearer {self.settings.gateway.auth_token}"
 
         receipts: list[ExecutionReceipt] = []
@@ -489,7 +820,10 @@ class MySkyController:
                 return self._fail(goal, 0, active_rev, "cancelled", receipts)
             run_guard.record_dispatched_pointer(initial_ptr)
 
-            async with websockets.connect(url, additional_headers=headers) as ws:
+            ws_conn = websockets.connect(url, additional_headers=headers)
+            if hasattr(ws_conn, "process_redirect"):
+                ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+            async with ws_conn as ws:
                 try:
                     welcome = await self._recv_or_cancel(ws, token)
                     if welcome is None:
@@ -523,20 +857,51 @@ class MySkyController:
                             receipts,
                         )
 
+                    title_reobserve_count = 0
+                    force_reobserve = False
+                    reobserve_identity: tuple[str, str, str] | None = None
                     for step in range(1, self.settings.safety.max_steps + 1):
                         if token.is_cancelled():
                             return await self._cancel_summary(ws, goal, step - 1, token, receipts)
 
-                        frame = await self._acquire_step_frame(step, active_rev)
-                        if frame is None or token.is_cancelled():
-                            return await self._cancel_summary(ws, goal, step - 1, token, receipts)
-
-                        if run_guard.is_protected_window(frame.window_title):
+                        frame: FrameRecord | None = None
+                        for attempt in range(self._UNSTABLE_FRAME_RETRIES):
+                            cand = await self._acquire_step_frame(
+                                step, active_rev, force=(attempt > 0 or force_reobserve)
+                            )
+                            if cand is None or token.is_cancelled():
+                                return await self._cancel_summary(
+                                    ws, goal, step - 1, token, receipts
+                                )
+                            frame_err = self._frame_window_violation(run_guard, cand)
+                            if frame_err is not None:
+                                return self._fail(goal, step - 1, active_rev, frame_err, receipts)
+                            if reobserve_identity is not None:
+                                pre_id = (
+                                    cand.pre_window_id,
+                                    cand.pre_window_app,
+                                    cand.pre_window_owner,
+                                )
+                                post_id = (cand.window_id, cand.window_app, cand.window_owner)
+                                if pre_id != reobserve_identity or post_id != reobserve_identity:
+                                    return self._fail(
+                                        goal,
+                                        step - 1,
+                                        active_rev,
+                                        "blocked: foreground window changed during re-observation",
+                                        receipts,
+                                    )
+                            if cand.window_stable:
+                                frame = cand
+                                break
+                        force_reobserve = False
+                        reobserve_identity = None
+                        if frame is None:
                             return self._fail(
                                 goal,
                                 step - 1,
                                 active_rev,
-                                f"blocked: protected foreground window '{frame.window_title}'",
+                                "blocked: foreground window changed during screenshot capture",
                                 receipts,
                             )
 
@@ -598,9 +963,60 @@ class MySkyController:
 
                         # Evaluate safety invariants & optional confirmation callback off the event loop.
                         live_ptr = await asyncio.to_thread(self.runtime.pointer_position)
-                        live_title = (
-                            await asyncio.to_thread(self.runtime.foreground_window)
-                        ).title or frame.window_title
+                        live_fg = await asyncio.to_thread(self.runtime.foreground_window)
+                        if token.is_cancelled():
+                            return await self._cancel_summary(ws, goal, step - 1, token, receipts)
+
+                        is_mutating = action.kind not in READ_ONLY_ACTIONS
+                        require_wid = is_mutating and self.runtime.requires_stable_window_id()
+                        live_err = self._validate_live_window(
+                            run_guard, live_fg, require_window_id=require_wid
+                        )
+                        if live_err is None and run_guard.detect_human_takeover(live_ptr):
+                            live_err = "Human pointer takeover detected; yielding control"
+                        if (
+                            live_err is None
+                            and is_mutating
+                            and not self._matches_captured_window(live_fg, frame)
+                        ):
+                            if (
+                                self.settings.safety.mode != "guide"
+                                and self._is_same_window_title_update(live_fg, frame)
+                                and title_reobserve_count < self._TITLE_CHANGE_RETRIES
+                            ):
+                                title_reobserve_count += 1
+                                force_reobserve = True
+                                reobserve_identity = (
+                                    frame.window_id,
+                                    frame.window_app,
+                                    frame.window_owner,
+                                )
+                                await self._record_title_reobserve(
+                                    ws,
+                                    action_id=action_id,
+                                    reason=(
+                                        "blocked: foreground title changed since screenshot "
+                                        "capture; re-observing"
+                                    ),
+                                    receipts=receipts,
+                                )
+                                continue
+                            live_err = "blocked: foreground window changed since screenshot capture"
+                        if live_err is not None:
+                            return await self._reject_action(
+                                ws,
+                                goal=goal,
+                                step=step,
+                                active_rev=active_rev,
+                                action_id=action_id,
+                                reason=live_err,
+                                blocked=True,
+                                denied=False,
+                                receipts=receipts,
+                            )
+
+                        live_title = live_fg.title or live_fg.app_name or frame.window_title
+                        loop_snapshot = run_guard.snapshot_loop_state()
                         verdict = await asyncio.to_thread(
                             run_guard.check_action,
                             action,
@@ -632,7 +1048,7 @@ class MySkyController:
                                     ws, goal, step - 1, token, receipts
                                 )
                             post_status, post_detail = await asyncio.to_thread(
-                                self._sample_live_invariants_sync, frame.window_title, token
+                                self._sample_live_invariants_sync, live_title, token
                             )
                             if post_status is _DispatchOutcome.CANCELLED:
                                 return await self._cancel_summary(
@@ -661,14 +1077,37 @@ class MySkyController:
                                 self._safe_dispatch_sync,
                                 action,
                                 action_id,
-                                frame.window_title,
+                                live_title,
                                 token,
+                                expected_window=live_fg if is_mutating else None,
                             )
                             if outcome is _DispatchOutcome.CANCELLED:
                                 return await self._cancel_summary(
                                     ws, goal, step - 1, token, receipts
                                 )
                             if outcome is _DispatchOutcome.BLOCKED:
+                                if (
+                                    detail == self._TITLE_CHANGED_PRE_DISPATCH
+                                    and title_reobserve_count < self._TITLE_CHANGE_RETRIES
+                                ):
+                                    run_guard.restore_loop_state(loop_snapshot)
+                                    title_reobserve_count += 1
+                                    force_reobserve = True
+                                    reobserve_identity = (
+                                        frame.window_id,
+                                        frame.window_app,
+                                        frame.window_owner,
+                                    )
+                                    await self._record_title_reobserve(
+                                        ws,
+                                        action_id=action_id,
+                                        reason=(
+                                            "blocked: foreground title changed during pre-dispatch "
+                                            "check; re-observing"
+                                        ),
+                                        receipts=receipts,
+                                    )
+                                    continue
                                 return await self._reject_action(
                                     ws,
                                     goal=goal,
@@ -684,7 +1123,11 @@ class MySkyController:
                             receipt = maybe_receipt
                             post_takeover = detail
 
+                        title_reobserve_count = 0
                         receipts.append(receipt)
+                        if self._on_step is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_step(step, action, receipt)
                         await ws.send(json.dumps({"type": "action.receipt", **receipt.to_dict()}))
                         if post_takeover:
                             return self._fail(goal, step, active_rev, post_takeover, receipts)

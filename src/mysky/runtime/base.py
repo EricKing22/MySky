@@ -9,6 +9,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any, Literal
 
 from PIL import Image
 
@@ -21,8 +22,19 @@ from ..protocol import (
     now_ms,
 )
 
-# Module-level thread-local store eliminates lazy per-instance TLS init races across worker threads.
+# Module-level thread-local stores eliminate lazy per-instance TLS init races across worker threads.
 _PINNED_BOUNDS_TLS = threading.local()
+_PINNED_PREP_TLS = threading.local()
+
+
+class DispatchAborted(RuntimeError):
+    """Raised mid-dispatch when a post-step safety, cancel, takeover, or clipboard check aborts."""
+
+    def __init__(self, kind: Literal["cancelled", "blocked"], reason: str) -> None:
+        super().__init__(reason)
+        self.kind = kind
+        self.reason = reason
+
 
 _POINTER_TARGET_ACTIONS = frozenset(
     {
@@ -47,6 +59,9 @@ def _pointer_coord(action: DesktopAction) -> NormCoord | None:
 class WindowInfo:
     title: str = ""
     app_name: str = ""
+    window_id: str = ""
+    readable: bool = True
+    owner_name: str = ""
 
 
 def compute_frame_digest(image: Image.Image) -> str:
@@ -138,6 +153,74 @@ class DesktopRuntime(ABC):
             raise ValueError(f"Invalid display bounds ({ox}, {oy}, {width}, {height})")
         return (ox, oy, width, height)
 
+    def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
+        """Perform non-input preparation (e.g. clipboard staging) BEFORE the final live
+        safety & cancellation check so no blocking subprocess runs between verification
+        and the first OS input event.
+        """
+        _ = action
+        return None
+
+    def release_action_prep(self, prep: dict[str, Any] | None) -> None:
+        """Release any process-wide resource lease acquired during `prepare_action()`."""
+        _ = prep
+
+    def has_action_prep_verification(self, prep: dict[str, Any] | None) -> bool:
+        """Return True when `verify_action_prep(prep)` performs live external state verification."""
+        _ = prep
+        return False
+
+    def verify_action_prep(self, prep: dict[str, Any] | None) -> None:
+        """Verify staged external state (e.g. shared clipboard) is still owned and unmodified."""
+        _ = prep
+
+    def verify_action_prep_fast(self, prep: dict[str, Any] | None) -> None:
+        """Non-blocking final check of staged state ownership, cancel status, and in-process version."""
+        _ = prep
+
+    def requires_stable_window_id(self) -> bool:
+        """Return True when mutating actions require a verifiable OS-level window identifier."""
+        return False
+
+    def _get_pinned_prep(self) -> dict[str, Any] | None:
+        mapping: dict[int, dict[str, Any]] | None = getattr(_PINNED_PREP_TLS, "by_runtime", None)
+        return mapping.get(id(self)) if mapping is not None else None
+
+    def _is_dispatch_cancelled(self) -> bool:
+        prep = self._get_pinned_prep()
+        check = prep.get("_is_cancelled") if prep is not None else None
+        return bool(check()) if callable(check) else False
+
+    def _recheck_before_input(self, expected_pointer: tuple[int, int] | None = None) -> None:
+        """Re-run controller cancel/focus/takeover check before a subsequent OS input phase."""
+        prep = self._get_pinned_prep()
+        recheck = prep.get("_recheck") if prep is not None else None
+        if callable(recheck):
+            recheck(expected_pointer)
+
+    @contextlib.contextmanager
+    def pin_action_prep(self, prep: dict[str, Any] | None) -> Iterator[None]:
+        """Pin pre-dispatch preparation results on the current thread across `dispatch()`."""
+        if prep is None:
+            yield
+            return
+        mapping: dict[int, dict[str, Any]] | None = getattr(_PINNED_PREP_TLS, "by_runtime", None)
+        if mapping is None:
+            mapping = {}
+            _PINNED_PREP_TLS.by_runtime = mapping
+        key = id(self)
+        had_prev = key in mapping
+        prev = mapping.get(key)
+        mapping[key] = prep
+        try:
+            yield
+        finally:
+            if had_prev and prev is not None:
+                mapping[key] = prev
+            else:
+                mapping.pop(key, None)
+            self.release_action_prep(prep)
+
     def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
         coord = _pointer_coord(action)
@@ -174,8 +257,9 @@ class DesktopRuntime(ABC):
         max_width: int = 1280,
         quality: int = 80,
     ) -> FrameRecord:
+        win_before = self.foreground_window()
         img = self.capture_image()
-        win = self.foreground_window()
+        win_after = self.foreground_window()
         jpeg_bytes, digest = encode_frame_jpeg(img, max_width=max_width, quality=quality)
         return FrameRecord(
             frame_seq=frame_seq,
@@ -184,7 +268,16 @@ class DesktopRuntime(ABC):
             height=img.height,
             jpeg_bytes=jpeg_bytes,
             digest=digest,
-            window_title=win.title,
+            window_title=win_after.title,
+            window_app=win_after.app_name,
+            window_owner=win_after.owner_name,
+            window_id=win_after.window_id,
+            window_readable=bool(win_before.readable and win_after.readable),
+            window_stable=bool(win_before == win_after),
+            pre_window_title=win_before.title,
+            pre_window_app=win_before.app_name,
+            pre_window_owner=win_before.owner_name,
+            pre_window_id=win_before.window_id,
         )
 
     def capture_if_changed(
@@ -197,11 +290,12 @@ class DesktopRuntime(ABC):
         quality: int = 80,
     ) -> FrameRecord | None:
         """Capture and hash first; skip JPEG encoding when the screen is unchanged."""
+        win_before = self.foreground_window()
         img = self.capture_image()
         digest = compute_frame_digest(img)
         if not force and digest == last_digest:
             return None
-        win = self.foreground_window()
+        win_after = self.foreground_window()
         jpeg_bytes, _ = encode_frame_jpeg(img, max_width=max_width, quality=quality, digest=digest)
         return FrameRecord(
             frame_seq=frame_seq,
@@ -210,5 +304,14 @@ class DesktopRuntime(ABC):
             height=img.height,
             jpeg_bytes=jpeg_bytes,
             digest=digest,
-            window_title=win.title,
+            window_title=win_after.title,
+            window_app=win_after.app_name,
+            window_owner=win_after.owner_name,
+            window_id=win_after.window_id,
+            window_readable=bool(win_before.readable and win_after.readable),
+            window_stable=bool(win_before == win_after),
+            pre_window_title=win_before.title,
+            pre_window_app=win_before.app_name,
+            pre_window_owner=win_before.owner_name,
+            pre_window_id=win_before.window_id,
         )

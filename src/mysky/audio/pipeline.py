@@ -131,6 +131,11 @@ class AudioEvent:
     vad_prob: float = 0.0
     snr_ratio: float = 0.0
     frame_index: int = 0
+    utterance_id: int = 0
+    chunk_index: int = 0
+    truncated: bool = False
+    reason: str = ""
+    damaged: bool = False
 
 
 @dataclass
@@ -151,6 +156,12 @@ class AudioGatePipeline:
         self._silence_streak: int = 0
         self._in_speech: bool = False
         self._frame_index: int = 0
+        self._utterance_id: int = 0
+        self._utterance_chunk_index: int = 0
+        self._emitted_chunk_in_utterance: bool = False
+        self._tail_damaged: bool = False
+        self._post_reset_silence: int = 0
+        self._utterance_damaged: bool = False
         self._pending_pcm = bytearray()
         self._onset_frames: list[bytes] = []
         self._raw_buffer = bytearray()
@@ -160,11 +171,21 @@ class AudioGatePipeline:
         )
         self._max_utterance_bytes = max(2, raw_cap - (raw_cap % 2))
 
-    def reset(self) -> None:
+    def reset(self, *, mark_tail_damaged: bool = False, force_damaged: bool = False) -> None:
+        was_speaking = self._in_speech or self._speech_streak > 0 or bool(self._raw_buffer)
         self._hpf.reset()
         self._speech_streak = 0
         self._silence_streak = 0
         self._in_speech = False
+        self._utterance_chunk_index = 0
+        self._emitted_chunk_in_utterance = False
+        self._utterance_damaged = False
+        self._tail_damaged = (
+            bool(self._tail_damaged or force_damaged or was_speaking)
+            if mark_tail_damaged
+            else bool(force_damaged)
+        )
+        self._post_reset_silence = 0
         self._pending_pcm.clear()
         self._onset_frames.clear()
         self._raw_buffer.clear()
@@ -192,7 +213,12 @@ class AudioGatePipeline:
         rms: float = 0.0,
         vad_prob: float = 0.0,
         snr_ratio: float = 0.0,
+        truncated: bool = False,
+        reason: str = "silence",
     ) -> AudioEvent:
+        idx = self._utterance_chunk_index
+        self._utterance_chunk_index += 1
+        self._emitted_chunk_in_utterance = True
         return AudioEvent(
             kind="utterance_end",
             pcm16=pcm16,
@@ -200,6 +226,11 @@ class AudioGatePipeline:
             vad_prob=vad_prob,
             snr_ratio=snr_ratio,
             frame_index=self._frame_index,
+            utterance_id=self._utterance_id,
+            chunk_index=idx,
+            truncated=truncated,
+            reason=reason,
+            damaged=self._utterance_damaged,
         )
 
     def _append_bounded_pcm(
@@ -230,7 +261,12 @@ class AudioGatePipeline:
                 self._raw_buffer.clear()
                 events.append(
                     self._utterance_end_event(
-                        payload, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio
+                        payload,
+                        rms=rms,
+                        vad_prob=vad_prob,
+                        snr_ratio=snr_ratio,
+                        truncated=True,
+                        reason="max_utterance",
                     )
                 )
         return events
@@ -249,11 +285,18 @@ class AudioGatePipeline:
             hpf_tail = self._hpf.process(tail_samples)
             tail_pcm = np.clip(hpf_tail * 32767.0, -32768, 32767).astype(np.int16).tobytes()
             events.extend(self._append_bounded_pcm(tail_pcm))
-        if self._in_speech and self._raw_buffer:
-            events.append(self._utterance_end_event(bytes(self._raw_buffer)))
+        if self._in_speech and (self._raw_buffer or self._emitted_chunk_in_utterance):
+            events.append(
+                self._utterance_end_event(bytes(self._raw_buffer), truncated=False, reason="flush")
+            )
         self._in_speech = False
         self._speech_streak = 0
         self._silence_streak = 0
+        self._utterance_chunk_index = 0
+        self._emitted_chunk_in_utterance = False
+        self._utterance_damaged = False
+        self._tail_damaged = False
+        self._post_reset_silence = 0
         self._pending_pcm.clear()
         self._onset_frames.clear()
         self._raw_buffer.clear()
@@ -263,14 +306,29 @@ class AudioGatePipeline:
         self, *, rms: float, vad_prob: float, snr_ratio: float
     ) -> list[AudioEvent]:
         payload = bytes(self._raw_buffer)
+        had_chunk = self._emitted_chunk_in_utterance
         self._in_speech = False
         self._speech_streak = 0
         self._silence_streak = 0
         self._onset_frames.clear()
         self._raw_buffer.clear()
-        if not payload:
+        if not payload and not had_chunk:
+            self._utterance_chunk_index = 0
+            self._emitted_chunk_in_utterance = False
+            self._utterance_damaged = False
             return []
-        return [self._utterance_end_event(payload, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio)]
+        ev = self._utterance_end_event(
+            payload,
+            rms=rms,
+            vad_prob=vad_prob,
+            snr_ratio=snr_ratio,
+            truncated=False,
+            reason="silence",
+        )
+        self._utterance_chunk_index = 0
+        self._emitted_chunk_in_utterance = False
+        self._utterance_damaged = False
+        return [ev]
 
     def _process_frame(self, chunk: np.ndarray) -> list[AudioEvent]:
         self._frame_index += 1
@@ -312,11 +370,17 @@ class AudioGatePipeline:
 
         if is_voiced:
             self._silence_streak = 0
+            self._post_reset_silence = 0
             self._speech_streak += 1
             if not self._in_speech:
                 self._onset_frames.append(hpf_pcm)
                 if self._speech_streak >= required_onset:
                     self._in_speech = True
+                    self._utterance_id += 1
+                    self._utterance_chunk_index = 0
+                    self._emitted_chunk_in_utterance = False
+                    self._utterance_damaged = self._tail_damaged
+                    self._tail_damaged = False
                     events.append(
                         AudioEvent(
                             kind="barge_in" if self.active else "speech_start",
@@ -324,6 +388,8 @@ class AudioGatePipeline:
                             vad_prob=vad_prob,
                             snr_ratio=snr_ratio,
                             frame_index=self._frame_index,
+                            utterance_id=self._utterance_id,
+                            damaged=self._utterance_damaged,
                         )
                     )
                     preroll = b"".join(self._onset_frames)
@@ -353,4 +419,9 @@ class AudioGatePipeline:
                     events.extend(
                         self._release_utterance(rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio)
                     )
+            elif self._tail_damaged:
+                self._post_reset_silence += 1
+                if self._post_reset_silence >= max(3, self.settings.onset_frames_idle):
+                    self._tail_damaged = False
+                    self._post_reset_silence = 0
         return events

@@ -1,0 +1,1018 @@
+"""Comprehensive tests for MySky local UI daemon security, lifecycle, confirmations, and audio relay."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pathlib
+import stat
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from mysky.audio import MockASRBackend
+from mysky.config import AppSettings
+from mysky.gateway import create_gateway_app
+from mysky.protocol import ActionKind, DesktopAction, NormCoord
+from mysky.providers import ScriptedPlanner
+from mysky.runtime import VirtualDesktopRuntime
+from mysky.ui_server import (
+    UI_TOKEN_HEADER,
+    WS_SUBPROTOCOL,
+    WS_TICKET_PREFIX,
+    UiSettings,
+    UiSettingsPatch,
+    UiSettingsStore,
+    _PendingConfirm,
+    create_ui_app,
+    derive_gateway_audio_ws,
+    derive_gateway_http_health,
+    parse_gateway_url,
+)
+
+
+def _auth_headers(app: Any, extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {UI_TOKEN_HEADER: app.state.mysky_ui_token}
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def test_gateway_url_derivation_and_validation() -> None:
+    assert (
+        derive_gateway_http_health("ws://127.0.0.1:8000/ws/session")
+        == "http://127.0.0.1:8000/healthz"
+    )
+    assert (
+        derive_gateway_audio_ws("ws://127.0.0.1:8000/ws/session") == "ws://127.0.0.1:8000/ws/audio"
+    )
+    assert (
+        derive_gateway_http_health("wss://gpu.example.com/proxy/ws/session")
+        == "https://gpu.example.com/proxy/healthz"
+    )
+    assert (
+        derive_gateway_audio_ws("wss://gpu.example.com/proxy/ws/session")
+        == "wss://gpu.example.com/proxy/ws/audio"
+    )
+    with pytest.raises(ValueError, match="embedded credentials"):
+        parse_gateway_url("wss://user:pass@gpu.example.com/ws/session")
+    with pytest.raises(ValueError, match="credential parameters"):
+        parse_gateway_url("wss://gpu.example.com/ws/session?token=secret123")
+    with pytest.raises(ValueError, match="credential parameters"):
+        parse_gateway_url("wss://gpu.example.com/ws/session?api_key=abc")
+    with pytest.raises(ValueError, match="credential parameters"):
+        parse_gateway_url("wss://gpu.example.com/ws/session?api-key=abc")
+    with pytest.raises(ValueError, match="Unsupported gateway URL scheme"):
+        parse_gateway_url("file:///etc/passwd")
+
+
+def test_empty_explicit_ui_token_rejected(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path, ui_token="")
+    with pytest.raises(ValueError, match="non-empty"):
+        create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path, ui_token="   ")
+
+
+def test_ui_security_boundary_blocks_unauthenticated_and_cross_origin(
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg = replace(
+        AppSettings(),
+        gateway=replace(AppSettings().gateway, auth_token="secret-gw-token"),
+    )
+    app = create_ui_app(cfg, virtual_runtime=True, state_dir=tmp_path / "sec_state")
+    with TestClient(app) as client:
+        # Missing UI token is rejected with 401 on all /api/* endpoints.
+        assert client.get("/api/health").status_code == 401
+        assert client.get("/api/settings").status_code == 401
+        assert client.post("/api/stop").status_code == 401
+
+        # Untrusted cross-origin requests are rejected with 403 and emit NO CORS wildcard header.
+        evil_hdr = {"Origin": "https://evil.invalid", UI_TOKEN_HEADER: app.state.mysky_ui_token}
+        r_evil = client.get("/api/settings", headers=evil_hdr)
+        assert r_evil.status_code == 403
+        assert r_evil.headers.get("access-control-allow-origin") is None
+
+        # Non-loopback Host header (DNS rebinding) is rejected with 403.
+        r_host = client.get(
+            "/api/settings",
+            headers={"Host": "evil.invalid", UI_TOKEN_HEADER: app.state.mysky_ui_token},
+        )
+        assert r_host.status_code == 403
+
+        # Same-host HTTPS Origin against HTTP loopback daemon is rejected with 403.
+        r_scheme = client.get(
+            "/api/settings",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "https://127.0.0.1:8000",
+                UI_TOKEN_HEADER: app.state.mysky_ui_token,
+            },
+        )
+        assert r_scheme.status_code == 403
+
+        # Unauthenticated, query-token, or untrusted-origin WebSocket handshakes fail before accept.
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/hud"):
+            pass
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(f"/ws/hud?token={app.state.mysky_ui_token}"),
+        ):
+            pass
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/ws/hud",
+                headers={
+                    "Origin": "https://evil.invalid",
+                    UI_TOKEN_HEADER: app.state.mysky_ui_token,
+                },
+            ),
+        ):
+            pass
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/hud-audio"):
+            pass
+
+        # Single-use, scope-bound WS ticket works once for its own scope and rejects reuse/wrong scope.
+        t_wrong = client.post("/api/ws-ticket", headers=_auth_headers(app), json={"scope": "hud"})
+        assert t_wrong.status_code == 200
+        wrong_ticket = t_wrong.json()["ticket"]
+        # Wrong scope fails and invalidates the single-use ticket
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/ws/hud-audio",
+                subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{wrong_ticket}"],
+            ),
+        ):
+            pass
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/ws/hud",
+                subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{wrong_ticket}"],
+            ),
+        ):
+            pass
+
+        t_resp = client.post("/api/ws-ticket", headers=_auth_headers(app), json={"scope": "hud"})
+        assert t_resp.status_code == 200
+        hud_ticket = t_resp.json()["ticket"]
+        # Right scope succeeds once
+        with client.websocket_connect(
+            "/ws/hud",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{hud_ticket}"],
+        ) as ws_ok:
+            assert ws_ok.receive_json()["type"] == "snapshot"
+        # Reuse fails
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/ws/hud",
+                subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{hud_ticket}"],
+            ),
+        ):
+            pass
+
+        # Authenticated same-origin requests succeed and never leak tokens.
+        ok = client.get("/api/settings", headers=_auth_headers(app))
+        assert ok.status_code == 200
+        assert "secret-gw-token" not in ok.text
+        assert ok.headers.get("access-control-allow-origin") is None
+        health = client.get("/api/health", headers=_auth_headers(app))
+        assert health.status_code == 200
+        assert health.json()["service"] == "mysky-ui"
+        assert health.json()["runtime"] == "virtual"
+
+
+def test_settings_persistence_permissions_origin_token_isolation_and_cross_instance_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    old_umask = os.umask(0o022)
+    try:
+        state_dir = tmp_path / "state"
+        env_token = "env-default-bearer-token"
+        cfg = replace(
+            AppSettings(),
+            gateway=replace(AppSettings().gateway, auth_token=env_token),
+            gateway_url="wss://first.invalid/ws/session",
+        )
+        app = create_ui_app(cfg, virtual_runtime=True, state_dir=state_dir)
+        store: UiSettingsStore = app.state.mysky_ui_store
+
+        with TestClient(app) as client:
+            # PUT without expected_revision is rejected with 409.
+            no_rev = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={"work_mode": "step"},
+            )
+            assert no_rev.status_code == 409
+
+            # Valid revision update persists with 0o700 dir / 0o600 file and does NOT write env token.
+            upd = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={"expected_revision": 1, "work_mode": "step", "record_session": True},
+            )
+            assert upd.status_code == 200
+            assert upd.json()["revision"] == 2
+            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(store.file_path.stat().st_mode) == 0o600
+            assert env_token not in store.file_path.read_text(encoding="utf-8")
+
+            # Stale revision returns 409 with latest current settings.
+            stale = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={"expected_revision": 1, "max_steps": 5},
+            )
+            assert stale.status_code == 409
+            assert stale.json()["current"]["revision"] == 2
+
+            # Changing gateway origin without providing a new token clears stored token.
+            switched = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={"expected_revision": 2, "gateway_url": "wss://second.invalid/ws/session"},
+            )
+            assert switched.status_code == 200
+            assert switched.json()["has_auth_token"] is False
+
+            # Supplying a token without binding gateway_url/expected_gateway_url is rejected with 409.
+            unbound_tok = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={"expected_revision": 3, "gateway_auth_token": "tok-unbound"},
+            )
+            assert unbound_tok.status_code == 409
+            assert unbound_tok.json()["code"] == "gateway_origin_required"
+            assert store.get().gateway_auth_token == ""
+
+            # Supplying a token with mismatched expected_gateway_url is rejected with 409.
+            wrong_origin = client.put(
+                "/api/settings",
+                headers=_auth_headers(app),
+                json={
+                    "expected_revision": 3,
+                    "gateway_auth_token": "tok-for-first",
+                    "expected_gateway_url": "wss://first.invalid/ws/session",
+                },
+            )
+            assert wrong_origin.status_code == 409
+            assert wrong_origin.json()["code"] == "gateway_origin_mismatch"
+            assert store.get().gateway_auth_token == ""
+
+        # Reloading store keeps the cleared token cleared even though cfg still has env_token.
+        store_reloaded = UiSettingsStore(state_dir, UiSettings.from_app_settings(cfg))
+        assert store_reloaded.get().gateway_url == "wss://second.invalid/ws/session"
+        assert store_reloaded.get().gateway_auth_token == ""
+
+        # Explicit clear persists across reload on same origin too.
+        state_dir2 = tmp_path / "state_clear"
+        s_clear = UiSettingsStore(state_dir2, UiSettings.from_app_settings(cfg))
+        s_clear.update(UiSettingsPatch(expected_revision=1, clear_auth_token=True))
+        s_clear2 = UiSettingsStore(state_dir2, UiSettings.from_app_settings(cfg))
+        assert s_clear2.get().gateway_auth_token == ""
+
+        # Write failure keeps in-memory state identical to disk.
+        rev_before = store_reloaded.get().revision
+        with (
+            patch.object(store_reloaded, "_persist_locked", side_effect=OSError("disk full")),
+            pytest.raises(OSError),
+        ):
+            store_reloaded.update(UiSettingsPatch(expected_revision=rev_before, max_steps=7))
+        assert store_reloaded.get().revision == rev_before
+        assert (
+            json.loads(store_reloaded.file_path.read_text(encoding="utf-8"))["revision"]
+            == rev_before
+        )
+
+        # Cross-instance concurrent updates on same base revision reject the second writer,
+        # and reads from inst_b reflect inst_a's disk update immediately.
+        shared_dir = tmp_path / "shared_lock"
+        inst_a = UiSettingsStore(shared_dir, UiSettings())
+        inst_b = UiSettingsStore(shared_dir, UiSettings())
+        inst_a.update(UiSettingsPatch(expected_revision=1, max_steps=5))
+        assert inst_b.get().revision == 2
+        assert inst_b.get().max_steps == 5
+        with pytest.raises(ValueError, match="stale_revision"):
+            inst_b.update(UiSettingsPatch(expected_revision=1, voice_tts=True))
+        assert UiSettingsStore(shared_dir, UiSettings()).get().max_steps == 5
+
+        # Concurrent threads in same process also enforce optimistic concurrency.
+        def _race(_: int) -> str:
+            try:
+                return str(
+                    inst_a.update(UiSettingsPatch(expected_revision=2, max_steps=9)).revision
+                )
+            except ValueError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(2) as pool:
+            results = sorted(pool.map(_race, range(2)))
+        assert results == ["3", "stale_revision"]
+
+        # Corrupt / out-of-range disk state recovers safely and drops disk token if URL was corrupt.
+        bad_dir = tmp_path / "corrupt"
+        bad_dir.mkdir()
+        (bad_dir / "ui_settings.json").write_text(
+            json.dumps(
+                {
+                    "gateway_url": "file:///etc/passwd",
+                    "gateway_auth_token": "leaked-for-bad-url",
+                    "max_fps": "fast",
+                    "max_steps": 0,
+                    "work_mode": "step",
+                }
+            ),
+            encoding="utf-8",
+        )
+        recovered = UiSettingsStore(bad_dir, UiSettings()).get()
+        assert recovered.work_mode == "step"
+        assert recovered.max_fps == 4.0
+        assert recovered.max_steps == 20
+        assert recovered.gateway_auth_token == ""
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.asyncio
+async def test_gateway_probe_origin_bound_token_and_no_exfiltration(
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg = replace(
+        AppSettings(),
+        gateway=replace(AppSettings().gateway, auth_token="probe-secret-token"),
+        gateway_url="wss://first.invalid/ws/session",
+    )
+    app = create_ui_app(cfg, virtual_runtime=True, state_dir=tmp_path / "probe")
+    observed: list[tuple[str, str, bool]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        observed.append((req.url.scheme, req.url.host, "authorization" in req.headers))
+        return httpx.Response(200, json={"ok": True, "protocol": "mysky.v1"})
+
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        assert kwargs.get("follow_redirects") is False
+        return orig_async_client(**kwargs, transport=httpx.MockTransport(_handler), trust_env=False)
+
+    with patch("mysky.ui_server.httpx.AsyncClient", _mock_client), TestClient(app) as client:
+        # Same normalized origin & TLS level attaches stored token.
+        r1 = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(app),
+            json={"gateway_url": "wss://first.invalid/ws/session"},
+        )
+        assert r1.status_code == 200 and r1.json()["ok"] is True
+
+        # Different host does NOT attach stored token.
+        r2 = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(app),
+            json={"gateway_url": "wss://second.invalid/ws/session"},
+        )
+        assert r2.status_code == 200 and r2.json()["ok"] is True
+
+        # TLS downgrade on same host does NOT attach stored wss token.
+        r3 = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(app),
+            json={"gateway_url": "ws://first.invalid/ws/session"},
+        )
+        assert r3.status_code == 200 and r3.json()["ok"] is True
+
+        # Embedded credentials are rejected with 400.
+        r4 = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(app),
+            json={"gateway_url": "wss://u:p@first.invalid/ws/session"},
+        )
+        assert r4.status_code == 400
+
+    assert observed == [
+        ("https", "first.invalid", True),
+        ("https", "second.invalid", False),
+        ("http", "first.invalid", False),
+    ]
+
+
+def test_confirm_strict_types_exact_id_and_single_shot(tmp_path: pathlib.Path) -> None:
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "cfm")
+    hub = app.state.mysky_ui_hub
+    hub._run_id = 7
+
+    # Empty ID, string "false", mismatched ID, and duplicate reply after deny must all be rejected.
+    for mode in ("empty_id", "string_false", "mismatch", "duplicate_after_deny"):
+        p = _PendingConfirm(request_id="cfm-123", run_id=7, describe="hotkey cmd+q", reason="risky")
+        hub._pending_confirm = p
+        if mode == "duplicate_after_deny":
+            assert hub.resolve_confirm("cfm-123", False) is True
+            assert p.approved is False
+            assert hub.resolve_confirm("cfm-123", True) is False
+            assert p.approved is False
+        elif mode == "empty_id":
+            assert hub.resolve_confirm("", True) is False
+            assert p.approved is False
+        elif mode == "string_false":
+            assert hub.resolve_confirm("cfm-123", "false") is False
+            assert p.approved is False
+        elif mode == "mismatch":
+            assert hub.resolve_confirm("cfm-other", True) is False
+            assert p.approved is False
+        hub._pending_confirm = None
+
+
+@pytest.mark.asyncio
+async def test_ui_lifecycle_stop_supersede_and_disconnect_prevent_stale_clicks(
+    tmp_path: pathlib.Path,
+) -> None:
+    class _PauseGate:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def send_json(self, msg: dict[str, Any]) -> None:
+            if (
+                msg.get("type") == "status"
+                and msg.get("status", {}).get("state") == "running"
+                and not self.entered.is_set()
+            ):
+                self.entered.set()
+                await asyncio.wait_for(self.release.wait(), timeout=4.0)
+
+    gw_app = create_gateway_app(AppSettings(), planner=ScriptedPlanner())
+    gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_server.serve())
+    while not gw_server.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+    base_cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+
+    try:
+        for mode, expected_clicks in (
+            ("control", [1]),
+            ("stop", [0]),
+            ("supersede", [0, 1]),
+            ("disconnect", [0]),
+        ):
+            created: list[VirtualDesktopRuntime] = []
+
+            def _factory(
+                bucket: list[VirtualDesktopRuntime] = created,
+            ) -> VirtualDesktopRuntime:
+                rt = VirtualDesktopRuntime()
+                bucket.append(rt)
+                return rt
+
+            app = create_ui_app(
+                base_cfg,
+                virtual_runtime=True,
+                runtime_factory=_factory,
+                state_dir=tmp_path / f"life_{mode}",
+            )
+            hub = app.state.mysky_ui_hub
+            gate = _PauseGate()
+            await hub.register(gate)
+
+            start_t = asyncio.create_task(hub.start_goal("first"))
+            await asyncio.wait_for(gate.entered.wait(), timeout=4.0)
+            if mode == "stop":
+                stopped = await hub.stop_goal("user")
+                assert stopped is True
+                assert hub.status_dict()["state"] == "idle"
+                assert created[0].buttons[0].clicked_count == 0
+            elif mode == "supersede":
+                await hub.start_goal("second")
+                if hub._task is not None:
+                    await asyncio.wait_for(hub._task, timeout=5.0)
+            elif mode == "disconnect":
+                hub.unregister(gate)
+
+            gate.release.set()
+            await start_t
+            if hub._task is not None:
+                await asyncio.wait_for(hub._task, timeout=5.0)
+
+            actual = [rt.buttons[0].clicked_count for rt in created]
+            assert actual == expected_clicks, f"mode={mode}: {actual} != {expected_clicks}"
+            await hub.close()
+    finally:
+        gw_server.should_exit = True
+        await gw_task
+
+
+@pytest.mark.asyncio
+async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
+    tmp_path: pathlib.Path,
+) -> None:
+    # (500, 500) hits VirtualButton("CONFIRM", 540..740, 310..410) on 1280x720.
+    planner = ScriptedPlanner(
+        actions=[
+            DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "q"), reason="Close app"),
+            DesktopAction(
+                kind=ActionKind.CLICK,
+                target=NormCoord(x=500, y=500),
+                label="CONFIRM",
+                reason="Click confirm",
+            ),
+            DesktopAction(kind=ActionKind.DONE, reason="All done"),
+        ]
+    )
+    gw_cfg = replace(AppSettings(), model=replace(AppSettings().model, provider="mock"))
+    gw_app = create_gateway_app(gw_cfg, planner=planner, asr=MockASRBackend(["停下"]))
+    gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_server.serve())
+    while not gw_server.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+    runtime = VirtualDesktopRuntime()
+    state_dir = tmp_path / "e2e_state"
+    ui_cfg = replace(
+        AppSettings(),
+        gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        safety=replace(
+            AppSettings().safety, mode="supervised", require_confirm_for_destructive=True
+        ),
+    )
+    ui_app = create_ui_app(
+        ui_cfg,
+        virtual_runtime=True,
+        runtime_factory=lambda: runtime,
+        state_dir=state_dir,
+    )
+    ui_server = uvicorn.Server(uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error"))
+    ui_task = asyncio.create_task(ui_server.serve())
+    while not ui_server.started:
+        await asyncio.sleep(0.01)
+    ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+    token = ui_app.state.mysky_ui_token
+
+    try:
+        import websockets
+
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ui_port}",
+            headers={UI_TOKEN_HEADER: token},
+            trust_env=False,
+        ) as api_client:
+            t_hud = (await api_client.post("/api/ws-ticket", json={"scope": "hud"})).json()[
+                "ticket"
+            ]
+            t_aud1 = (await api_client.post("/api/ws-ticket", json={"scope": "audio"})).json()[
+                "ticket"
+            ]
+            t_aud2 = (await api_client.post("/api/ws-ticket", json={"scope": "audio"})).json()[
+                "ticket"
+            ]
+
+        ws_url = f"ws://127.0.0.1:{ui_port}/ws/hud"
+        async with websockets.connect(
+            ws_url,
+            subprotocols=[
+                websockets.Subprotocol(WS_SUBPROTOCOL),
+                websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_hud}"),
+            ],
+        ) as ws:
+            snap = json.loads(await ws.recv())
+            assert snap["type"] == "snapshot"
+
+            # Enable real local session trace recording.
+            await ws.send(json.dumps({"type": "recording.set", "enabled": True}))
+            rec_msg = json.loads(await ws.recv())
+            assert rec_msg["type"] == "settings.updated"
+            assert rec_msg["settings"]["record_session"] is True
+
+            # Run 1: deny confirmation -> CONFIRM button must remain 0 clicks.
+            await ws.send(json.dumps({"type": "task.start", "goal": "Deny risky"}))
+            for _ in range(25):
+                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                if ev.get("type") == "confirm.request":
+                    assert "hotkey cmd+q" in ev["describe"]
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "confirm.reply",
+                                "request_id": ev["request_id"],
+                                "approved": False,
+                            }
+                        )
+                    )
+                elif ev.get("type") == "notice" and ev.get("kind") == "error":
+                    break
+            assert runtime.buttons[0].clicked_count == 0
+
+            # Run 2: approve confirmation -> CONFIRM button clicked once & JSONL trace written (0o600).
+            await ws.send(json.dumps({"type": "task.start", "goal": "Approve target"}))
+            seen_done = False
+            for _ in range(30):
+                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                if ev.get("type") == "confirm.request":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "confirm.reply",
+                                "request_id": ev["request_id"],
+                                "approved": True,
+                            }
+                        )
+                    )
+                elif ev.get("type") == "notice" and ev.get("kind") == "done":
+                    seen_done = True
+                    break
+            assert seen_done is True
+            assert runtime.buttons[0].clicked_count == 1
+
+            trace_files = sorted((state_dir / "sessions").glob("run-*.jsonl"))
+            assert len(trace_files) >= 2
+            assert stat.S_IMODE(trace_files[-1].stat().st_mode) == 0o600
+            entries = [
+                json.loads(line)
+                for line in trace_files[-1].read_text(encoding="utf-8").splitlines()
+            ]
+            assert entries[0]["event"] == "run.start"
+            assert "goal" not in entries[0]
+            assert any(e["event"] == "step" and e["action_kind"] == "click" for e in entries)
+            assert entries[-1]["event"] == "run.end" and entries[-1]["completed"] is True
+
+        # Audio WS proxy streams synthetic speech and returns final stop transcript.
+        audio_url = f"ws://127.0.0.1:{ui_port}/ws/hud-audio"
+        async with websockets.connect(
+            audio_url,
+            subprotocols=[
+                websockets.Subprotocol(WS_SUBPROTOCOL),
+                websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_aud1}"),
+            ],
+        ) as aws:
+            ready = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+            assert ready["type"] == "audio.ready"
+            pcm = (np.sin(2 * np.pi * 440 * np.arange(5600) / 16000) * 6500).astype("<i2").tobytes()
+            await aws.send(pcm)
+            await aws.send(json.dumps({"type": "flush"}))
+            final_ev: dict[str, Any] = {}
+            for _ in range(5):
+                ev = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                if ev.get("type") == "transcript.final":
+                    final_ev = ev
+                    break
+            assert final_ev.get("is_stop") is True
+            assert final_ev.get("text") == "停下"
+
+        # Disabling voice_channel rejects /ws/hud-audio with audio.error (never audio.ready).
+        cur = ui_app.state.mysky_ui_store.get()
+        ui_app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur.revision, voice_channel="off")
+        )
+        async with websockets.connect(
+            audio_url,
+            subprotocols=[
+                websockets.Subprotocol(WS_SUBPROTOCOL),
+                websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_aud2}"),
+            ],
+        ) as aws_off:
+            err_ev = json.loads(await asyncio.wait_for(aws_off.recv(), timeout=3.0))
+            assert err_ev["type"] == "audio.error"
+    finally:
+        ui_server.should_exit = True
+        gw_server.should_exit = True
+        await asyncio.gather(ui_task, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_audio_relay_teardown_leaves_no_pending_tasks_on_cancel(
+    tmp_path: pathlib.Path,
+) -> None:
+    class _FakeWs:
+        def __init__(self, token: str) -> None:
+            self.headers = {"host": "127.0.0.1:8765", UI_TOKEN_HEADER: token}
+            self.query_params: dict[str, str] = {}
+            self.client = type("C", (), {"host": "127.0.0.1"})()
+            self.waiting = asyncio.Event()
+            self.sent: list[str] = []
+            self.closed = False
+
+        async def accept(self, subprotocol: str | None = None) -> None:
+            return None
+
+        async def send_json(self, msg: dict[str, Any]) -> None:
+            self.sent.append(str(msg.get("type")))
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed = True
+
+        async def receive(self) -> dict[str, Any]:
+            self.waiting.set()
+            await asyncio.Event().wait()
+            return {"type": "websocket.disconnect"}
+
+    class _FakeUpstream:
+        def __init__(self) -> None:
+            self.waiting = asyncio.Event()
+            self.end = asyncio.Event()
+            self.closed = False
+
+        async def __aenter__(self) -> _FakeUpstream:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            self.closed = True
+            self.end.set()
+
+        def __aiter__(self) -> _FakeUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            self.waiting.set()
+            await self.end.wait()
+            raise StopAsyncIteration
+
+    for mode in ("normal", "cancel"):
+        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / mode)
+        endpoint = next(r.endpoint for r in app.routes if getattr(r, "name", "") == "ws_hud_audio")
+        fake_client = _FakeWs(app.state.mysky_ui_token)
+        fake_upstream = _FakeUpstream()
+        before_tasks = asyncio.all_tasks()
+        with patch("mysky.ui_server.websockets.connect", return_value=fake_upstream):
+            parent = asyncio.create_task(endpoint(fake_client))
+            await asyncio.wait_for(
+                asyncio.gather(fake_client.waiting.wait(), fake_upstream.waiting.wait()),
+                timeout=2.0,
+            )
+            if mode == "cancel":
+                parent.cancel()
+            else:
+                fake_upstream.end.set()
+            await asyncio.gather(parent, return_exceptions=True)
+            for _ in range(5):
+                await asyncio.sleep(0)
+        leaked = asyncio.all_tasks() - before_tasks
+        assert leaked == set(), f"mode={mode} leaked tasks: {leaked}"
+        assert fake_client.closed is True
+        assert fake_upstream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_confirm_cancel_race_never_leaves_hub_stuck_in_waiting_user(
+    tmp_path: pathlib.Path,
+) -> None:
+    import threading
+
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "race")
+    hub = app.state.mysky_ui_hub
+    loop = asyncio.get_running_loop()
+    hub._run_id = 1
+    hub._state = "running"
+    confirm_cb = hub._make_confirm_callback(loop, run_id=1)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self._exits = 0
+
+        def __enter__(self) -> None:
+            self._inner.acquire()
+
+        def __exit__(self, *args: Any) -> None:
+            self._exits += 1
+            self._inner.release()
+            if self._exits == 1:
+                entered.set()
+                release.wait(2.0)
+
+    hub._confirm_lock = _SlowLock()  # type: ignore[assignment]
+    result_box: list[bool] = []
+
+    def _run_cb() -> None:
+        result_box.append(
+            confirm_cb(DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "q")), "risky")
+        )
+
+    worker = threading.Thread(target=_run_cb)
+    worker.start()
+    assert await asyncio.to_thread(entered.wait, 2.0) is True
+    hub._invalidate_active_sync()
+    assert hub._state == "idle"
+    release.set()
+    await asyncio.to_thread(worker.join, 2.0)
+    await asyncio.sleep(0.05)
+
+    assert result_box == [False]
+    assert hub._state == "idle"
+    assert hub.status_dict()["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_ui_cli_subprocess_logs_never_leak_token_on_accept_or_reject(
+    tmp_path: pathlib.Path,
+) -> None:
+    import re
+    import secrets
+    import sys
+
+    import websockets
+
+    marker = secrets.token_urlsafe(24)
+    env = dict(os.environ)
+    env["MYSKY_UI_TOKEN"] = marker
+    env["MYSKY_HOME"] = str(tmp_path / "cli_home")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "mysky.cli",
+        "ui",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--virtual",
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        port = 0
+        assert proc.stderr is not None
+        collected_startup = bytearray()
+        for _ in range(40):
+            line = await asyncio.wait_for(proc.stderr.readline(), timeout=5.0)
+            if not line:
+                break
+            collected_startup.extend(line)
+            m = re.search(rb"http://127\.0\.0\.1:(\d+)", line)
+            if m:
+                port = int(m.group(1))
+                break
+        assert port > 0
+
+        # 1) Rejected legacy query-token WS attempt must fail AND not leak marker into server logs.
+        with pytest.raises(websockets.exceptions.WebSocketException):
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws/hud?token={marker}"):
+                pass
+
+        # 2) Valid ticket-authenticated HUD WS attempt must succeed AND not leak marker into logs.
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}",
+            headers={UI_TOKEN_HEADER: marker},
+            trust_env=False,
+        ) as client:
+            ticket = (await client.post("/api/ws-ticket", json={"scope": "hud"})).json()["ticket"]
+        async with websockets.connect(
+            f"ws://127.0.0.1:{port}/ws/hud",
+            subprotocols=[
+                websockets.Subprotocol(WS_SUBPROTOCOL),
+                websockets.Subprotocol(f"{WS_TICKET_PREFIX}{ticket}"),
+            ],
+        ) as ws:
+            snap = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            assert snap["type"] == "snapshot"
+    finally:
+        proc.terminate()
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            out, err = await proc.communicate()
+
+    combined = bytes(collected_startup) + out + err
+    assert marker.encode("utf-8") not in combined
+    assert b"?token=" not in combined
+
+
+@pytest.mark.asyncio
+async def test_cli_override_disk_missing_url_delete_and_supersede_confirm_and_trace_safety(
+    tmp_path: pathlib.Path,
+) -> None:
+    import secrets
+
+    from mysky import cli
+
+    marker = secrets.token_hex(10)
+    a = "wss://first.invalid/ws/session"
+    b = "wss://second.invalid/ws/session"
+    down = "ws://first.invalid/ws/session"
+
+    # 1. Disk missing gateway_url drops orphaned disk token; deleting file drops cached token.
+    d_state = tmp_path / "disk_edges"
+    d_state.mkdir()
+    (d_state / "ui_settings.json").write_text(
+        json.dumps({"gateway_auth_token": marker}), encoding="utf-8"
+    )
+    assert UiSettingsStore(d_state, UiSettings()).get().gateway_auth_token == ""
+    (d_state / "ui_settings.json").write_text(
+        json.dumps({"gateway_url": a, "gateway_auth_token": marker}), encoding="utf-8"
+    )
+    st = UiSettingsStore(d_state, UiSettings())
+    assert st.get().gateway_auth_token == marker
+    # Deleting ui_settings.json then immediately calling update() without prior get() must
+    # enforce stale_revision and never resurrect the deleted gateway_auth_token.
+    st_direct = UiSettingsStore(d_state, UiSettings())
+    saved = st_direct.update(UiSettingsPatch(work_mode="step", expected_revision=1))
+    assert saved.revision == 2
+    assert saved.gateway_auth_token == marker
+    st_direct.file_path.unlink()
+    with pytest.raises(ValueError, match="stale_revision"):
+        st_direct.update(UiSettingsPatch(work_mode="continuous", expected_revision=2))
+    assert not st_direct.file_path.exists()
+    assert st_direct.get().gateway_auth_token == ""
+    assert st.get().gateway_auth_token == ""
+
+    # 2. CLI `--gateway-url` cross-origin / TLS downgrade drops inherited env token.
+    seen_token: list[str] = []
+    for url, expect_retained in ((a, True), (b, False), (down, False)):
+
+        class _CaptureServer:
+            def __init__(self, config: Any) -> None:
+                self._app = config.app
+
+            def run(self) -> None:
+                seen_token.append(self._app.state.mysky_ui_store.get().gateway_auth_token)
+
+        home = tmp_path / f"cli_{expect_retained}_{url.split(':')[0]}"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "MYSKY_HOME": str(home),
+                    "MYSKY_GATEWAY_URL": a,
+                    "MYSKY_GATEWAY_AUTH_TOKEN": marker,
+                },
+            ),
+            patch.object(cli.uvicorn, "Server", _CaptureServer),
+        ):
+            assert cli.main(["ui", "--virtual", "--gateway-url", url]) == 0
+        assert (seen_token[-1] == marker) is expect_retained
+
+    # 3. Immediate cancel writes run.end AND ASK trace records closed enum reason_code (no free text).
+    gw_app = create_gateway_app(
+        AppSettings(),
+        planner=ScriptedPlanner([DesktopAction(kind=ActionKind.ASK, reason=marker)]),
+    )
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+    base_cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+    try:
+        for mode in ("immediate_cancel", "ask"):
+            rec_dir = tmp_path / f"rec_{mode}"
+            ui_app = create_ui_app(base_cfg, virtual_runtime=True, state_dir=rec_dir)
+            ui_app.state.mysky_ui_store.update(UiSettingsPatch(record_session=True))
+            hub = ui_app.state.mysky_ui_hub
+            await hub.start_goal(marker)
+            if mode == "immediate_cancel":
+                await hub.stop_goal("instant")
+            else:
+                assert hub._task is not None
+                await asyncio.wait_for(hub._task, timeout=5.0)
+            await hub.close()
+            trace_file = next((rec_dir / "sessions").glob("*.jsonl"))
+            rows = [
+                json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()
+            ]
+            assert rows[0]["event"] == "run.start"
+            assert rows[-1]["event"] == "run.end"
+            assert marker not in trace_file.read_text(encoding="utf-8")
+
+        # 4. Superseding a task waiting for confirmation broadcasts `confirm.resolved`.
+        sup_app = create_ui_app(base_cfg, virtual_runtime=True, state_dir=tmp_path / "sup_cfm")
+        sup_hub = sup_app.state.mysky_ui_hub
+        captured: list[dict[str, Any]] = []
+
+        class _Sink:
+            async def send_json(self, payload: dict[str, Any]) -> None:
+                captured.append(payload)
+
+        await sup_hub.register(_Sink())
+        p = _PendingConfirm(
+            request_id="cfm-sup-1", run_id=1, describe="hotkey cmd+q", reason="risky"
+        )
+        sup_hub._run_id = 1
+        sup_hub._state = "waiting_user"
+        sup_hub._pending_confirm = p
+        await sup_hub.start_goal("new goal")
+        assert any(
+            m.get("type") == "confirm.resolved"
+            and m.get("request_id") == "cfm-sup-1"
+            and m.get("approved") is False
+            for m in captured
+        )
+        await sup_hub.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task

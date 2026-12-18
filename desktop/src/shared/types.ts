@@ -1,0 +1,113 @@
+export type WorkMode = "continuous" | "step";
+export type VoiceChannel = "gateway" | "off";
+export type SafetyMode = "supervised" | "guide" | "autonomous";
+export type EngineState = "idle" | "running" | "waiting_user";
+
+export interface ConfirmRequest {
+  request_id: string;
+  describe: string;
+  reason: string;
+}
+
+export interface HudStatus {
+  state: EngineState;
+  active: boolean;
+  goal: string;
+  step: number;
+  runtime: "desktop" | "virtual";
+  gateway_url: string;
+  work_mode: WorkMode;
+  confirmation: ConfirmRequest | null;
+}
+
+export interface UiSettings {
+  work_mode: WorkMode;
+  voice_channel: VoiceChannel;
+  voice_auto_send: boolean;
+  voice_tts: boolean;
+  safety_mode: SafetyMode;
+  confirm_destructive: boolean;
+  takeover_guard: boolean;
+  record_session: boolean;
+  gateway_url: string;
+  has_auth_token: boolean;
+  max_fps: number;
+  max_steps: number;
+  protected_titles: string[];
+  revision: number;
+}
+
+export interface UiSettingsPatch {
+  expected_revision: number;
+  expected_gateway_url?: string;
+  work_mode?: WorkMode;
+  voice_channel?: VoiceChannel;
+  voice_auto_send?: boolean;
+  voice_tts?: boolean;
+  safety_mode?: SafetyMode;
+  confirm_destructive?: boolean;
+  takeover_guard?: boolean;
+  record_session?: boolean;
+  gateway_url?: string;
+  gateway_auth_token?: string;
+  clear_auth_token?: boolean;
+  max_fps?: number;
+  max_steps?: number;
+  protected_titles?: string[];
+}
+
+export interface GatewayProbeResult {
+  ok: boolean;
+  latency_ms?: number;
+  protocol?: string;
+  model?: string;
+  asr_configured?: boolean;
+  error?: string;
+}
+
+export interface NoticeItem {
+  id: string;
+  kind: "action" | "ask" | "done" | "error";
+  text: string;
+  ok?: boolean;
+  step?: number;
+}
+
+export interface ShellConfig {
+  daemonHttp: string;
+  daemonWs: string;
+  uiToken?: string;
+  runtime?: "desktop" | "virtual";
+  platform: string;
+}
+
+export interface HudLayout {
+  expanded: boolean;
+  width: number;
+  height: number;
+}
+
+export interface HudMenuState {
+  recording: boolean;
+  active: boolean;
+}
+
+export interface MySkyDesktopBridge {
+  getConfig: () => Promise<ShellConfig>;
+  setHudLayout: (layout: HudLayout) => boolean;
+  moveHudBy: (dx: number, dy: number) => void;
+  showHudMenu: (state: HudMenuState) => void;
+  focusHud: () => void;
+  releaseFocus: () => void;
+  closeSettings: () => void;
+  minimizeSettings: () => void;
+  onToggleRecording: (cb: () => void) => () => void;
+  onEmergencyStop: (cb: (reason?: string) => void) => () => void;
+  onSettingsRefresh: (cb: () => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    myskyDesktop?: MySkyDesktopBridge;
+  }
+}

@@ -37,6 +37,7 @@ def test_hygiene_scanner_catches_leakage_quoted_ports_and_never_echoes_secrets(
     hygiene = _load_hygiene_module()
     fake_tok = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
     fake_env_key = "MYSKY_GATEWAY_" + "AUTH_TOKEN"
+    fake_ui_tok_key = "MYSKY_UI_" + "TOKEN"
     fake_port_key = "MYSKY_GATEWAY_" + "PORT"
     fake_url = "http://" + "198.51." + "100.10" + ":" + "9090"
     fake_cred_url = "https://" + "fixture:" + fake_tok + "@example.invalid" + ":" + "4567/v1"
@@ -57,6 +58,7 @@ def test_hygiene_scanner_catches_leakage_quoted_ports_and_never_echoes_secrets(
         f'{fake_port_key}="4567"\n'
         f"export {fake_port_key}='4568'\n"
         f"{fake_env_key}=supersecret123\n"
+        f"{fake_ui_tok_key}=ui_secret_value_xyz\n"
         f"MYSKY_MODEL_BASE_URL={fake_cred_url}\n",
         encoding="utf-8",
     )
@@ -73,13 +75,14 @@ def test_hygiene_scanner_catches_leakage_quoted_ports_and_never_echoes_secrets(
     assert "[non_loopback_ipv4]" in joined
     assert joined.count("[non_template_service_port]") == 3
     assert joined.count("[non_template_port_assignment]") == 4
-    assert "[non_empty_credential_assignment]" in joined
+    assert joined.count("[non_empty_credential_assignment]") == 2
     assert "[hardcoded_secret_prefix]" in joined
     assert "[machine_user_home_path]" in joined
     assert "ok.env.example" not in joined
     # Diagnostic output must NEVER echo any secret or matched substring even on overlapping rules.
     assert fake_tok not in joined
     assert "supersecret123" not in joined
+    assert "ui_secret_value_xyz" not in joined
     assert "example.invalid" not in joined
 
 
@@ -202,3 +205,37 @@ def test_git_history_scanner_covers_detached_head_with_zero_named_refs(
     joined = "\n".join(hygiene.scan_git_history(detached))
     assert "[forbidden_env_file]" in joined
     assert "[non_loopback_ipv4]" in joined
+
+
+def test_git_history_scanner_catches_local_committer_identity_without_echoing_host(
+    tmp_path: pathlib.Path,
+) -> None:
+    hygiene = _load_hygiene_module()
+    repo = tmp_path / "id_repo"
+    repo.mkdir()
+
+    def git(*args: str, env: dict[str, str] | None = None) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+
+    git("init", "-b", "main")
+    (repo / "readme.txt").write_text("hello\n", encoding="utf-8")
+    git("add", "readme.txt")
+    bad_host = "sub.dev-laptop" + ".local"
+    bad_env = {
+        "PATH": "/usr/bin:/bin",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": f"user@{bad_host}",
+    }
+    git("commit", "-m", "clean message with local committer", env=bad_env)
+
+    joined = "\n".join(hygiene.scan_git_history(repo))
+    assert "[local_commit_identity]" in joined
+    assert bad_host not in joined

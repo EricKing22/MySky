@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   hygiene:
@@ -43,6 +43,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Install package and dev tools
         run: |
@@ -75,6 +77,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Install package and dev tools
         run: |
@@ -86,3 +90,32 @@ jobs:
 
       - name: Run offline virtual desktop demo
         run: mysky demo
+
+  desktop:
+    name: Desktop HUD & Preferences (Node 24 typecheck, tests & build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies (reproducible lockfile, skip Electron binary)
+        working-directory: desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci --ignore-scripts
+
+      - name: Verify Electron main/preload syntax, unit tests, typecheck & Vite build
+        working-directory: desktop
+        run: |
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm test
+          npm run typecheck
+          npm run build:web

@@ -4,11 +4,89 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock"]
+
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "sessiontoken",
+        "auth",
+        "authorization",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "bearer",
+        "sig",
+        "signature",
+        "credential",
+        "credentials",
+    }
+)
+_QUERY_KEY_SEP_RE = re.compile(r"[\s_\-.]+")
+
+
+def parse_gateway_url(raw_url: str) -> tuple[bool, str, int, str]:
+    """Validate and normalize a gateway URL, rejecting userinfo, credential queries, and bad schemes.
+
+    Returns `(is_tls, hostname_lower, effective_port, normalized_url)`.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Gateway URL must be a non-empty URL without whitespace or control chars")
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"ws", "wss", "http", "https"}:
+        raise ValueError(f"Unsupported gateway URL scheme: {scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Gateway URL must not contain embedded credentials")
+    if parsed.query:
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            norm = _QUERY_KEY_SEP_RE.sub("", key.strip().lower())
+            if norm in _SENSITIVE_QUERY_KEYS or any(
+                part in norm for part in ("token", "secret", "password", "apikey", "credential")
+            ):
+                raise ValueError("Gateway URL query must not contain credential parameters")
+    if not parsed.hostname:
+        raise ValueError("Gateway URL must include a hostname")
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Gateway URL contains an invalid port") from exc
+    is_tls = scheme in {"wss", "https"}
+    port = explicit_port if explicit_port is not None else (443 if is_tls else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError("Gateway URL port out of range")
+    host = parsed.hostname.lower()
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{explicit_port}" if explicit_port is not None else netloc_host
+    normalized = urlunsplit((scheme, netloc, parsed.path or "", parsed.query or "", ""))
+    return is_tls, host, port, normalized
+
+
+def gateway_origin_key(raw_url: str) -> tuple[bool, str, int]:
+    """Return normalized `(is_tls, host, port)` used to bind gateway bearer tokens."""
+    is_tls, host, port, _ = parse_gateway_url(raw_url)
+    return (is_tls, host, port)
+
+
+def same_gateway_origin(url_a: str, url_b: str) -> bool:
+    """Return True iff both URLs are valid and resolve to the exact same `(is_tls, host, port)`."""
+    try:
+        return gateway_origin_key(url_a) == gateway_origin_key(url_b)
+    except ValueError:
+        return False
 
 
 def _env_bool(name: str, default: bool) -> bool:

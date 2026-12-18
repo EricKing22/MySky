@@ -1,13 +1,21 @@
-"""Cross-platform local desktop runtime for macOS (Quartz/pbcopy) and Linux X11 (mss/xdotool/xclip)."""
+"""Cross-platform local desktop runtime for macOS (Quartz/pbcopy) and Linux X11 (mss/xdotool)."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from subprocess import (
+    CalledProcessError as _SubprocessCalledProcessError,
+)
+from subprocess import (
+    TimeoutExpired as _SubprocessTimeoutError,
+)
 from typing import Any
 
 from PIL import Image
@@ -21,7 +29,16 @@ from ..protocol import (
     normalize_key_name,
     parse_canonical_hotkey,
 )
-from .base import DesktopRuntime, WindowInfo
+from .base import DesktopRuntime, DispatchAborted, WindowInfo
+
+# Process-wide clipboard lease prevents cancelled overlapping tasks from overwriting or pasting stale text.
+_CLIPBOARD_LOCK = threading.Lock()
+_CLIPBOARD_IDLE = threading.Event()
+_CLIPBOARD_IDLE.set()
+_CLIPBOARD_WRITE_INFLIGHT = 0
+_CLIPBOARD_LEASE_HOLDER: int | None = None
+_CLIPBOARD_SEQ = 0
+_CLIPBOARD_LAST_DIGEST: bytes | None = None
 
 # Standard macOS virtual key codes for non-printable named keys (`System Events`).
 _MACOS_KEY_CODES: dict[str, int] = {
@@ -66,7 +83,6 @@ def doctor_checks() -> dict[str, Any]:
     if system == "linux":
         checks["display"] = os.environ.get("DISPLAY", "")
         checks["xdotool"] = bool(shutil.which("xdotool"))
-        checks["xclip"] = bool(shutil.which("xclip"))
         checks["xdg_open"] = bool(shutil.which("xdg-open"))
         if not checks["display"]:
             warnings.append(
@@ -74,8 +90,6 @@ def doctor_checks() -> dict[str, Any]:
             )
         if not checks["xdotool"]:
             warnings.append("xdotool missing; foreground window protection and X11 input will fail")
-        if not checks["xclip"]:
-            warnings.append("xclip missing; clipboard-based Unicode text input will fail")
     elif system == "darwin":
         checks["quartz_installed"] = _has_module("Quartz")
         checks["pbcopy"] = bool(shutil.which("pbcopy"))
@@ -96,12 +110,241 @@ def _has_module(name: str) -> bool:
         return False
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.isascii() and raw.isdigit():
+            parsed = int(raw)
+            return parsed if parsed > 0 else None
+    return None
+
+
 class LocalDesktopRuntime(DesktopRuntime):
     """Real OS desktop runtime with clean platform dispatch for macOS and Linux X11."""
 
     def __init__(self, monitor_index: int = 1) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
+
+    def requires_stable_window_id(self) -> bool:
+        """Require verifiable OS window IDs when using the real platform foreground query."""
+        return type(self).foreground_window is LocalDesktopRuntime.foreground_window
+
+    @staticmethod
+    def _validate_type_text(text: str) -> bytes:
+        if "\x00" in text:
+            raise ValueError("text must not contain NUL bytes")
+        return text.encode("utf-8")
+
+    @staticmethod
+    def _supports_quartz_unicode(quartz: Any, *, require_command_flag: bool = False) -> bool:
+        ok = (
+            callable(getattr(quartz, "CGEventCreateKeyboardEvent", None))
+            and callable(getattr(quartz, "CGEventKeyboardSetUnicodeString", None))
+            and callable(getattr(quartz, "CGEventPost", None))
+            and isinstance(getattr(quartz, "kCGHIDEventTap", None), int)
+        )
+        if not ok:
+            return False
+        if require_command_flag:
+            return bool(
+                callable(getattr(quartz, "CGEventSetFlags", None))
+                and isinstance(getattr(quartz, "kCGEventFlagMaskCommand", None), int)
+            )
+        return True
+
+    @staticmethod
+    def _chunk_utf16(text: str, max_units: int = 16) -> list[str]:
+        chunks: list[str] = []
+        buf: list[str] = []
+        units = 0
+        for ch in text:
+            ch_units = len(ch.encode("utf-16-le")) // 2
+            if buf and units + ch_units > max_units:
+                chunks.append("".join(buf))
+                buf = [ch]
+                units = ch_units
+            else:
+                buf.append(ch)
+                units += ch_units
+        if buf:
+            chunks.append("".join(buf))
+        return chunks
+
+    @staticmethod
+    def _macos_pasteboard_change_count() -> int | None:
+        try:
+            import AppKit
+
+            pb = AppKit.NSPasteboard.generalPasteboard()
+            return int(pb.changeCount())
+        except Exception:
+            return None
+
+    @staticmethod
+    def _pb_env() -> dict[str, str]:
+        """Ensure UTF-8 locale for macOS pbcopy/pbpaste even when launched from Finder/Electron."""
+        env = dict(os.environ)
+        env["LC_CTYPE"] = "UTF-8"
+        return env
+
+    def _read_clipboard_bytes(self) -> bytes:
+        proc = subprocess.run(
+            ["pbpaste"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=self._pb_env(),
+            check=True,
+            timeout=2,
+        )
+        return (
+            proc.stdout.encode("utf-8")
+            if isinstance(proc.stdout, str)
+            else bytes(proc.stdout or b"")
+        )
+
+    @staticmethod
+    def _release_clipboard_lease(lease_id: int | None) -> None:
+        global _CLIPBOARD_LEASE_HOLDER
+        if lease_id is None:
+            return
+        with _CLIPBOARD_LOCK:
+            if lease_id == _CLIPBOARD_LEASE_HOLDER:
+                _CLIPBOARD_LEASE_HOLDER = None
+            if _CLIPBOARD_WRITE_INFLIGHT == 0 and _CLIPBOARD_LEASE_HOLDER is None:
+                _CLIPBOARD_IDLE.set()
+
+    def _write_clipboard(self, text: str, *, hold_lease: bool = False) -> tuple[int, bytes, int]:
+        """Stage UTF-8 text into the macOS clipboard with OS-verified AppKit changeCount."""
+        global _CLIPBOARD_WRITE_INFLIGHT, _CLIPBOARD_LEASE_HOLDER, _CLIPBOARD_SEQ
+        global _CLIPBOARD_LAST_DIGEST
+
+        # Validate/encode & confirm OS clipboard versioning BEFORE acquiring the process-wide lease.
+        encoded = self._validate_type_text(text)
+        digest = hashlib.sha256(encoded).digest()
+        if self.system != "darwin":
+            raise RuntimeError(f"Verified clipboard staging is unsupported on {self.system}")
+        if self._macos_pasteboard_change_count() is None:
+            raise RuntimeError(
+                "macOS clipboard ownership cannot be verified without AppKit changeCount"
+            )
+
+        deadline = time.monotonic() + 0.25
+        lease_id = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if not _CLIPBOARD_IDLE.wait(timeout=max(0.0, remaining)):
+                raise RuntimeError("previous clipboard operation still in progress")
+            with _CLIPBOARD_LOCK:
+                if _CLIPBOARD_WRITE_INFLIGHT == 0 and _CLIPBOARD_LEASE_HOLDER is None:
+                    _CLIPBOARD_WRITE_INFLIGHT += 1
+                    _CLIPBOARD_SEQ += 1
+                    lease_id = _CLIPBOARD_SEQ
+                    _CLIPBOARD_LEASE_HOLDER = lease_id
+                    _CLIPBOARD_IDLE.clear()
+                    break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("previous clipboard operation still in progress")
+
+        succeeded = False
+        pb_count: int | None = None
+        try:
+            subprocess.run(["pbcopy"], input=encoded, env=self._pb_env(), check=True, timeout=5)
+            c1 = self._macos_pasteboard_change_count()
+            if c1 is None:
+                raise RuntimeError(
+                    "macOS clipboard ownership cannot be verified without AppKit changeCount"
+                )
+            # Bind macOS changeCount strictly to verified clipboard content so an external
+            # write between pbcopy and changeCount() can never be adopted as our baseline.
+            raw_check = self._read_clipboard_bytes()
+            c2 = self._macos_pasteboard_change_count()
+            if hashlib.sha256(raw_check).digest() != digest or c2 != c1:
+                raise RuntimeError("clipboard changed before baseline verification")
+            pb_count = c1
+            succeeded = True
+        finally:
+            with _CLIPBOARD_LOCK:
+                _CLIPBOARD_WRITE_INFLIGHT = max(0, _CLIPBOARD_WRITE_INFLIGHT - 1)
+                _CLIPBOARD_LAST_DIGEST = digest if succeeded else None
+                if (not succeeded or not hold_lease) and lease_id == _CLIPBOARD_LEASE_HOLDER:
+                    _CLIPBOARD_LEASE_HOLDER = None
+                if _CLIPBOARD_WRITE_INFLIGHT == 0 and _CLIPBOARD_LEASE_HOLDER is None:
+                    _CLIPBOARD_IDLE.set()
+        assert pb_count is not None
+        return lease_id, digest, pb_count
+
+    def _assert_clipboard_owned(self, expected_seq: int, expected_digest: bytes) -> None:
+        with _CLIPBOARD_LOCK:
+            if (
+                _CLIPBOARD_WRITE_INFLIGHT > 0
+                or expected_seq != _CLIPBOARD_LEASE_HOLDER
+                or expected_seq != _CLIPBOARD_SEQ
+                or expected_digest != _CLIPBOARD_LAST_DIGEST
+            ):
+                raise DispatchAborted("blocked", "blocked: clipboard modified by overlapping task")
+
+    def has_action_prep_verification(self, prep: dict[str, Any] | None) -> bool:
+        return bool(prep and prep.get("clipboard_prepared"))
+
+    def verify_action_prep(self, prep: dict[str, Any] | None) -> None:
+        """Verify staged clipboard ownership and OS pasteboard version inside live safety checks."""
+        self.verify_action_prep_fast(prep)
+
+    def verify_action_prep_fast(self, prep: dict[str, Any] | None) -> None:
+        """Non-blocking check of clipboard ownership, cancel status, and AppKit changeCount."""
+        if not prep or not prep.get("clipboard_prepared"):
+            return
+        expected_seq = int(prep["clipboard_seq"])
+        expected_digest = bytes(prep["clipboard_digest"])
+        self._assert_clipboard_owned(expected_seq, expected_digest)
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        pb_change_count = prep.get("pb_change_count")
+        if self.system != "darwin" or pb_change_count is None:
+            raise DispatchAborted("blocked", "blocked: clipboard ownership unverified")
+        if self._macos_pasteboard_change_count() != pb_change_count:
+            raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        self._assert_clipboard_owned(expected_seq, expected_digest)
+
+    def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
+        """Validate/stage text input BEFORE final live safety & cancellation checks."""
+        if action.kind is ActionKind.TYPE_TEXT:
+            self._validate_type_text(action.text)
+            if self.system == "linux":
+                return None
+            if self.system == "darwin":
+                if self._macos_pasteboard_change_count() is not None:
+                    seq, digest, pb_count = self._write_clipboard(action.text, hold_lease=True)
+                    return {
+                        "clipboard_prepared": True,
+                        "clipboard_seq": seq,
+                        "clipboard_digest": digest,
+                        "pb_change_count": pb_count,
+                    }
+                try:
+                    import Quartz
+
+                    if self._supports_quartz_unicode(Quartz):
+                        return {"direct_quartz_type": True}
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    "macOS text input requires AppKit clipboard verification or Quartz Unicode events"
+                )
+        return None
+
+    def release_action_prep(self, prep: dict[str, Any] | None) -> None:
+        if prep is not None and prep.get("clipboard_prepared"):
+            seq = prep.get("clipboard_seq")
+            if isinstance(seq, int):
+                self._release_clipboard_lease(seq)
 
     def _select_mss_monitor(self, sct: Any) -> dict[str, int]:
         idx = min(self.monitor_index, len(sct.monitors) - 1)
@@ -167,33 +410,197 @@ class LocalDesktopRuntime(DesktopRuntime):
     def capture_image(self) -> Image.Image:
         return self._grab_mss()
 
+    @staticmethod
+    def _macos_foreground_inprocess() -> WindowInfo | None:
+        try:
+            import AppKit
+            import Quartz
+        except Exception:
+            return None
+        ws_cls = getattr(AppKit, "NSWorkspace", None)
+        copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
+        if ws_cls is None or not callable(copy_fn):
+            return None
+        try:
+            ws = ws_cls.sharedWorkspace()
+            app = ws.frontmostApplication()
+            if app is None:
+                return WindowInfo(readable=False)
+            pid = _parse_positive_int(app.processIdentifier())
+            app_name = str(app.localizedName() or "").strip()
+            if pid is None or not app_name:
+                return WindowInfo(readable=False)
+            opts = int(getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1)) | int(
+                getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
+            )
+            null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
+            windows = copy_fn(opts, null_wid) or []
+            app_after = ws.frontmostApplication()
+            if app_after is None:
+                return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+            pid_after = _parse_positive_int(app_after.processIdentifier())
+            app_name_after = str(app_after.localizedName() or "").strip()
+            if pid_after != pid or app_name_after != app_name:
+                return WindowInfo(
+                    title="",
+                    app_name=app_name_after or app_name,
+                    owner_name=app_name,
+                    window_id="",
+                    readable=False,
+                )
+            for win in windows:
+                layer = win.get("kCGWindowLayer", 0)
+                if isinstance(layer, bool) or layer != 0:
+                    continue
+                alpha = win.get("kCGWindowAlpha", 1.0)
+                if isinstance(alpha, int | float) and alpha <= 0:
+                    continue
+                # First visible layer-0 window unconditionally determines target identity.
+                owner_pid = _parse_positive_int(win.get("kCGWindowOwnerPID"))
+                win_num = _parse_positive_int(win.get("kCGWindowNumber"))
+                owner_name = str(win.get("kCGWindowOwnerName") or "").strip()
+                title = str(win.get("kCGWindowName") or "").strip()
+                if owner_pid != pid or win_num is None:
+                    return WindowInfo(
+                        title=title,
+                        app_name=app_name,
+                        owner_name=owner_name,
+                        window_id="",
+                        readable=False,
+                    )
+                return WindowInfo(
+                    title=title,
+                    app_name=app_name,
+                    owner_name=owner_name,
+                    window_id=f"cgwin:{pid}:{win_num}",
+                    readable=True,
+                )
+            return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+        except Exception:
+            return None
+
     def foreground_window(self) -> WindowInfo:
-        if self.system == "linux" and shutil.which("xdotool"):
-            proc = subprocess.run(
-                ["xdotool", "getactivewindow", "getwindowname"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2,
-            )
-            if proc.returncode == 0:
-                return WindowInfo(title=proc.stdout.strip())
-        elif self.system == "darwin":
+        if self.system == "linux":
+            if not shutil.which("xdotool"):
+                return WindowInfo(readable=False)
+            try:
+                proc_id = subprocess.run(
+                    ["xdotool", "getactivewindow"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                if proc_id.returncode != 0:
+                    return WindowInfo(readable=False)
+                wid_int = _parse_positive_int(proc_id.stdout)
+                if wid_int is None:
+                    return WindowInfo(readable=False)
+                wid = str(wid_int)
+                proc_name = subprocess.run(
+                    ["xdotool", "getwindowname", wid],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                if proc_name.returncode != 0:
+                    return WindowInfo(readable=False)
+                title = proc_name.stdout.strip()
+                proc_cls = subprocess.run(
+                    ["xdotool", "getwindowclassname", wid],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                if proc_cls.returncode != 0:
+                    return WindowInfo(readable=False)
+                app_name = proc_cls.stdout.strip()
+                if not app_name:
+                    return WindowInfo(readable=False)
+                proc_id2 = subprocess.run(
+                    ["xdotool", "getactivewindow"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                if proc_id2.returncode != 0 or _parse_positive_int(proc_id2.stdout) != wid_int:
+                    return WindowInfo(readable=False)
+                return WindowInfo(
+                    title=title, app_name=app_name, window_id=f"x11:{wid}", readable=True
+                )
+            except Exception:
+                return WindowInfo(readable=False)
+        if self.system == "darwin":
+            fast_win = self._macos_foreground_inprocess()
+            if fast_win is not None:
+                return fast_win
             script = (
-                'tell application "System Events" to get {name, title of front window} '
-                "of first application process whose frontmost is true"
+                'tell application "System Events"\n'
+                "set p to first application process whose frontmost is true\n"
+                "set appName to name of p\n"
+                "set appPid to unix id of p\n"
+                'set winTitle to ""\n'
+                'set winId to ""\n'
+                "try\n"
+                "set w to front window of p\n"
+                "try\n"
+                "set winTitle to title of w\n"
+                "end try\n"
+                "try\n"
+                'set winId to (value of attribute "AXWindowNumber" of w) as text\n'
+                "on error\n"
+                "try\n"
+                "set winId to (id of w) as text\n"
+                "end try\n"
+                "end try\n"
+                "end try\n"
+                "return appName & tab & (appPid as text) & tab & winId & tab & winTitle\n"
+                "end tell"
             )
-            proc = subprocess.run(
-                ["osascript", "-e", script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                parts = [p.strip() for p in proc.stdout.strip().split(",", 1)]
-                return WindowInfo(app_name=parts[0], title=parts[-1])
-        return WindowInfo()
+            try:
+                proc = subprocess.run(
+                    ["osascript", "-e", script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                raw = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+                if not raw:
+                    return WindowInfo(readable=False)
+                if "\t" in raw:
+                    parts = raw.split("\t", 3)
+                    app_name = parts[0].strip()
+                    pid_int = _parse_positive_int(parts[1]) if len(parts) > 1 else None
+                    wid_raw = parts[2].strip() if len(parts) > 2 else ""
+                    wid_int = _parse_positive_int(wid_raw) if wid_raw else None
+                    title = parts[3].strip() if len(parts) > 3 else ""
+                    if not app_name or pid_int is None or (wid_raw and wid_int is None):
+                        return WindowInfo(
+                            title=title, app_name=app_name, window_id="", readable=False
+                        )
+                    window_id = f"macos:{pid_int}:{wid_int}" if wid_int is not None else ""
+                    return WindowInfo(
+                        title=title,
+                        app_name=app_name,
+                        window_id=window_id,
+                        readable=True,
+                    )
+                parts = [p.strip() for p in raw.split(",", 1)]
+                if not parts[0]:
+                    return WindowInfo(readable=False)
+                return WindowInfo(
+                    app_name=parts[0],
+                    title=parts[1] if len(parts) > 1 else "",
+                    window_id="",
+                    readable=True,
+                )
+            except Exception:
+                return WindowInfo(readable=False)
+        return WindowInfo(readable=False)
 
     def pointer_position(self) -> tuple[int, int] | None:
         if self.system == "linux" and shutil.which("xdotool"):
@@ -245,11 +652,34 @@ class LocalDesktopRuntime(DesktopRuntime):
                 detail=detail,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
+        except DispatchAborted:
+            if self._get_pinned_prep() is not None:
+                raise
+            return ExecutionReceipt(
+                action_id=action_id,
+                ok=False,
+                detail="aborted before input",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except _SubprocessTimeoutError:
+            return ExecutionReceipt(
+                action_id=action_id,
+                ok=False,
+                detail=f"dispatch_timeout:{action.kind.value}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except _SubprocessCalledProcessError as exc:
+            return ExecutionReceipt(
+                action_id=action_id,
+                ok=False,
+                detail=f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
         except Exception as exc:
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=False,
-                detail=str(exc),
+                detail=f"dispatch_error:{action.kind.value}:{type(exc).__name__}",
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
@@ -265,6 +695,8 @@ class LocalDesktopRuntime(DesktopRuntime):
             subprocess.run(
                 ["xdotool", "mousemove", "--sync", str(px), str(py)], check=True, timeout=5
             )
+            if action.kind is not ActionKind.MOVE:
+                self._recheck_before_input((px, py))
             if action.kind is ActionKind.CLICK:
                 subprocess.run(["xdotool", "click", "1"], check=True, timeout=5)
             elif action.kind is ActionKind.DOUBLE_CLICK:
@@ -303,6 +735,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 subprocess.run(
                     ["xdotool", "mousemove", "--sync", str(px), str(py)], check=True, timeout=5
                 )
+                self._recheck_before_input((px, py))
             dx = clamp_scroll(action.delta_x)
             dy = clamp_scroll(action.delta_y)
             if dy != 0:
@@ -311,20 +744,23 @@ class LocalDesktopRuntime(DesktopRuntime):
                     ["xdotool", "click", "--repeat", str(abs(dy)), v_btn], check=True, timeout=5
                 )
             if dx != 0:
+                if dy != 0:
+                    self._recheck_before_input(None)
                 h_btn = "6" if dx < 0 else "7"
                 subprocess.run(
                     ["xdotool", "click", "--repeat", str(abs(dx)), h_btn], check=True, timeout=5
                 )
             return f"x11 scroll dx={dx} dy={dy}"
         if action.kind is ActionKind.TYPE_TEXT:
+            self._validate_type_text(action.text)
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
             subprocess.run(
-                ["xclip", "-selection", "clipboard"],
-                input=action.text.encode("utf-8"),
+                ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", action.text],
                 check=True,
                 timeout=5,
             )
-            subprocess.run(["xdotool", "key", "ctrl+v"], check=True, timeout=5)
-            return f"x11 paste {len(action.text)} chars"
+            return f"x11 type {len(action.text)} chars"
         if action.kind is ActionKind.HOTKEY:
             canonical = parse_canonical_hotkey(action.keys)
             combo = "+".join(self._x11_key(k) for k in canonical)
@@ -416,16 +852,50 @@ class LocalDesktopRuntime(DesktopRuntime):
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             return f"macos scroll dx={dx} dy={dy}"
         if action.kind is ActionKind.TYPE_TEXT:
-            subprocess.run(["pbcopy"], input=action.text.encode("utf-8"), check=True, timeout=5)
-            subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    'tell application "System Events" to keystroke "v" using command down',
-                ],
-                check=True,
-                timeout=5,
+            self._validate_type_text(action.text)
+            prep = self._get_pinned_prep() or {}
+            use_direct_quartz = bool(prep.get("direct_quartz_type")) or (
+                not prep.get("clipboard_prepared")
+                and self._macos_pasteboard_change_count() is None
+                and self._supports_quartz_unicode(Quartz)
             )
+            if use_direct_quartz:
+                if self._is_dispatch_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
+                for idx, chunk in enumerate(self._chunk_utf16(action.text)):
+                    if idx > 0:
+                        self._recheck_before_input(None)
+                    u16_len = len(chunk.encode("utf-16-le")) // 2
+                    ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+                    Quartz.CGEventKeyboardSetUnicodeString(ev_down, u16_len, chunk)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+                    ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+                    Quartz.CGEventKeyboardSetUnicodeString(ev_up, u16_len, chunk)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+                return f"macos type {len(action.text)} chars"
+            direct_lease: int | None = None
+            try:
+                if prep.get("clipboard_prepared"):
+                    self.verify_action_prep_fast(prep)
+                else:
+                    direct_lease, _digest, pb_count = self._write_clipboard(
+                        action.text, hold_lease=True
+                    )
+                    if self._is_dispatch_cancelled():
+                        raise DispatchAborted("cancelled", "cancelled")
+                    if self._macos_pasteboard_change_count() != pb_count:
+                        raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
+                subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to keystroke "v" using command down',
+                    ],
+                    check=True,
+                    timeout=5,
+                )
+            finally:
+                self._release_clipboard_lease(direct_lease)
             return f"macos paste {len(action.text)} chars"
         if action.kind is ActionKind.OPEN_APP:
             cmd = ["open", action.text] if "://" in action.text else ["open", "-a", action.text]

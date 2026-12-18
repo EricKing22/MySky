@@ -48,3 +48,9 @@ outputs/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local desktop frontend build artifacts & project-local runtime state
+.mysky/
+.electron-data/
+desktop/node_modules/
+desktop/dist/

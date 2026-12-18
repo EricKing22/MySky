@@ -1,0 +1,1486 @@
+"""Local loopback-only UI daemon for the MySky desktop capsule and Preferences window.
+
+Security & lifecycle invariants:
+- Strictly loopback-only with non-empty per-process `ui_token`, `Host` validation, exact
+  same-origin `(scheme, host, port)` `Origin` checks, `Sec-Fetch-Site` enforcement, strict CSP,
+  and zero CORS `*`.
+- WebSocket authentication NEVER uses URL query parameters (preventing log leakage): clients
+  authenticate via `X-MySky-UI-Token` header or a single-use, scope-bound, 15s-TTL ticket
+  minted by `POST /api/ws-ticket` and transmitted in `Sec-WebSocket-Protocol`.
+- Gateway URLs reject embedded userinfo and credential query parameters; bearer tokens bind
+  strictly to normalized `(is_tls, host, port)` origins, clear on origin change/downgrade,
+  reject cross-origin `expected_gateway_url` updates (409), and forbid HTTP/WS redirects.
+- Settings persistence uses cross-process `flock` with stat-checked reads, unique `0o600` temp
+  files in a `0o700` directory, never writes env-default tokens, persists explicit clears,
+  drops orphaned disk tokens if `gateway_url` is corrupt, and persists before mutating memory.
+- Task start/stop/supersede/disconnect mutate state strictly on the event loop; worker threads
+  never write `_state` directly; confirmations require strict boolean replies, exact non-empty
+  `request_id`, and single-shot atomic consumption.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import json
+import os
+import pathlib
+import secrets
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+import websockets
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from . import __version__
+from .client.controller import MySkyController
+from .config import AppSettings, gateway_origin_key, parse_gateway_url
+from .protocol import ActionKind, DesktopAction, ExecutionReceipt
+from .runtime import DesktopRuntime, LocalDesktopRuntime, VirtualDesktopRuntime
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+WorkMode = Literal["continuous", "step"]
+VoiceChannel = Literal["gateway", "off"]
+SafetyMode = Literal["supervised", "guide", "autonomous"]
+AuthTokenSource = Literal["none", "env", "user", "cleared"]
+WsScope = Literal["hud", "audio"]
+
+UI_TOKEN_HEADER = "x-mysky-ui-token"
+WS_SUBPROTOCOL = "mysky.ui.v1"
+WS_TICKET_PREFIX = "mysky-ticket."
+DEFAULT_UI_PORT = 8765
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
+    "work_mode",
+    "voice_channel",
+    "voice_auto_send",
+    "voice_tts",
+    "safety_mode",
+    "confirm_destructive",
+    "takeover_guard",
+    "record_session",
+    "max_fps",
+    "max_steps",
+    "protected_titles",
+)
+
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+_DEFAULT_PROTECTED_TITLES: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keychain",
+    "password",
+    "system settings",
+)
+
+
+def _default_state_dir() -> pathlib.Path:
+    env_home = os.environ.get("MYSKY_HOME", "").strip()
+    if env_home:
+        return pathlib.Path(env_home).expanduser()
+    return pathlib.Path.cwd() / ".mysky"
+
+
+def _default_dist_dir() -> pathlib.Path:
+    env_dist = os.environ.get("MYSKY_UI_DIST", "").strip()
+    if env_dist:
+        return pathlib.Path(env_dist).expanduser()
+    return pathlib.Path(__file__).resolve().parents[2] / "desktop" / "dist"
+
+
+def _chmod_best_effort(path: pathlib.Path, mode: int) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
+
+
+def derive_gateway_endpoints(gateway_url: str) -> tuple[str, str]:
+    """Derive `(health_http_url, audio_ws_url)` from a canonical MySky gateway URL."""
+    is_tls, _, _, normalized = parse_gateway_url(gateway_url)
+    parsed = urlsplit(normalized)
+    base_path = parsed.path or ""
+    if base_path.endswith("/ws/session"):
+        base_path = base_path[: -len("/ws/session")]
+    elif base_path.endswith("/healthz"):
+        base_path = base_path[: -len("/healthz")]
+    base_path = base_path.rstrip("/")
+
+    http_scheme = "https" if is_tls else "http"
+    ws_scheme = "wss" if is_tls else "ws"
+    health_url = urlunsplit((http_scheme, parsed.netloc, f"{base_path}/healthz", "", ""))
+    audio_ws_url = urlunsplit((ws_scheme, parsed.netloc, f"{base_path}/ws/audio", "", ""))
+    return health_url, audio_ws_url
+
+
+def derive_gateway_http_health(gateway_url: str) -> str:
+    return derive_gateway_endpoints(gateway_url)[0]
+
+
+def derive_gateway_audio_ws(gateway_url: str) -> str:
+    return derive_gateway_endpoints(gateway_url)[1]
+
+
+def _normalize_host_header(host_header: str | None) -> tuple[str, int | None] | None:
+    raw = (host_header or "").strip()
+    if not raw or any(ch.isspace() or ch in "/@\\?" for ch in raw):
+        return None
+    parsed = urlsplit(f"http://{raw}")
+    if parsed.username is not None or parsed.password is not None or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return parsed.hostname.lower(), port
+
+
+def _is_trusted_request(
+    *,
+    req_scheme: str,
+    host_header: str | None,
+    origin_header: str | None,
+    sec_fetch_site: str | None,
+    client_host: str | None,
+) -> tuple[bool, str]:
+    """Enforce loopback-only `Host`, exact same-origin `(scheme, host, port)`, and `Sec-Fetch-Site`."""
+    is_testclient = client_host == "testclient"
+    parsed_host = _normalize_host_header(host_header)
+    if parsed_host is None:
+        return False, "Invalid Host header"
+    req_host, req_port = parsed_host
+    allowed_hosts = _LOOPBACK_HOSTS | ({"testserver"} if is_testclient else set())
+    if req_host not in allowed_hosts:
+        return False, "Non-loopback Host header rejected"
+
+    if sec_fetch_site:
+        sfs = sec_fetch_site.strip().lower()
+        if sfs not in {"same-origin", "none"}:
+            return False, "Cross-site request rejected"
+
+    expected_scheme = "https" if req_scheme.lower() in {"https", "wss"} else "http"
+    if origin_header is not None and origin_header.strip() != "":
+        raw_origin = origin_header.strip()
+        if raw_origin.lower() == "null":
+            return False, "Null Origin rejected"
+        parsed_origin = urlsplit(raw_origin)
+        if (
+            parsed_origin.scheme != expected_scheme
+            or not parsed_origin.hostname
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path not in {"", "/"}
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            return False, "Origin scheme or format rejected"
+        try:
+            origin_port = parsed_origin.port
+        except ValueError:
+            return False, "Malformed Origin port rejected"
+        origin_host = parsed_origin.hostname.lower()
+        if origin_host not in allowed_hosts:
+            return False, "Untrusted Origin rejected"
+        default_port = 443 if expected_scheme == "https" else 80
+        eff_req_port = req_port if req_port is not None else default_port
+        eff_origin_port = origin_port if origin_port is not None else default_port
+        if origin_host != req_host or eff_origin_port != eff_req_port:
+            return False, "Cross-origin request rejected"
+
+    return True, "ok"
+
+
+def _token_matches(expected: str, supplied: str | None) -> bool:
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(supplied, expected)
+
+
+def _sanitize_error_detail(exc: Exception) -> str:
+    """Return a concise error summary without leaking URLs or credential substrings."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "gateway probe timed out"
+    if isinstance(exc, httpx.ConnectError):
+        return "gateway connection refused or unreachable"
+    if isinstance(exc, httpx.HTTPError):
+        return f"gateway HTTP error ({type(exc).__name__})"
+    return f"probe failed ({type(exc).__name__})"
+
+
+class _WsTicketStore:
+    """Single-use, scope-bound, short-TTL WebSocket ticket issuer (avoids URL query tokens)."""
+
+    def __init__(self, ttl_s: float = 15.0, max_active: int = 64) -> None:
+        self._ttl_s = ttl_s
+        self._max_active = max_active
+        self._lock = threading.Lock()
+        self._tickets: dict[str, tuple[WsScope, float]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [tok for tok, (_, exp) in self._tickets.items() if exp <= now]
+        for tok in expired:
+            self._tickets.pop(tok, None)
+
+    def issue(self, scope: WsScope) -> tuple[str, int]:
+        now = time.monotonic()
+        ticket = secrets.token_urlsafe(24)
+        with self._lock:
+            self._prune_locked(now)
+            while len(self._tickets) >= self._max_active:
+                oldest = next(iter(self._tickets))
+                self._tickets.pop(oldest, None)
+            self._tickets[ticket] = (scope, now + self._ttl_s)
+        return ticket, int(self._ttl_s)
+
+    def consume(self, ticket: str | None, scope: WsScope) -> bool:
+        if not ticket:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            rec = self._tickets.pop(ticket, None)
+        if rec is None:
+            return False
+        rec_scope, exp = rec
+        return rec_scope == scope and exp > now
+
+
+class UiSettings(BaseModel):
+    """Unified, validated user-configurable preferences for the MySky desktop UI."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    work_mode: WorkMode = "continuous"
+    voice_channel: VoiceChannel = "gateway"
+    voice_auto_send: bool = True
+    voice_tts: bool = False
+    safety_mode: SafetyMode = "supervised"
+    confirm_destructive: bool = True
+    takeover_guard: bool = True
+    record_session: bool = False
+    gateway_url: str = "ws://127.0.0.1:8000/ws/session"
+    gateway_auth_token: str = ""
+    auth_token_source: AuthTokenSource = "none"
+    max_fps: float = Field(default=4.0, ge=0.5, le=15.0)
+    max_steps: int = Field(default=20, ge=1, le=100)
+    protected_titles: list[str] = Field(default_factory=lambda: list(_DEFAULT_PROTECTED_TITLES))
+    revision: int = Field(default=1, ge=1)
+
+    @field_validator("gateway_url")
+    @classmethod
+    def _validate_gateway_url(cls, value: str) -> str:
+        _, _, _, normalized = parse_gateway_url(value)
+        return normalized
+
+    @field_validator("protected_titles")
+    @classmethod
+    def _normalize_protected_titles(cls, value: list[str]) -> list[str]:
+        cleaned = [str(item).strip().lower() for item in value if str(item).strip()]
+        return cleaned or list(_DEFAULT_PROTECTED_TITLES)
+
+    @classmethod
+    def from_app_settings(cls, cfg: AppSettings) -> UiSettings:
+        token = cfg.gateway.auth_token.strip()
+        return cls(
+            safety_mode=cfg.safety.mode,
+            confirm_destructive=cfg.safety.require_confirm_for_destructive,
+            gateway_url=cfg.gateway_url,
+            gateway_auth_token=token,
+            auth_token_source="env" if token else "none",
+            max_fps=min(15.0, max(0.5, cfg.gateway.max_fps)),
+            max_steps=min(100, max(1, cfg.safety.max_steps)),
+            protected_titles=list(cfg.safety.protected_titles),
+        )
+
+    def public_dict(self) -> dict[str, Any]:
+        """Serialize safe settings without exposing secret token values."""
+        data = self.model_dump(exclude={"gateway_auth_token", "auth_token_source"})
+        data["has_auth_token"] = bool(self.gateway_auth_token)
+        return data
+
+    def disk_dict(self) -> dict[str, Any]:
+        """Serialize settings for disk persistence without accidentally writing env-default tokens."""
+        data = self.model_dump(exclude={"gateway_auth_token", "auth_token_source"})
+        if self.auth_token_source == "user" and self.gateway_auth_token:
+            data["gateway_auth_token"] = self.gateway_auth_token
+            data["auth_token_cleared"] = False
+        elif self.auth_token_source == "cleared":
+            data["auth_token_cleared"] = True
+        else:
+            data["auth_token_cleared"] = False
+        return data
+
+    def to_app_settings(self, base: AppSettings) -> AppSettings:
+        """Merge user preferences into a typed `AppSettings` for controller runs."""
+        from dataclasses import replace
+
+        takeover_px = base.safety.takeover_mouse_threshold_px if self.takeover_guard else 100_000
+        return replace(
+            base,
+            gateway=replace(
+                base.gateway,
+                auth_token=self.gateway_auth_token,
+                max_fps=self.max_fps,
+            ),
+            safety=replace(
+                base.safety,
+                mode=self.safety_mode,
+                require_confirm_for_destructive=self.confirm_destructive,
+                protected_titles=tuple(self.protected_titles),
+                takeover_mouse_threshold_px=takeover_px,
+                max_steps=self.max_steps,
+            ),
+            gateway_url=self.gateway_url,
+        )
+
+
+class UiSettingsPatch(BaseModel):
+    """Partial settings patch supporting optimistic concurrency and origin-bound token updates."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_revision: int | None = None
+    expected_gateway_url: str | None = None
+    work_mode: WorkMode | None = None
+    voice_channel: VoiceChannel | None = None
+    voice_auto_send: bool | None = None
+    voice_tts: bool | None = None
+    safety_mode: SafetyMode | None = None
+    confirm_destructive: bool | None = None
+    takeover_guard: bool | None = None
+    record_session: bool | None = None
+    gateway_url: str | None = None
+    gateway_auth_token: str | None = None
+    clear_auth_token: bool = False
+    max_fps: float | None = Field(default=None, ge=0.5, le=15.0)
+    max_steps: int | None = Field(default=None, ge=1, le=100)
+    protected_titles: list[str] | None = None
+
+
+class GatewayProbeRequest(BaseModel):
+    gateway_url: str | None = None
+    gateway_auth_token: str | None = None
+
+
+class WsTicketRequest(BaseModel):
+    scope: WsScope
+
+
+class UiSettingsStore:
+    """Thread-safe, cross-process locked JSON persistence with fresh disk-stat reads."""
+
+    def __init__(self, state_dir: pathlib.Path, defaults: UiSettings) -> None:
+        self.state_dir = state_dir
+        self.file_path = state_dir / "ui_settings.json"
+        self._lock_path = state_dir / ".ui_settings.lock"
+        self._defaults = defaults
+        self._lock = threading.Lock()
+        self._disk_stamp: tuple[int, int, int] | None = None
+        self._settings = self._load_from_disk()
+
+    def _stat_stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.file_path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_best_effort(self.state_dir, 0o700)
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        _chmod_best_effort(self._lock_path, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _decode_payload(self, raw: dict[str, Any]) -> UiSettings:
+        """Recover safely field-by-field; require an explicit valid disk `gateway_url` to retain a disk token."""
+        merged = self._defaults.model_dump()
+        url_explicit_valid = False
+        url_failed = False
+        for key in (*_EDITABLE_SETTING_FIELDS, "gateway_url", "revision"):
+            if key not in raw:
+                continue
+            trial = dict(merged)
+            trial[key] = raw[key]
+            try:
+                validated = UiSettings.model_validate(trial)
+                merged[key] = getattr(validated, key)
+                if key == "gateway_url":
+                    url_explicit_valid = True
+            except Exception:
+                if key == "gateway_url":
+                    url_failed = True
+                continue
+
+        env_origin = gateway_origin_key(self._defaults.gateway_url)
+        loaded_origin = gateway_origin_key(str(merged["gateway_url"]))
+        disk_token = raw.get("gateway_auth_token")
+        cleared_flag = bool(raw.get("auth_token_cleared", False))
+
+        if url_explicit_valid and isinstance(disk_token, str) and disk_token.strip():
+            merged["gateway_auth_token"] = disk_token.strip()
+            merged["auth_token_source"] = "user"
+        elif (
+            url_failed
+            or cleared_flag
+            or loaded_origin != env_origin
+            or (isinstance(disk_token, str) and disk_token.strip() and not url_explicit_valid)
+        ):
+            merged["gateway_auth_token"] = ""
+            merged["auth_token_source"] = "cleared" if cleared_flag else "none"
+        else:
+            merged["gateway_auth_token"] = self._defaults.gateway_auth_token
+            merged["auth_token_source"] = self._defaults.auth_token_source
+
+        return UiSettings.model_validate(merged)
+
+    def _load_from_disk(self) -> UiSettings:
+        self._disk_stamp = self._stat_stamp()
+        if self._disk_stamp is None:
+            return self._defaults.model_copy(deep=True)
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+        except Exception:
+            return self._defaults.model_copy(deep=True)
+        if not isinstance(raw, dict):
+            return self._defaults.model_copy(deep=True)
+        try:
+            return self._decode_payload(raw)
+        except Exception:
+            return self._defaults.model_copy(deep=True)
+
+    def _persist_locked(self, settings: UiSettings) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_best_effort(self.state_dir, 0o700)
+        payload = json.dumps(settings.disk_dict(), indent=2, ensure_ascii=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".ui_settings.", suffix=".tmp", dir=str(self.state_dir)
+        )
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _chmod_best_effort(tmp_path, 0o600)
+            os.replace(tmp_path, self.file_path)
+            _chmod_best_effort(self.file_path, 0o600)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def get(self) -> UiSettings:
+        with self._lock:
+            current_stamp = self._stat_stamp()
+            if current_stamp != self._disk_stamp:
+                if current_stamp is None:
+                    self._settings = self._defaults.model_copy(deep=True)
+                    self._disk_stamp = None
+                else:
+                    with self._file_lock():
+                        self._settings = self._load_from_disk()
+            return self._settings.model_copy(deep=True)
+
+    def update(self, patch: UiSettingsPatch) -> UiSettings:
+        with self._lock, self._file_lock():
+            # Always reload from disk (including when externally deleted) so stale clients cannot
+            # bypass revision checks or resurrect a deleted gateway_auth_token.
+            self._settings = self._load_from_disk()
+            cur = self._settings
+            if patch.expected_revision is not None and patch.expected_revision != cur.revision:
+                raise ValueError("stale_revision")
+
+            data = cur.model_dump()
+            patch_dict = patch.model_dump(exclude_none=True)
+
+            old_origin = gateway_origin_key(cur.gateway_url)
+            new_url = patch_dict.get("gateway_url")
+            origin_changed = False
+            if new_url is not None:
+                _, _, _, normalized_url = parse_gateway_url(new_url)
+                origin_changed = gateway_origin_key(normalized_url) != old_origin
+                data["gateway_url"] = normalized_url
+
+            supplied_token = (
+                patch.gateway_auth_token.strip()
+                if isinstance(patch.gateway_auth_token, str)
+                else None
+            )
+            if supplied_token:
+                origin_ref = patch.expected_gateway_url or new_url
+                if not origin_ref:
+                    raise ValueError("gateway_origin_required")
+                expected_origin = gateway_origin_key(origin_ref)
+                target_origin = gateway_origin_key(str(data["gateway_url"]))
+                if expected_origin != target_origin:
+                    raise ValueError("gateway_origin_mismatch")
+
+            for field_name in _EDITABLE_SETTING_FIELDS:
+                if field_name in patch_dict:
+                    data[field_name] = patch_dict[field_name]
+
+            if patch.clear_auth_token:
+                data["gateway_auth_token"] = ""
+                data["auth_token_source"] = "cleared"
+            elif supplied_token:
+                data["gateway_auth_token"] = supplied_token
+                data["auth_token_source"] = "user"
+            elif origin_changed:
+                data["gateway_auth_token"] = ""
+                data["auth_token_source"] = "cleared"
+
+            data["revision"] = cur.revision + 1
+            candidate = UiSettings.model_validate(data)
+            self._persist_locked(candidate)
+            self._settings = candidate
+            self._disk_stamp = self._stat_stamp()
+            return candidate.model_copy(deep=True)
+
+
+def _describe_action_concrete(action: DesktopAction) -> str:
+    """Always expose the concrete action kind and parameters so labels cannot mask intent."""
+    if action.kind is ActionKind.HOTKEY and action.keys:
+        return f"hotkey {'+'.join(action.keys)}"
+    if action.kind is ActionKind.TYPE_TEXT:
+        preview = action.text[:48] + ("..." if len(action.text) > 48 else "")
+        mode = "replace " if getattr(action, "replace", False) else ""
+        return f"type_text ({mode}{len(action.text)} chars): {preview!r}"
+    if action.kind is ActionKind.OPEN_APP:
+        return f"open_app {action.text[:80]!r}"
+    if action.target is not None:
+        base = f"{action.kind.value} ({action.target.x}, {action.target.y})"
+        return f"{base} — {action.label}" if action.label else base
+    return action.reason or action.kind.value
+
+
+@dataclass
+class _PendingConfirm:
+    request_id: str
+    run_id: int
+    describe: str
+    reason: str
+    event: threading.Event = field(default_factory=threading.Event)
+    approved: bool = False
+    resolved: bool = False
+    broadcasted_resolved: bool = False
+
+
+def _classify_end_reason_code(*, completed: bool, has_ask: bool, raw_reason: str) -> str:
+    """Map run outcomes onto a closed enum so session traces never store free-form model text."""
+    if completed:
+        return "completed"
+    if has_ask:
+        return "ask"
+    low = (raw_reason or "").strip().lower()
+    if low == "cancelled":
+        return "cancelled"
+    if low == "max_steps_reached":
+        return "max_steps"
+    if "takeover" in low:
+        return "takeover"
+    if "protected" in low:
+        return "protected_window"
+    if "denied" in low:
+        return "denied"
+    if "blocked" in low:
+        return "blocked"
+    if "loop guard" in low:
+        return "loop_guard"
+    if low.startswith("gateway_error"):
+        return "gateway_error"
+    return "stopped"
+
+
+class _SessionRecorder:
+    """Minimal structured JSONL session trace writer (0o700 dir, 0o600 file, no raw secrets)."""
+
+    def __init__(self, state_dir: pathlib.Path, run_id: int, goal_len: int) -> None:
+        sessions_dir = state_dir / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_best_effort(state_dir, 0o700)
+        _chmod_best_effort(sessions_dir, 0o700)
+        ts = int(time.time() * 1000)
+        self.path = sessions_dir / f"run-{ts}-{run_id}.jsonl"
+        fd = os.open(str(self.path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        os.close(fd)
+        _chmod_best_effort(self.path, 0o600)
+        self.ended = False
+        self.write({"event": "run.start", "ts_ms": ts, "run_id": run_id, "goal_len": goal_len})
+
+    def write(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+
+    def end(self, *, run_id: int, completed: bool, steps: int, reason_code: str) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        self.write(
+            {
+                "event": "run.end",
+                "ts_ms": int(time.time() * 1000),
+                "run_id": run_id,
+                "completed": completed,
+                "steps": steps,
+                "reason_code": reason_code[:80],
+            }
+        )
+
+
+class UiControlHub:
+    """Coordinates active controller execution, HUD WebSocket clients, and confirmations."""
+
+    def __init__(
+        self,
+        base_settings: AppSettings,
+        store: UiSettingsStore,
+        *,
+        virtual_runtime: bool = False,
+        runtime_factory: Callable[[], DesktopRuntime] | None = None,
+    ) -> None:
+        self._base_settings = base_settings
+        self._store = store
+        self._virtual_runtime = virtual_runtime
+        self._runtime_factory = runtime_factory
+        self._clients: set[Any] = set()
+        self._task: asyncio.Task[None] | None = None
+        self._ready_event: asyncio.Event | None = None
+        self._controller: MySkyController | None = None
+        self._active_recorder: tuple[int, _SessionRecorder] | None = None
+        self._state: Literal["idle", "running", "waiting_user"] = "idle"
+        self._goal: str = ""
+        self._step: int = 0
+        self._run_id: int = 0
+        self._confirm_lock = threading.Lock()
+        self._pending_confirm: _PendingConfirm | None = None
+
+    def _make_runtime(self) -> DesktopRuntime:
+        if self._runtime_factory is not None:
+            return self._runtime_factory()
+        return VirtualDesktopRuntime() if self._virtual_runtime else LocalDesktopRuntime()
+
+    def status_dict(self) -> dict[str, Any]:
+        ui_cfg = self._store.get()
+        with self._confirm_lock:
+            pending = self._pending_confirm
+            confirm_payload = (
+                {
+                    "request_id": pending.request_id,
+                    "describe": pending.describe,
+                    "reason": pending.reason,
+                }
+                if pending is not None and not pending.resolved
+                else None
+            )
+        return {
+            "state": self._state,
+            "active": self._state in {"running", "waiting_user"},
+            "goal": self._goal,
+            "step": self._step,
+            "runtime": "virtual" if self._virtual_runtime else "desktop",
+            "gateway_url": ui_cfg.gateway_url,
+            "work_mode": ui_cfg.work_mode,
+            "confirmation": confirm_payload,
+        }
+
+    async def register(self, ws: Any) -> None:
+        self._clients.add(ws)
+        await self._send_safe(
+            ws,
+            {
+                "type": "snapshot",
+                "status": self.status_dict(),
+                "settings": self._store.get().public_dict(),
+            },
+        )
+
+    def unregister(self, ws: Any) -> None:
+        was_present = ws in self._clients
+        self._clients.discard(ws)
+        if was_present and not self._clients and (self._task is not None or self._state != "idle"):
+            self._invalidate_active_sync()
+
+    async def _send_safe(self, ws: Any, payload: dict[str, Any]) -> bool:
+        try:
+            await asyncio.wait_for(ws.send_json(payload), timeout=5.0)
+            return True
+        except Exception:
+            return False
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        dead: list[Any] = []
+        for ws in list(self._clients):
+            if not await self._send_safe(ws, payload):
+                dead.append(ws)
+        for ws in dead:
+            self.unregister(ws)
+
+    async def broadcast_settings(self) -> None:
+        await self.broadcast(
+            {"type": "settings.updated", "settings": self._store.get().public_dict()}
+        )
+
+    def _deny_pending_confirm_sync(self) -> tuple[str, _PendingConfirm] | None:
+        with self._confirm_lock:
+            pending = self._pending_confirm
+            if pending is None or pending.resolved:
+                self._pending_confirm = None
+                return None
+            pending.resolved = True
+            pending.approved = False
+            pending.broadcasted_resolved = True
+            self._pending_confirm = None
+            pending.event.set()
+            return pending.request_id, pending
+
+    def _invalidate_active_sync(
+        self,
+    ) -> tuple[asyncio.Task[None] | None, bool, str | None]:
+        """Synchronously cancel active controller/task and bump generation on the event loop."""
+        had_active = (self._task is not None and not self._task.done()) or self._state != "idle"
+        self._run_id += 1
+        denied = self._deny_pending_confirm_sync()
+        ctrl = self._controller
+        task = self._task
+        ready = self._ready_event
+        active_rec = self._active_recorder
+        prev_step = self._step
+        self._controller = None
+        self._task = None
+        self._ready_event = None
+        self._active_recorder = None
+        self._state = "idle"
+        self._goal = ""
+        self._step = 0
+        if active_rec is not None:
+            rec_run_id, rec = active_rec
+            with contextlib.suppress(OSError):
+                rec.end(
+                    run_id=rec_run_id, completed=False, steps=prev_step, reason_code="cancelled"
+                )
+        if ctrl is not None:
+            ctrl.cancel()
+        if ready is not None:
+            ready.set()
+        if task is not None and not task.done():
+            task.cancel()
+        return task, had_active, (denied[0] if denied else None)
+
+    def resolve_confirm(self, request_id: Any, approved: Any) -> bool:
+        """Atomically resolve a pending confirmation with strict type & exact-ID validation."""
+        if not isinstance(request_id, str) or not request_id.strip():
+            return False
+        if not isinstance(approved, bool):
+            return False
+        with self._confirm_lock:
+            pending = self._pending_confirm
+            if pending is None or pending.resolved:
+                return False
+            if pending.request_id != request_id or pending.run_id != self._run_id:
+                return False
+            pending.resolved = True
+            pending.approved = approved
+            self._pending_confirm = None
+            pending.event.set()
+            return True
+
+    async def _enter_waiting_confirm(self, run_id: int, pending: _PendingConfirm) -> None:
+        """Event-loop-only state transition avoiding worker-thread TOCTOU races."""
+        if run_id != self._run_id or pending.resolved:
+            return
+        self._state = "waiting_user"
+        await self.broadcast(
+            {
+                "type": "confirm.request",
+                "request_id": pending.request_id,
+                "describe": pending.describe,
+                "reason": pending.reason,
+                "status": self.status_dict(),
+            }
+        )
+
+    async def _leave_waiting_confirm(
+        self, run_id: int, pending: _PendingConfirm, approved: bool
+    ) -> None:
+        if run_id == self._run_id and self._state == "waiting_user":
+            self._state = "running"
+        with self._confirm_lock:
+            if pending.broadcasted_resolved:
+                return
+            pending.broadcasted_resolved = True
+        await self.broadcast(
+            {
+                "type": "confirm.resolved",
+                "request_id": pending.request_id,
+                "approved": approved,
+                "status": self.status_dict(),
+            }
+        )
+
+    def _make_confirm_callback(
+        self, loop: asyncio.AbstractEventLoop, run_id: int
+    ) -> Callable[[DesktopAction, str], bool]:
+        def _confirm(action: DesktopAction, reason: str) -> bool:
+            if run_id != self._run_id:
+                return False
+            req_id = f"cfm-{secrets.token_hex(6)}"
+            describe = _describe_action_concrete(action)
+            pending = _PendingConfirm(
+                request_id=req_id, run_id=run_id, describe=describe, reason=reason
+            )
+            with self._confirm_lock:
+                if run_id != self._run_id:
+                    return False
+                self._pending_confirm = pending
+            asyncio.run_coroutine_threadsafe(self._enter_waiting_confirm(run_id, pending), loop)
+            signaled = pending.event.wait(timeout=60.0)
+            with self._confirm_lock:
+                if not pending.resolved:
+                    pending.resolved = True
+                    pending.approved = False
+                if self._pending_confirm is pending:
+                    self._pending_confirm = None
+                approved = bool(signaled and pending.approved and run_id == self._run_id)
+            asyncio.run_coroutine_threadsafe(
+                self._leave_waiting_confirm(run_id, pending, approved), loop
+            )
+            return approved
+
+        return _confirm
+
+    async def start_goal(self, goal: str) -> bool:
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            return False
+
+        prev_task, _, denied_req = self._invalidate_active_sync()
+        run_id = self._run_id
+        loop = asyncio.get_running_loop()
+        ui_cfg = self._store.get()
+        app_cfg = ui_cfg.to_app_settings(self._base_settings)
+        runtime = self._make_runtime()
+        last_ask: list[str] = []
+
+        recorder: _SessionRecorder | None = None
+        if ui_cfg.record_session:
+            with contextlib.suppress(OSError):
+                recorder = _SessionRecorder(self._store.state_dir, run_id, len(clean_goal))
+
+        def _on_step(step: int, action: DesktopAction, receipt: ExecutionReceipt) -> None:
+            if run_id != self._run_id:
+                return
+            self._step = step
+            if action.kind is ActionKind.ASK:
+                last_ask.append(action.reason or "需要你补充信息或确认下一步")
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.write(
+                        {
+                            "event": "step",
+                            "ts_ms": int(time.time() * 1000),
+                            "run_id": run_id,
+                            "step": step,
+                            "action_kind": action.kind.value,
+                            "target": [action.target.x, action.target.y]
+                            if action.target is not None
+                            else None,
+                            "keys": list(action.keys) if action.keys else None,
+                            "ok": receipt.ok,
+                            "blocked": receipt.blocked,
+                            "denied": receipt.denied,
+                            "latency_ms": round(receipt.latency_ms, 2),
+                        }
+                    )
+            if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
+                return
+            desc = _describe_action_concrete(action)
+            asyncio.run_coroutine_threadsafe(
+                self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "action",
+                        "step": step,
+                        "text": desc,
+                        "ok": receipt.ok,
+                    }
+                ),
+                loop,
+            )
+
+        controller = MySkyController(
+            runtime,
+            app_cfg,
+            confirm_callback=self._make_confirm_callback(loop, run_id),
+            on_step=_on_step,
+        )
+        ready_event = asyncio.Event()
+        task = asyncio.create_task(
+            self._run_worker(
+                run_id, controller, clean_goal, ui_cfg, ready_event, prev_task, last_ask, recorder
+            )
+        )
+        self._controller = controller
+        self._task = task
+        self._ready_event = ready_event
+        self._active_recorder = (run_id, recorder) if recorder is not None else None
+        if recorder is not None:
+
+            def _ensure_rec_closed(
+                _t: asyncio.Task[None],
+                rec: _SessionRecorder = recorder,
+                rid: int = run_id,
+            ) -> None:
+                with contextlib.suppress(OSError):
+                    rec.end(run_id=rid, completed=False, steps=0, reason_code="cancelled")
+
+            task.add_done_callback(_ensure_rec_closed)
+        self._state = "running"
+        self._goal = clean_goal
+        self._step = 0
+
+        if denied_req:
+            await self.broadcast(
+                {
+                    "type": "confirm.resolved",
+                    "request_id": denied_req,
+                    "approved": False,
+                    "status": self.status_dict(),
+                }
+            )
+        await self.broadcast({"type": "status", "status": self.status_dict()})
+        if self._run_id == run_id and self._ready_event is ready_event:
+            ready_event.set()
+            return True
+        ready_event.set()
+        return False
+
+    async def stop_goal(self, reason: str = "stopped_by_user") -> bool:
+        task, had_active, denied_req = self._invalidate_active_sync()
+        if task is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+        if denied_req:
+            await self.broadcast(
+                {
+                    "type": "confirm.resolved",
+                    "request_id": denied_req,
+                    "approved": False,
+                    "status": self.status_dict(),
+                }
+            )
+        if had_active:
+            await self.broadcast(
+                {
+                    "type": "notice",
+                    "kind": "done",
+                    "text": f"已停止当前操作（{reason}）",
+                    "ok": True,
+                }
+            )
+        await self.broadcast({"type": "status", "status": self.status_dict()})
+        return had_active
+
+    async def _run_worker(
+        self,
+        run_id: int,
+        controller: MySkyController,
+        goal: str,
+        ui_cfg: UiSettings,
+        ready_event: asyncio.Event,
+        prev_task: asyncio.Task[None] | None,
+        last_ask: list[str],
+        recorder: _SessionRecorder | None,
+    ) -> None:
+        end_completed = False
+        end_steps = 0
+        end_reason = "cancelled"
+        try:
+            if prev_task is not None and not prev_task.done():
+                with contextlib.suppress(BaseException):
+                    await prev_task
+            await ready_event.wait()
+            if run_id != self._run_id or self._controller is not controller:
+                return
+            summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
+            end_completed = summary.completed
+            end_steps = summary.steps
+            end_reason = _classify_end_reason_code(
+                completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
+            )
+            if run_id != self._run_id:
+                return
+            if summary.completed:
+                await self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "done",
+                        "text": summary.reason or "已完成",
+                        "ok": True,
+                    }
+                )
+            elif last_ask:
+                await self.broadcast(
+                    {"type": "notice", "kind": "ask", "text": last_ask[-1], "ok": True}
+                )
+            elif summary.reason != "cancelled":
+                await self.broadcast(
+                    {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
+                )
+        except asyncio.CancelledError:
+            controller.cancel()
+            end_reason = "cancelled"
+            raise
+        except Exception as exc:
+            end_reason = f"error:{type(exc).__name__}"
+            if run_id == self._run_id:
+                await self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "error",
+                        "text": f"执行连接异常：{type(exc).__name__}",
+                        "ok": False,
+                    }
+                )
+        finally:
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.end(
+                        run_id=run_id,
+                        completed=end_completed,
+                        steps=end_steps,
+                        reason_code=end_reason,
+                    )
+            if run_id == self._run_id:
+                denied = self._deny_pending_confirm_sync()
+                self._state = "idle"
+                self._controller = None
+                self._task = None
+                self._ready_event = None
+                if self._active_recorder is not None and self._active_recorder[0] == run_id:
+                    self._active_recorder = None
+                if denied is not None:
+                    await self.broadcast(
+                        {
+                            "type": "confirm.resolved",
+                            "request_id": denied[0],
+                            "approved": False,
+                            "status": self.status_dict(),
+                        }
+                    )
+                await self.broadcast({"type": "status", "status": self.status_dict()})
+
+    async def close(self) -> None:
+        await self.stop_goal("shutdown")
+
+
+def create_ui_app(
+    settings: AppSettings | None = None,
+    *,
+    virtual_runtime: bool = False,
+    runtime_factory: Callable[[], DesktopRuntime] | None = None,
+    state_dir: pathlib.Path | None = None,
+    dist_dir: pathlib.Path | None = None,
+    ui_token: str | None = None,
+) -> FastAPI:
+    """Create the local FastAPI + WebSocket UI daemon app for the MySky desktop shell."""
+    base_cfg = settings or AppSettings.from_env()
+    resolved_state_dir = state_dir or _default_state_dir()
+    resolved_dist_dir = (dist_dir or _default_dist_dir()).resolve()
+    if ui_token is not None:
+        resolved_token = ui_token.strip()
+        if not resolved_token:
+            raise ValueError("ui_token must be non-empty when explicitly supplied")
+    else:
+        resolved_token = os.environ.get("MYSKY_UI_TOKEN", "").strip() or secrets.token_urlsafe(32)
+
+    instance_id = secrets.token_hex(8)
+    tickets = _WsTicketStore()
+    defaults = UiSettings.from_app_settings(base_cfg)
+    store = UiSettingsStore(resolved_state_dir, defaults)
+    hub = UiControlHub(
+        base_cfg,
+        store,
+        virtual_runtime=virtual_runtime,
+        runtime_factory=runtime_factory,
+    )
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> Any:
+        try:
+            yield
+        finally:
+            await hub.close()
+
+    app = FastAPI(title="MySky Local UI Daemon", version=__version__, lifespan=_lifespan)
+    app.state.mysky_ui_store = store
+    app.state.mysky_ui_hub = hub
+    app.state.mysky_ui_token = resolved_token
+    app.state.mysky_ui_instance_id = instance_id
+
+    @app.middleware("http")
+    async def _security_middleware(request: Request, call_next: Any) -> Response:
+        client_host = request.client.host if request.client else None
+        trusted, reason = _is_trusted_request(
+            req_scheme=request.url.scheme,
+            host_header=request.headers.get("host"),
+            origin_header=request.headers.get("origin"),
+            sec_fetch_site=request.headers.get("sec-fetch-site"),
+            client_host=client_host,
+        )
+        if not trusted:
+            return JSONResponse({"detail": reason}, status_code=403)
+
+        if request.url.path.startswith("/api/"):
+            supplied = request.headers.get(UI_TOKEN_HEADER)
+            if not _token_matches(resolved_token, supplied):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        content_type = response.headers.get("content-type", "")
+        if "text/html" in content_type:
+            response.headers["Content-Security-Policy"] = _CSP_POLICY
+        return response
+
+    def _verify_ws_caller(ws: WebSocket, scope: WsScope) -> tuple[bool, int, str | None]:
+        client_host = ws.client.host if ws.client else None
+        ws_headers = getattr(ws, "headers", {})
+        ws_url = getattr(ws, "url", None)
+        req_scheme = getattr(ws_url, "scheme", "ws") if ws_url is not None else "ws"
+        trusted, _ = _is_trusted_request(
+            req_scheme=req_scheme,
+            host_header=ws_headers.get("host"),
+            origin_header=ws_headers.get("origin"),
+            sec_fetch_site=ws_headers.get("sec-fetch-site"),
+            client_host=client_host,
+        )
+        if not trusted:
+            return False, 4403, None
+
+        # Never accept URL query tokens; authenticate strictly via header or single-use WS ticket subprotocol.
+        raw_proto = str(ws_headers.get("sec-websocket-protocol") or "")
+        offered = [p.strip() for p in raw_proto.split(",") if p.strip()]
+        chosen_subprotocol = WS_SUBPROTOCOL if WS_SUBPROTOCOL in offered else None
+
+        if _token_matches(resolved_token, ws_headers.get(UI_TOKEN_HEADER)):
+            return True, 1000, chosen_subprotocol
+
+        for proto in offered:
+            if proto.startswith(WS_TICKET_PREFIX):
+                ticket_val = proto[len(WS_TICKET_PREFIX) :]
+                if tickets.consume(ticket_val, scope):
+                    return True, 1000, chosen_subprotocol
+
+        return False, 4401, None
+
+    @app.get("/api/health")
+    async def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "mysky-ui",
+            "instance_id": instance_id,
+            "version": __version__,
+            "runtime": "virtual" if virtual_runtime else "desktop",
+        }
+
+    @app.post("/api/ws-ticket")
+    async def api_issue_ws_ticket(req: WsTicketRequest) -> dict[str, Any]:
+        ticket, ttl_s = tickets.issue(req.scope)
+        return {"ticket": ticket, "scope": req.scope, "expires_in": ttl_s}
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        return hub.status_dict()
+
+    @app.post("/api/stop")
+    async def api_stop() -> dict[str, Any]:
+        stopped = await hub.stop_goal("emergency_stop")
+        return {"ok": True, "stopped": stopped, "status": hub.status_dict()}
+
+    @app.get("/api/settings")
+    async def api_get_settings() -> dict[str, Any]:
+        return store.get().public_dict()
+
+    @app.put("/api/settings")
+    async def api_put_settings(patch: UiSettingsPatch) -> Response:
+        if patch.expected_revision is None:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "expected_revision is required for settings updates",
+                    "current": store.get().public_dict(),
+                },
+            )
+        try:
+            updated = store.update(patch)
+        except ValueError as exc:
+            code = str(exc)
+            if code in {"stale_revision", "gateway_origin_mismatch", "gateway_origin_required"}:
+                detail_map = {
+                    "gateway_origin_mismatch": (
+                        "Gateway origin changed; re-enter token for the new gateway."
+                    ),
+                    "gateway_origin_required": (
+                        "Submitting gateway_auth_token requires gateway_url or expected_gateway_url."
+                    ),
+                    "stale_revision": "Settings were updated elsewhere; please review and retry.",
+                }
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": detail_map[code],
+                        "code": code,
+                        "current": store.get().public_dict(),
+                    },
+                )
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await hub.broadcast_settings()
+        return JSONResponse(updated.public_dict())
+
+    @app.post("/api/gateway/probe")
+    async def api_probe_gateway(req: GatewayProbeRequest) -> dict[str, Any]:
+        current = store.get()
+        if (
+            req.gateway_auth_token is not None
+            and req.gateway_auth_token.strip()
+            and not (req.gateway_url or "").strip()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="gateway_url is required when supplying gateway_auth_token",
+            )
+        target_ws = (req.gateway_url or current.gateway_url).strip()
+        try:
+            target_origin = gateway_origin_key(target_ws)
+            health_url = derive_gateway_http_health(target_ws)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        headers: dict[str, str] = {}
+        if req.gateway_auth_token is not None:
+            token_to_send = req.gateway_auth_token.strip()
+        elif target_origin == gateway_origin_key(current.gateway_url):
+            token_to_send = current.gateway_auth_token
+        else:
+            token_to_send = ""
+        if token_to_send:
+            headers["Authorization"] = f"Bearer {token_to_send}"
+
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
+                resp = await client.get(health_url, headers=headers)
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if resp.status_code != 200:
+                return {"ok": False, "latency_ms": latency_ms, "error": f"HTTP {resp.status_code}"}
+            data = resp.json()
+            if not isinstance(data, dict):
+                return {"ok": False, "latency_ms": latency_ms, "error": "invalid_health_payload"}
+            return {
+                "ok": bool(data.get("ok", True)),
+                "latency_ms": latency_ms,
+                "protocol": str(data.get("protocol", "")),
+                "model": str(data.get("model", "")),
+                "asr_configured": bool(data.get("asr_configured", False)),
+            }
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"ok": False, "latency_ms": latency_ms, "error": _sanitize_error_detail(exc)}
+
+    @app.websocket("/ws/hud")
+    async def ws_hud(ws: WebSocket) -> None:
+        ok, code, subprotocol = _verify_ws_caller(ws, "hud")
+        if not ok:
+            await ws.close(code=code)
+            return
+        await ws.accept(subprotocol=subprotocol)
+        await hub.register(ws)
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "")
+                if mtype == "ping":
+                    await ws.send_json({"type": "pong", "ts_ms": int(time.time() * 1000)})
+                elif mtype == "task.start":
+                    goal = str(msg.get("goal") or "").strip()
+                    if goal:
+                        await hub.start_goal(goal)
+                elif mtype == "task.stop":
+                    reason = str(msg.get("reason") or "stopped_by_user")[:80]
+                    await hub.stop_goal(reason)
+                elif mtype == "confirm.reply":
+                    hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
+                elif mtype == "recording.set":
+                    raw_enabled = msg.get("enabled")
+                    if isinstance(raw_enabled, bool):
+                        cur = store.get()
+                        with contextlib.suppress(ValueError):
+                            store.update(
+                                UiSettingsPatch(
+                                    expected_revision=cur.revision,
+                                    record_session=raw_enabled,
+                                )
+                            )
+                            await hub.broadcast_settings()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            hub.unregister(ws)
+
+    @app.websocket("/ws/hud-audio")
+    async def ws_hud_audio(ws: WebSocket) -> None:
+        """Authenticated bidirectional proxy between HUD microphone PCM and gateway `/ws/audio`."""
+        ok, code, subprotocol = _verify_ws_caller(ws, "audio")
+        if not ok:
+            await ws.close(code=code)
+            return
+        await ws.accept(subprotocol=subprotocol)
+        ui_cfg = store.get()
+        if ui_cfg.voice_channel == "off":
+            await ws.send_json({"type": "audio.error", "detail": "voice_channel is disabled"})
+            await ws.close(code=1008)
+            return
+
+        audio_url = derive_gateway_audio_ws(ui_cfg.gateway_url)
+        headers: dict[str, str] = {}
+        if ui_cfg.gateway_auth_token:
+            headers["Authorization"] = f"Bearer {ui_cfg.gateway_auth_token}"
+
+        try:
+            ws_conn = websockets.connect(audio_url, additional_headers=headers, open_timeout=5.0)
+            if hasattr(ws_conn, "process_redirect"):
+                ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+            async with ws_conn as upstream:
+                await ws.send_json({"type": "audio.ready", "sample_rate": 16000})
+
+                async def _client_to_upstream() -> None:
+                    while True:
+                        pkt = await ws.receive()
+                        if pkt.get("type") == "websocket.disconnect":
+                            return
+                        if pkt.get("bytes") is not None:
+                            await upstream.send(pkt["bytes"])
+                        elif pkt.get("text") is not None:
+                            await upstream.send(pkt["text"])
+
+                async def _upstream_to_client() -> None:
+                    async for raw_msg in upstream:
+                        if isinstance(raw_msg, bytes):
+                            continue
+                        try:
+                            parsed = json.loads(raw_msg)
+                        except ValueError:
+                            continue
+                        if isinstance(parsed, dict):
+                            await ws.send_json(parsed)
+
+                t_up = asyncio.create_task(_client_to_upstream())
+                t_down = asyncio.create_task(_upstream_to_client())
+                try:
+                    await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in (t_up, t_down):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(t_up, t_down, return_exceptions=True)
+        except WebSocketDisconnect:
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await ws.send_json(
+                    {"type": "audio.error", "detail": f"语音通道连接失败：{type(exc).__name__}"}
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                await ws.close(code=1000)
+
+    def _safe_dist_file(rel_path: str) -> pathlib.Path | None:
+        if not resolved_dist_dir.is_dir():
+            return None
+        candidate = (resolved_dist_dir / rel_path.lstrip("/")).resolve()
+        try:
+            if not candidate.is_relative_to(resolved_dist_dir):
+                return None
+        except ValueError:
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
+
+    def _serve_page(page_name: str) -> Response:
+        page = _safe_dist_file(page_name)
+        if page is not None:
+            return FileResponse(page, media_type="text/html; charset=utf-8")
+        return HTMLResponse(
+            "<!doctype html><html><body><h3>MySky Desktop Frontend Not Built</h3>"
+            "<p>Run <code>cd desktop &amp;&amp; npm install &amp;&amp; npm run build:web</code> "
+            "to compile the Liquid Glass HUD and Preferences UI.</p></body></html>",
+            status_code=200,
+        )
+
+    @app.get("/", response_class=HTMLResponse)
+    async def ui_root() -> Response:
+        return _serve_page("hud.html")
+
+    @app.get("/hud.html", response_class=HTMLResponse)
+    async def ui_hud_page() -> Response:
+        return _serve_page("hud.html")
+
+    @app.get("/settings.html", response_class=HTMLResponse)
+    async def ui_settings_page() -> Response:
+        return _serve_page("settings.html")
+
+    @app.get("/assets/{asset_path:path}")
+    async def ui_assets(asset_path: str) -> Response:
+        target = _safe_dist_file(f"assets/{asset_path}")
+        if target is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        return FileResponse(target)
+
+    return app
