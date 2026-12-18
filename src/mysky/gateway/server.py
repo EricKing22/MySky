@@ -5,13 +5,13 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -24,10 +24,13 @@ from ..audio import (
     is_stop_phrase,
     should_suppress_transcript,
 )
+from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from ..config import AppSettings
 from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
+    WIRE_REJECTION_CODES,
+    ActionKind,
     ActionProposal,
     FrameRecord,
     ProtocolError,
@@ -49,6 +52,7 @@ class StatelessPlanRequest(BaseModel):
     width: int = Field(default=1280, ge=1)
     height: int = Field(default=720, ge=1)
     window_title: str = ""
+    platform_os: str = ""
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -105,6 +109,74 @@ def _opt_strict_int(
     if min_value is not None and val < min_value:
         raise ProtocolError(f"Wire field '{key}' must be >= {min_value}, got {val}")
     return val
+
+
+_VALID_ACTION_KINDS: frozenset[str] = frozenset(kind.value for kind in ActionKind)
+_DISPATCH_EXIT_RC_RE = re.compile(r"^-?\d{1,6}$")
+_DISPATCH_EXC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+_SAFE_RECEIPT_DETAIL_RE = re.compile(
+    r"^(?:"
+    r"(?:x11|macos) (?:click|double_click|right_click|move) \(-?\d+, -?\d+\)"
+    r"|(?:x11|macos) drag \(-?\d+,-?\d+\)->\(-?\d+,-?\d+\)"
+    r"|(?:x11|macos) scroll dx=-?\d+ dy=-?\d+"
+    r"|(?:x11|macos) (?:type|paste|replace) \d+ chars"
+    r"|(?:x11|macos) hotkey [A-Za-z0-9_+.-]{1,48}"
+    r"|moved to \(-?\d+, -?\d+\)"
+    r"|(?:click|double_click|right_click) (?:hit '[A-Za-z0-9 _-]{1,32}' )?"
+    r"at \(-?\d+, -?\d+\)(?: \(no button hit\))?"
+    r"|dragged \(-?\d+, -?\d+\) -> \(-?\d+, -?\d+\)"
+    r"|scrolled dx=-?\d+ dy=-?\d+"
+    r"|(?:typed|replaced with) \d+ chars"
+    r"|hotkey [A-Za-z0-9_+.-]{1,48}"
+    r"|waited \d+ms"
+    r"|aborted before input"
+    r"|done|ask|noop|annotate|ok|blocked|failed"
+    r")$"
+)
+
+
+_SAFE_TYPE_TEXT_DETAIL_RE = re.compile(
+    r"^(?:"
+    r"(?:x11|macos) (?:type|paste|replace) \d+ chars"
+    r"|(?:typed|replaced with) \d+ chars"
+    r"|aborted before input"
+    r"|ok|blocked|failed"
+    r")$"
+)
+
+
+def _is_valid_dispatch_error_detail(detail: str) -> bool:
+    if detail.startswith("dispatch_timeout:"):
+        return detail[len("dispatch_timeout:") :] in _VALID_ACTION_KINDS
+    if detail.startswith("dispatch_exit_error:"):
+        parts = detail.split(":")
+        if len(parts) != 3 or not parts[2].startswith("rc="):
+            return False
+        return parts[1] in _VALID_ACTION_KINDS and bool(
+            _DISPATCH_EXIT_RC_RE.fullmatch(parts[2][3:])
+        )
+    if detail.startswith("dispatch_error:"):
+        parts = detail.split(":")
+        if len(parts) != 3:
+            return False
+        return parts[1] in _VALID_ACTION_KINDS and bool(_DISPATCH_EXC_NAME_RE.fullmatch(parts[2]))
+    return False
+
+
+def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool, action_kind: str = "") -> str:
+    """Keep only bounded, allowlisted receipt details in session history (never raw argv/stderr)."""
+    detail = str(raw or "").strip()[:160]
+    pattern = _SAFE_TYPE_TEXT_DETAIL_RE if action_kind == "type_text" else _SAFE_RECEIPT_DETAIL_RE
+    if detail and (
+        detail in WIRE_REJECTION_CODES
+        or _is_valid_dispatch_error_detail(detail)
+        or pattern.fullmatch(detail)
+    ):
+        return detail
+    if ok:
+        return "ok"
+    return "blocked" if blocked else "failed"
 
 
 def _reset_session(
@@ -219,6 +291,7 @@ def create_gateway_app(
             goal=req.goal,
             frame=frame,
             history=tuple(req.history[-8:]),
+            platform_os=req.platform_os[:32],
         )
         try:
             result = await active_planner.plan(ctx)
@@ -327,14 +400,22 @@ def create_gateway_app(
             return
 
         if mtype == "action.receipt":
-            session.history.append(
-                {
-                    "action_id": str(msg.get("action_id") or ""),
-                    "ok": bool(msg.get("ok")),
-                    "detail": str(msg.get("detail") or "")[:160],
-                    "blocked": bool(msg.get("blocked", False)),
-                }
-            )
+            ok_val = bool(msg.get("ok"))
+            blocked_val = bool(msg.get("blocked", False))
+            raw_act = msg.get("action")
+            act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
+            act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
+            entry: dict[str, Any] = {
+                "action_id": str(msg.get("action_id") or "")[:64],
+                "ok": ok_val,
+                "detail": _sanitize_receipt_detail(
+                    msg.get("detail"), ok=ok_val, blocked=blocked_val, action_kind=act_kind
+                ),
+                "blocked": blocked_val,
+            }
+            if act_summary is not None:
+                entry["action"] = act_summary
+            session.history.append(entry)
             return
 
         if mtype == "turn.request":
@@ -374,6 +455,7 @@ def create_gateway_app(
                 extra_instructions=str(msg.get("extra_instructions") or ""),
                 utterance_id=str(msg.get("utterance_id") or ""),
                 audio_pcm16=audio_pcm16,
+                platform_os=str(msg.get("platform_os") or "")[:32],
             )
             try:
                 res = await active_planner.plan(ctx)
@@ -479,13 +561,25 @@ def create_gateway_app(
                     ctrl = _parse_json_safe(pkt["text"])
                     if ctrl.get("type") == "state":
                         gate.active = bool(ctrl.get("active", False))
+                        if "tts_active" in ctrl:
+                            gate.tts_active = bool(ctrl.get("tts_active"))
+                        elif not gate.active:
+                            gate.tts_active = False
+                        raw_partial = ctrl.get("partial_interval_ms")
+                        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
+                            gate.partial_interval_ms = (
+                                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
+                            )
                     elif ctrl.get("type") == "flush":
                         for ev in gate.flush():
                             await _emit_audio_event(
                                 ws, ev, active_asr, gate.active, cfg.audio.sample_rate
                             )
                     elif ctrl.get("type") == "reset":
-                        gate.reset()
+                        gate.reset(
+                            mark_tail_damaged=True,
+                            force_damaged=bool(ctrl.get("speech_dropped", False)),
+                        )
                 elif pkt.get("bytes") is not None:
                     for ev in gate.push_pcm16(pkt["bytes"]):
                         await _emit_audio_event(
@@ -505,6 +599,39 @@ def _parse_json_safe(raw: str) -> dict[str, Any]:
         return {}
 
 
+def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
+    """Retain only safe, bounded structural action fields in session history."""
+    allowed_scalar = (
+        "kind",
+        "x",
+        "y",
+        "end_x",
+        "end_y",
+        "delta_x",
+        "delta_y",
+        "text_len",
+        "replace",
+    )
+    out: dict[str, Any] = {}
+    for key in allowed_scalar:
+        val = raw.get(key)
+        if val is not None and isinstance(val, str | int | bool):
+            out[key] = val[:40] if isinstance(val, str) else val
+    keys = raw.get("keys")
+    if isinstance(keys, list):
+        out["keys"] = [str(k)[:24] for k in keys[:6]]
+    kind = out.get("kind")
+    if kind != "type_text":
+        sval = raw.get("label")
+        if isinstance(sval, str) and sval.strip():
+            out["label"] = sval.strip()[:80]
+    if kind == "open_app":
+        aval = raw.get("app")
+        if isinstance(aval, str) and aval.strip():
+            out["app"] = aval.strip()[:80]
+    return out
+
+
 async def _emit_audio_event(
     ws: WebSocket,
     ev: Any,
@@ -519,24 +646,55 @@ async def _emit_audio_event(
                 "rms": round(ev.rms, 5),
                 "vad_prob": round(ev.vad_prob, 3),
                 "snr_ratio": round(ev.snr_ratio, 2),
+                "utterance_id": ev.utterance_id,
             }
         )
+        return
+    if ev.kind == "utterance_partial":
+        if asr is None or not ev.pcm16:
+            return
+        try:
+            partial_text = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
+        except WebSocketDisconnect:
+            raise
+        except Exception:
+            # Interim partial errors degrade silently without disrupting final transcription.
+            return
+        if partial_text:
+            await ws.send_json(
+                {
+                    "type": "transcript.partial",
+                    "text": partial_text,
+                    "bytes": len(ev.pcm16),
+                    "chunk_index": ev.chunk_index,
+                    "utterance_id": ev.utterance_id,
+                    "audio_incomplete": bool(getattr(ev, "damaged", False)),
+                }
+            )
         return
     if ev.kind == "utterance_end":
         transcript = ""
         if asr is not None and ev.pcm16:
             try:
                 transcript = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
-            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            except WebSocketDisconnect:
+                raise
+            except Exception as exc:
                 await ws.send_json(
                     {
                         "type": "transcript.error",
-                        "detail": f"ASR backend failed: {exc}",
+                        "detail": f"ASR backend failed ({type(exc).__name__})",
                         "bytes": len(ev.pcm16),
+                        "utterance_id": ev.utterance_id,
                     }
                 )
                 return
-        if transcript and should_suppress_transcript(transcript, active=active):
+        if (
+            transcript
+            and ev.chunk_index == 0
+            and not ev.truncated
+            and should_suppress_transcript(transcript, active=active)
+        ):
             return
         await ws.send_json(
             {
@@ -544,5 +702,10 @@ async def _emit_audio_event(
                 "text": transcript,
                 "is_stop": is_stop_phrase(transcript),
                 "bytes": len(ev.pcm16),
+                "reason": ev.reason or "silence",
+                "chunk_index": ev.chunk_index,
+                "chunk_truncated": bool(ev.truncated),
+                "utterance_id": ev.utterance_id,
+                "audio_incomplete": bool(getattr(ev, "damaged", False)),
             }
         )

@@ -24,6 +24,7 @@ class TurnContext:
     extra_instructions: str = ""
     utterance_id: str = ""
     audio_pcm16: bytes | None = None
+    platform_os: str = ""
 
 
 @dataclass(frozen=True)

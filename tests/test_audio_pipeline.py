@@ -45,3 +45,121 @@ def test_stop_phrase_and_single_char_suppression() -> None:
     assert not should_suppress_transcript("停", active=True)
     assert should_suppress_transcript("啊", active=True)
     assert not should_suppress_transcript("打开浏览器", active=True)
+
+
+def test_soft_near_field_speech_and_tts_echo_multiplier() -> None:
+    # Amplitude 0.022 -> RMS ~0.0155 (normal soft laptop mic speech).
+    soft_speech = _sine_wave(440.0, 0.35, 0.022)
+
+    # Idle and active (without TTS playback) must both detect soft near-field speech.
+    idle_pipe = AudioGatePipeline(AudioSettings(), active=False)
+    assert any(ev.kind == "speech_start" for ev in idle_pipe.push_pcm16(soft_speech))
+
+    active_silent_pipe = AudioGatePipeline(AudioSettings(), active=True, tts_active=False)
+    assert any(ev.kind == "barge_in" for ev in active_silent_pipe.push_pcm16(soft_speech))
+
+    # When TTS playback IS active, the echo multiplier raises the floor (0.012 * 1.35 = 0.0162)
+    # so 0.0155 RMS echo is rejected while slightly stronger user barge-in (0.030 amp -> 0.021 RMS) passes.
+    tts_pipe = AudioGatePipeline(AudioSettings(), active=True, tts_active=True)
+    assert tts_pipe.push_pcm16(soft_speech) == []
+    assert any(ev.kind == "barge_in" for ev in tts_pipe.push_pcm16(_sine_wave(440.0, 0.35, 0.030)))
+
+
+def test_pre_onset_ring_buffer_preserves_leading_audio_before_trigger() -> None:
+    cfg = AudioSettings(pre_roll_frames=6, onset_frames_idle=3)
+    pipe = AudioGatePipeline(cfg, active=False)
+
+    # 8 quiet lead-in frames (below threshold; last 6 frames kept in pre-roll ring buffer).
+    lead_in = _sine_wave(440.0, 8 * 0.032, 0.008)
+    assert pipe.push_pcm16(lead_in) == []
+
+    # 3 voiced onset frames trigger speech_start and include 6 pre-roll + 3 onset = 9 frames (9216 B).
+    voiced = _sine_wave(440.0, 3 * 0.032, 0.15)
+    start_events = pipe.push_pcm16(voiced)
+    assert any(ev.kind == "speech_start" for ev in start_events)
+    flushed = pipe.flush()
+    assert len(flushed) == 1
+    assert flushed[0].reason == "flush"
+    assert flushed[0].truncated is False
+    assert len(flushed[0].pcm16) == 9 * 1024
+
+
+def test_natural_mid_sentence_pause_does_not_split_utterance() -> None:
+    pipe = AudioGatePipeline(AudioSettings(), active=False)
+    voiced = _sine_wave(440.0, 0.32, 0.16)
+    # 512 ms (16 frames < default 22 frames / 704 ms) pause must NOT close the utterance.
+    mid_pause = bytes(16 * 1024)
+    ev1 = pipe.push_pcm16(voiced) + pipe.push_pcm16(mid_pause) + pipe.push_pcm16(voiced)
+    assert sum(1 for e in ev1 if e.kind == "speech_start") == 1
+    assert not any(e.kind == "utterance_end" for e in ev1)
+
+    # 768 ms (24 frames >= 22) silence closes the single continuous utterance cleanly.
+    end_events = pipe.push_pcm16(bytes(24 * 1024))
+    ends = [e for e in end_events if e.kind == "utterance_end"]
+    assert len(ends) == 1
+    assert ends[0].reason == "silence"
+    assert ends[0].truncated is False
+    assert ends[0].chunk_index == 0
+
+
+def test_max_utterance_chunk_metadata_and_optional_partial_events() -> None:
+    cfg = AudioSettings(max_utterance_ms=1000, partial_interval_ms=320)
+    pipe = AudioGatePipeline(cfg, active=False)
+    events = pipe.push_pcm16(_sine_wave(440.0, 1.4, 0.2)) + pipe.flush()
+    partials = [e for e in events if e.kind == "utterance_partial"]
+    ends = [e for e in events if e.kind == "utterance_end"]
+    assert len(partials) >= 2
+    assert len(ends) == 2
+    assert ends[0].reason == "max_utterance"
+    assert ends[0].truncated is True
+    assert ends[0].chunk_index == 0
+    assert ends[1].reason == "flush"
+    assert ends[1].truncated is False
+    assert ends[1].chunk_index == 1
+    assert ends[0].utterance_id == ends[1].utterance_id > 0
+
+
+def test_exact_cap_flush_and_silence_emit_non_truncated_terminator() -> None:
+    cfg = AudioSettings(
+        max_utterance_ms=1024, pre_roll_frames=0, onset_frames_idle=3, silence_release_frames=22
+    )
+    # Case 1: 32 voiced frames == exact 32768 B cap, followed by flush().
+    pipe1 = AudioGatePipeline(cfg, active=False)
+    ev1 = pipe1.push_pcm16(_sine_wave(440.0, 32 * 0.032, 0.18)) + pipe1.flush()
+    ends1 = [e for e in ev1 if e.kind == "utterance_end"]
+    assert [(len(e.pcm16), e.reason, e.chunk_index, e.truncated) for e in ends1] == [
+        (32768, "max_utterance", 0, True),
+        (0, "flush", 1, False),
+    ]
+    assert ends1[0].utterance_id == ends1[1].utterance_id
+
+    # Case 2: 10 voiced + 22 silence frames == exact 32768 B cap closed by natural silence.
+    pipe2 = AudioGatePipeline(cfg, active=False)
+    ev2 = pipe2.push_pcm16(_sine_wave(440.0, 10 * 0.032, 0.18)) + pipe2.push_pcm16(bytes(22 * 1024))
+    ends2 = [e for e in ev2 if e.kind == "utterance_end"]
+    assert [(len(e.pcm16), e.reason, e.chunk_index, e.truncated) for e in ends2] == [
+        (32768, "max_utterance", 0, True),
+        (0, "silence", 1, False),
+    ]
+    assert ends2[0].utterance_id == ends2[1].utterance_id
+
+
+def test_post_reset_damaged_sub_onset_does_not_leak_into_clean_preroll() -> None:
+    cfg = AudioSettings()
+    marker = _sine_wave(1000.0, 2 * 0.032, 0.18)
+    clean = _sine_wave(440.0, 12 * 0.032, 0.18)
+    for gap_frames in (2, 3, 4, 5, 6):
+        pipe = AudioGatePipeline(cfg, active=False)
+        pipe.push_pcm16(_sine_wave(440.0, 6 * 0.032, 0.18))
+        pipe.reset(mark_tail_damaged=True, force_damaged=True)
+        events = pipe.push_pcm16(marker + bytes(gap_frames * 1024) + clean) + pipe.flush()
+        ends = [e for e in events if e.kind == "utterance_end"]
+        assert len(ends) == 1
+        end = ends[0]
+        if gap_frames < max(3, cfg.onset_frames_idle):
+            assert end.damaged is True
+        else:
+            assert end.damaged is False
+            samples = np.frombuffer(end.pcm16, dtype="<i2").reshape(-1, 512)
+            peak_bins = np.argmax(np.abs(np.fft.rfft(samples, axis=1)), axis=1)
+            assert int(np.sum(peak_bins == 32)) == 0, f"gap={gap_frames} leaked marker"

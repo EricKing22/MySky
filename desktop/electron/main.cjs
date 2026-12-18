@@ -1,0 +1,609 @@
+"use strict";
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const electron = require("electron");
+
+const { app, BrowserWindow, Menu, ipcMain, screen } = electron;
+const dialog = electron.dialog;
+const globalShortcut = electron.globalShortcut;
+const session = electron.session;
+
+const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
+const DESKTOP_ROOT = path.resolve(__dirname, "..");
+const RENDERER_DIST = path.join(DESKTOP_ROOT, "dist");
+const PRELOAD_ENTRY = path.join(__dirname, "preload.cjs");
+const DATA_DIR = path.join(PROJECT_ROOT, ".electron-data");
+
+const MARGIN_EDGE = 20;
+const CAPSULE_W = 148;
+const CAPSULE_H = 52;
+const UI_TOKEN_HEADER = "x-mysky-ui-token";
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+app.setPath("userData", DATA_DIR);
+app.setPath("sessionData", DATA_DIR);
+
+const shell = {
+  hud: null,
+  settings: null,
+  daemonChild: null,
+  daemonOrigin: "",
+  daemonWs: "",
+  uiToken: "",
+  runtimeKind: "desktop",
+  pinned: true,
+  expanded: false,
+  anchorRight: 0,
+  anchorBottom: 0,
+  shuttingDown: false,
+};
+
+function clampNumber(val, lo, hi) {
+  return Math.max(lo, Math.min(hi, val));
+}
+
+function reserveLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.on("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const addr = probe.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+function resolvePythonExecutable() {
+  const explicit = (process.env.MYSKY_PYTHON || "").trim();
+  if (explicit) return explicit;
+  const venvBins = [
+    path.join(PROJECT_ROOT, ".venv", "bin", "python"),
+    path.join(PROJECT_ROOT, ".venv", "Scripts", "python.exe"),
+  ];
+  for (const candidate of venvBins) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
+
+function queryDaemonHealth(origin, token) {
+  return new Promise((resolve) => {
+    const headers = token ? { [UI_TOKEN_HEADER]: token } : {};
+    const req = http.get(`${origin}/api/health`, { timeout: 1000, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (parsed && parsed.ok === true && parsed.service === "mysky-ui") {
+            resolve(parsed);
+            return;
+          }
+        } catch (_err) {
+          // Ignore malformed health payload
+        }
+        resolve(null);
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function postDaemonStop(origin, token) {
+  return new Promise((resolve) => {
+    if (!origin || !token) {
+      resolve(false);
+      return;
+    }
+    const parsed = new URL(`${origin}/api/stop`);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: parsed.pathname,
+        method: "POST",
+        timeout: 1500,
+        headers: {
+          [UI_TOKEN_HEADER]: token,
+          "Content-Length": "0",
+        },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      },
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
+async function waitForDaemonReady(origin, token, expectedRuntime, childRef, timeoutMs) {
+  let exitInfo = null;
+  let spawnErr = null;
+  if (childRef && typeof childRef.once === "function") {
+    childRef.once("error", (err) => {
+      spawnErr = err;
+    });
+    childRef.once("exit", (code, signal) => {
+      exitInfo = { code, signal };
+    });
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (spawnErr) {
+      throw new Error(`Failed to launch MySky UI daemon: ${spawnErr.message || spawnErr}`);
+    }
+    if (exitInfo) {
+      throw new Error(
+        `MySky UI daemon exited prematurely (code=${exitInfo.code}, signal=${exitInfo.signal})`,
+      );
+    }
+    const info = await queryDaemonHealth(origin, token);
+    if (info) {
+      if (info.runtime !== expectedRuntime) {
+        throw new Error(
+          `MySky UI daemon runtime mismatch: expected ${expectedRuntime}, got ${info.runtime}`,
+        );
+      }
+      return info;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for MySky UI daemon at ${origin}`);
+}
+
+function parseLoopbackOrigin(raw) {
+  const url = new URL(raw);
+  const host = url.hostname.toLowerCase();
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new Error("Only HTTP/HTTPS daemon URLs are permitted");
+  }
+  if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(host)) {
+    throw new Error(`Refusing non-loopback UI daemon host: ${host}`);
+  }
+  if (url.username || url.password) {
+    throw new Error("UI daemon URL must not include credentials");
+  }
+  return url.origin;
+}
+
+async function bootstrapDaemon() {
+  const wantVirtual = ["1", "true", "yes"].includes(
+    String(process.env.MYSKY_VIRTUAL || "").trim().toLowerCase(),
+  );
+  const expectedRuntime = wantVirtual ? "virtual" : "desktop";
+  const externalHttp = (process.env.MYSKY_UI_HTTP || "").trim();
+  const externalToken = (process.env.MYSKY_UI_TOKEN || "").trim();
+
+  if (externalHttp) {
+    if (!externalToken) {
+      throw new Error("MYSKY_UI_HTTP requires MYSKY_UI_TOKEN for authenticated daemon reuse");
+    }
+    const origin = parseLoopbackOrigin(externalHttp);
+    const health = await queryDaemonHealth(origin, externalToken);
+    if (health && health.runtime === expectedRuntime) {
+      shell.daemonOrigin = origin;
+      shell.daemonWs = `${origin.replace(/^http/, "ws")}/ws/hud`;
+      shell.uiToken = externalToken;
+      shell.runtimeKind = health.runtime;
+      return;
+    }
+    throw new Error(
+      `External UI daemon at ${origin} failed authenticated health/runtime check (expected ${expectedRuntime})`,
+    );
+  }
+
+  const port = await reserveLoopbackPort();
+  const origin = `http://127.0.0.1:${port}`;
+  const token = externalToken || crypto.randomBytes(32).toString("base64url");
+  const pyBin = resolvePythonExecutable();
+  const spawnArgs = ["-m", "mysky", "ui", "--host", "127.0.0.1", "--port", String(port)];
+  if (wantVirtual) spawnArgs.push("--virtual");
+  const gatewayUrl = (process.env.MYSKY_GATEWAY_URL || "").trim();
+  if (gatewayUrl) spawnArgs.push("--gateway-url", gatewayUrl);
+
+  const childEnv = {
+    ...process.env,
+    MYSKY_UI_TOKEN: token,
+    MYSKY_UI_DIST: RENDERER_DIST,
+  };
+  const proc = spawn(pyBin, spawnArgs, {
+    cwd: PROJECT_ROOT,
+    env: childEnv,
+    stdio: "inherit",
+  });
+  shell.daemonChild = proc;
+
+  const health = await waitForDaemonReady(origin, token, expectedRuntime, proc, 12000);
+  shell.daemonOrigin = origin;
+  shell.daemonWs = `ws://127.0.0.1:${port}/ws/hud`;
+  shell.uiToken = token;
+  shell.runtimeKind = health.runtime;
+}
+
+function lockWindowNavigation(win) {
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (ev, targetUrl) => {
+    try {
+      if (new URL(targetUrl).origin !== shell.daemonOrigin) {
+        ev.preventDefault();
+      }
+    } catch (_err) {
+      ev.preventDefault();
+    }
+  });
+}
+
+function isAuthorizedIpc(event, expectedWin) {
+  if (!expectedWin || expectedWin.isDestroyed()) return false;
+  if (event.sender !== expectedWin.webContents) return false;
+  const frame = event.senderFrame;
+  if (!frame || frame !== expectedWin.webContents.mainFrame) return false;
+  if (!shell.daemonOrigin) return false;
+  try {
+    return new URL(frame.url).origin === shell.daemonOrigin;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isAnyShellWindow(event) {
+  return isAuthorizedIpc(event, shell.hud) || isAuthorizedIpc(event, shell.settings);
+}
+
+function currentWorkArea() {
+  const display =
+    shell.hud && !shell.hud.isDestroyed()
+      ? screen.getDisplayMatching(shell.hud.getBounds())
+      : screen.getPrimaryDisplay();
+  return display.workArea;
+}
+
+function placeHudAnchored(width, height) {
+  if (!shell.hud || shell.hud.isDestroyed()) return;
+  const area = currentWorkArea();
+  const targetW = clampNumber(Math.round(width), 96, Math.min(460, area.width - 24));
+  const targetH = clampNumber(Math.round(height), 40, Math.min(440, area.height - 24));
+  const left = clampNumber(
+    Math.round(shell.anchorRight - targetW),
+    area.x + 8,
+    area.x + area.width - targetW - 8,
+  );
+  const top = clampNumber(
+    Math.round(shell.anchorBottom - targetH),
+    area.y + 8,
+    area.y + area.height - targetH - 8,
+  );
+  shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+}
+
+function applyPinState(nextPinned) {
+  shell.pinned = Boolean(nextPinned);
+  if (shell.hud && !shell.hud.isDestroyed()) {
+    shell.hud.setAlwaysOnTop(shell.pinned, shell.pinned ? "screen-saver" : "normal");
+  }
+}
+
+function createHudWindow() {
+  const area = screen.getPrimaryDisplay().workArea;
+  shell.anchorRight = area.x + area.width - MARGIN_EDGE;
+  shell.anchorBottom = area.y + area.height - MARGIN_EDGE;
+
+  const win = new BrowserWindow({
+    width: CAPSULE_W,
+    height: CAPSULE_H,
+    x: shell.anchorRight - CAPSULE_W,
+    y: shell.anchorBottom - CAPSULE_H,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: false,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    alwaysOnTop: shell.pinned,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_ENTRY,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  if (process.platform === "darwin") {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+  win.setAlwaysOnTop(true, "screen-saver");
+  lockWindowNavigation(win);
+
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) win.showInactive();
+  });
+  win.on("closed", () => {
+    shell.hud = null;
+  });
+
+  shell.hud = win;
+  win.loadURL(`${shell.daemonOrigin}/hud.html`);
+}
+
+function openPreferencesWindow() {
+  if (shell.settings && !shell.settings.isDestroyed()) {
+    if (shell.settings.isMinimized()) shell.settings.restore();
+    shell.settings.show();
+    shell.settings.focus();
+    shell.settings.webContents.send("settings:refresh");
+    return;
+  }
+
+  const win = new BrowserWindow({
+    width: 780,
+    height: 600,
+    minWidth: 680,
+    minHeight: 500,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: true,
+    resizable: true,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_ENTRY,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  lockWindowNavigation(win);
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) {
+      win.show();
+      win.focus();
+    }
+  });
+  win.on("close", (ev) => {
+    if (!shell.shuttingDown) {
+      ev.preventDefault();
+      win.hide();
+    }
+  });
+  win.on("closed", () => {
+    shell.settings = null;
+  });
+
+  shell.settings = win;
+  win.loadURL(`${shell.daemonOrigin}/settings.html`);
+}
+
+function configurePermissions() {
+  if (!session || !session.defaultSession) return;
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    try {
+      const origin = new URL(webContents.getURL()).origin;
+      callback(origin === shell.daemonOrigin && permission === "media");
+    } catch (_err) {
+      callback(false);
+    }
+  });
+}
+
+function registerEmergencyShortcut() {
+  if (!globalShortcut || typeof globalShortcut.register !== "function") return;
+  try {
+    const ok = globalShortcut.register("CommandOrControl+Shift+Escape", () => {
+      void postDaemonStop(shell.daemonOrigin, shell.uiToken);
+      if (shell.hud && !shell.hud.isDestroyed()) {
+        shell.hud.webContents.send("hud:emergency-stop", "global_hotkey");
+      }
+    });
+    if (!ok) {
+      console.error("[MySky] Warning: failed to register global emergency stop shortcut");
+    }
+  } catch (_err) {
+    // Non-fatal in headless environments without a display manager
+  }
+}
+
+function registerIpcEndpoints() {
+  ipcMain.handle("shell:get-config", (event) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    return {
+      daemonHttp: shell.daemonOrigin,
+      daemonWs: shell.daemonWs,
+      uiToken: shell.uiToken,
+      runtime: shell.runtimeKind,
+      platform: process.platform,
+    };
+  });
+
+  ipcMain.on("hud:set-layout", (event, layout) => {
+    if (!isAuthorizedIpc(event, shell.hud) || !layout || typeof layout !== "object") {
+      event.returnValue = false;
+      return;
+    }
+    shell.expanded = Boolean(layout.expanded);
+    if (shell.expanded) {
+      shell.hud.setFocusable(true);
+    }
+    placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
+    if (!shell.expanded) {
+      shell.hud.blur();
+      shell.hud.setFocusable(false);
+    }
+    event.returnValue = true;
+  });
+
+  ipcMain.on("hud:move-by", (event, delta) => {
+    if (!isAuthorizedIpc(event, shell.hud) || !delta || typeof delta !== "object") return;
+    const dx = Number(delta.dx) || 0;
+    const dy = Number(delta.dy) || 0;
+    const bounds = shell.hud.getBounds();
+    const area = currentWorkArea();
+    const nextX = clampNumber(
+      Math.round(bounds.x + dx),
+      area.x + 6,
+      area.x + area.width - bounds.width - 6,
+    );
+    const nextY = clampNumber(
+      Math.round(bounds.y + dy),
+      area.y + 6,
+      area.y + area.height - bounds.height - 6,
+    );
+    shell.hud.setPosition(nextX, nextY, false);
+    shell.anchorRight = nextX + bounds.width;
+    shell.anchorBottom = nextY + bounds.height;
+  });
+
+  ipcMain.on("hud:focus", (event) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    shell.hud.setFocusable(true);
+    shell.hud.show();
+    shell.hud.focus();
+  });
+
+  ipcMain.on("hud:release-focus", (event) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    shell.hud.blur();
+    if (!shell.expanded) {
+      shell.hud.setFocusable(false);
+    }
+  });
+
+  ipcMain.on("hud:show-menu", (event, state) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    const recordingNow = Boolean(state && state.recording);
+    const activeNow = Boolean(state && state.active);
+
+    const items = [];
+    if (activeNow) {
+      items.push({
+        label: "立即停止当前任务",
+        click: () => {
+          void postDaemonStop(shell.daemonOrigin, shell.uiToken);
+          shell.hud?.webContents.send("hud:emergency-stop", "menu");
+        },
+      });
+      items.push({ type: "separator" });
+    }
+    items.push(
+      {
+        label: shell.pinned ? "✓ 置顶悬浮" : "置顶悬浮",
+        click: () => applyPinState(!shell.pinned),
+      },
+      {
+        label: recordingNow ? "停止录制本次会话" : "开始录制本次会话",
+        click: () => shell.hud?.webContents.send("hud:toggle-recording"),
+      },
+      { type: "separator" },
+      {
+        label: "偏好设置…",
+        click: () => openPreferencesWindow(),
+      },
+      { type: "separator" },
+      {
+        label: "退出 MySky",
+        click: () => {
+          shell.shuttingDown = true;
+          app.quit();
+        },
+      },
+    );
+    Menu.buildFromTemplate(items).popup({ window: shell.hud });
+  });
+
+  ipcMain.on("settings:close", (event) => {
+    if (!isAuthorizedIpc(event, shell.settings)) return;
+    shell.settings.hide();
+  });
+
+  ipcMain.on("settings:minimize", (event) => {
+    if (!isAuthorizedIpc(event, shell.settings)) return;
+    shell.settings.minimize();
+  });
+}
+
+function stopDaemonChild() {
+  if (shell.daemonChild && !shell.daemonChild.killed && typeof shell.daemonChild.kill === "function") {
+    try {
+      shell.daemonChild.kill("SIGTERM");
+    } catch (_err) {
+      // Best-effort cleanup
+    }
+  }
+  shell.daemonChild = null;
+}
+
+app.on("activate", () => {
+  if (!shell.shuttingDown && shell.daemonOrigin && (!shell.hud || shell.hud.isDestroyed())) {
+    createHudWindow();
+  }
+});
+
+app.on("before-quit", () => {
+  shell.shuttingDown = true;
+  if (globalShortcut && typeof globalShortcut.unregisterAll === "function") {
+    try {
+      globalShortcut.unregisterAll();
+    } catch (_err) {
+      // Ignore during shutdown
+    }
+  }
+  stopDaemonChild();
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
+
+app.whenReady()
+  .then(async () => {
+    await bootstrapDaemon();
+    configurePermissions();
+    registerIpcEndpoints();
+    createHudWindow();
+    registerEmergencyShortcut();
+    console.log(`[MySky] Shell ready (${shell.runtimeKind}): ${shell.daemonOrigin}/hud.html`);
+  })
+  .catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[MySky] Startup failed: ${message}`);
+    stopDaemonChild();
+    if (dialog && typeof dialog.showErrorBox === "function") {
+      dialog.showErrorBox("MySky 启动失败", message);
+    }
+    if (typeof app.quit === "function") {
+      app.quit();
+    }
+  });

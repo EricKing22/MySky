@@ -36,6 +36,7 @@ class VirtualDesktopRuntime(DesktopRuntime):
     width: int = 1280
     height: int = 720
     window_title: str = "MySky Virtual Workspace"
+    window_id: str = "virtual-main"
     buttons: list[VirtualButton] = field(default_factory=list)
     typed_text: str = ""
     opened_apps: list[str] = field(default_factory=list)
@@ -57,7 +58,12 @@ class VirtualDesktopRuntime(DesktopRuntime):
         return (self.width, self.height)
 
     def foreground_window(self) -> WindowInfo:
-        return WindowInfo(title=self.window_title, app_name="VirtualDesktop")
+        return WindowInfo(
+            title=self.window_title,
+            app_name="VirtualDesktop",
+            window_id=self.window_id,
+            readable=True,
+        )
 
     def pointer_position(self) -> tuple[int, int]:
         return self.pointer_px
@@ -133,9 +139,13 @@ class VirtualDesktopRuntime(DesktopRuntime):
             changed = bool(action.delta_x or action.delta_y)
             detail = f"scrolled dx={action.delta_x} dy={action.delta_y}"
         elif action.kind is ActionKind.TYPE_TEXT:
-            self.typed_text += action.text
+            if action.replace:
+                self.typed_text = action.text
+                detail = f"replaced with {len(action.text)} chars"
+            else:
+                self.typed_text += action.text
+                detail = f"typed {len(action.text)} chars"
             changed = True
-            detail = f"typed {len(action.text)} chars"
         elif action.kind is ActionKind.HOTKEY:
             self.hotkeys.append(action.keys)
             changed = True

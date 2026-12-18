@@ -79,6 +79,12 @@ class SafetyGuard:
         self._last_click_signature = None
         self._repeat_click_count = 0
 
+    def snapshot_loop_state(self) -> tuple[tuple[str, int, int, str] | None, int]:
+        return (self._last_click_signature, self._repeat_click_count)
+
+    def restore_loop_state(self, state: tuple[tuple[str, int, int, str] | None, int]) -> None:
+        self._last_click_signature, self._repeat_click_count = state
+
     def check_live_dispatch_invariants(
         self,
         *,

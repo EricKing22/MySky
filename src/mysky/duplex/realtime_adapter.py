@@ -88,6 +88,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
             f"Step: {ctx.step}",
             f"Foreground window: {ctx.frame.window_title or 'unknown'}",
         ]
+        if ctx.platform_os:
+            lines.append(f"Target OS: {ctx.platform_os}")
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
@@ -107,11 +109,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
         frame_b64 = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
 
         try:
-            async with websockets.connect(
+            ws_conn = websockets.connect(
                 self.settings.ws_url,
                 additional_headers=headers,
                 open_timeout=self.settings.connect_timeout_s,
-            ) as ws:
+            )
+            if hasattr(ws_conn, "process_redirect"):
+                ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+            async with ws_conn as ws:
                 try:
                     await ws.send(json.dumps(self._build_session_update()))
                     await self._await_session_updated(ws)
@@ -252,43 +257,74 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
-        raw_text, asr_text = await self._run_realtime_turn(ctx)
+        max_attempts = 1 + max(0, self.settings.max_parse_retries)
+        turn_ctx = ctx
+        latest_asr = ""
+        last_exc: ProtocolError | None = None
 
-        if asr_text and ctx.utterance_id:
-            self.utterance_cache.put(ctx.session_id, ctx.revision, ctx.utterance_id, asr_text)
+        for attempt in range(max_attempts):
+            raw_text, asr_text = await self._run_realtime_turn(turn_ctx)
+            if asr_text:
+                latest_asr = asr_text
+                if ctx.utterance_id:
+                    self.utterance_cache.put(
+                        ctx.session_id, ctx.revision, ctx.utterance_id, asr_text
+                    )
 
-        if is_silent_output(raw_text):
-            return PlannerResult(
-                action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                model=self.settings.model,
-                raw_text=raw_text,
-            )
+            if is_silent_output(raw_text):
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model=self.settings.model,
+                    raw_text=raw_text,
+                )
 
-        if self.settings.mode == "dual":
-            if self.grounding_planner is None:
-                raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
-            enriched_goal = asr_text or raw_text or ctx.goal
-            grounded_ctx = replace(ctx, goal=enriched_goal)
-            grounded = await self.grounding_planner.plan(grounded_ctx)
-            return PlannerResult(
-                action=grounded.action,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                model=f"{self.settings.model}+{grounded.model}",
-                raw_text=grounded.raw_text,
-            )
+            if self.settings.mode == "dual":
+                if self.grounding_planner is None:
+                    raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
+                enriched_goal = latest_asr or raw_text or ctx.goal
+                grounded_ctx = replace(ctx, goal=enriched_goal)
+                grounded = await self.grounding_planner.plan(grounded_ctx)
+                return PlannerResult(
+                    action=grounded.action,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model=f"{self.settings.model}+{grounded.model}",
+                    raw_text=grounded.raw_text,
+                )
 
-        try:
-            action = parse_action_payload(raw_text)
-        except ProtocolError as exc:
-            raise PlannerError(f"Duplex model emitted invalid action JSON: {exc}") from exc
+            try:
+                action = parse_action_payload(raw_text)
+                return PlannerResult(
+                    action=action,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model=self.settings.model,
+                    raw_text=raw_text,
+                )
+            except ProtocolError as exc:
+                last_exc = exc
+                if attempt + 1 >= max_attempts:
+                    break
+                retry_note = (
+                    f"Previous output failed schema validation ({exc}). "
+                    "Respond with ONLY one valid mysky.v1 JSON action object using integer "
+                    "coordinates in [0, 1000]."
+                )
+                extra = f"{ctx.extra_instructions}\n{retry_note}".strip()
+                cached_asr = (
+                    self.utterance_cache.get(ctx.session_id, ctx.revision, ctx.utterance_id)
+                    if ctx.utterance_id
+                    else None
+                )
+                if latest_asr:
+                    turn_ctx = replace(
+                        ctx, goal=latest_asr, extra_instructions=extra, audio_pcm16=None
+                    )
+                elif cached_asr is not None:
+                    turn_ctx = replace(ctx, extra_instructions=extra, audio_pcm16=None)
+                else:
+                    turn_ctx = replace(ctx, extra_instructions=extra)
 
-        return PlannerResult(
-            action=action,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            model=self.settings.model,
-            raw_text=raw_text,
-        )
+        raise PlannerError(f"Duplex model emitted invalid action JSON: {last_exc}") from last_exc
 
 
 def _extract_response_id(msg: dict[str, Any]) -> str | None:

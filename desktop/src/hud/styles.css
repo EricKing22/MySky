@@ -1,0 +1,515 @@
+:root {
+  color-scheme: dark;
+  --text: #ffffff;
+  --muted: rgba(255, 255, 255, 0.78);
+  --dim: rgba(255, 255, 255, 0.54);
+  --green: #34d399;
+  --amber: #fbbf24;
+  --red: #ff5e57;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ms-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 4px 6px 6px;
+}
+
+.ms-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 100%;
+}
+
+/* Shadowless Smoked Liquid Glass Surface (crisp even over unblurred transparent windows) */
+.ms-pill,
+.ms-sheet {
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(125% 88% at 50% -24%, rgba(255, 255, 255, 0.2) 0%, rgba(255, 255, 255, 0.03) 50%, transparent 70%),
+    linear-gradient(
+      158deg,
+      rgba(255, 255, 255, 0.11) 0%,
+      rgba(210, 224, 246, 0.025) 48%,
+      rgba(255, 255, 255, 0.08) 100%
+    ),
+    rgba(14, 16, 22, 0.96);
+  border: 0.5px solid rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.36),
+    inset 0 -0.75px 0.75px rgba(255, 255, 255, 0.13),
+    inset 0 0 10px rgba(255, 255, 255, 0.04);
+  transition: background 180ms ease, border-color 180ms ease;
+}
+
+.ms-pill.expanded,
+.ms-sheet {
+  background:
+    radial-gradient(125% 88% at 50% -24%, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.025) 50%, transparent 70%),
+    linear-gradient(
+      158deg,
+      rgba(255, 255, 255, 0.1) 0%,
+      rgba(210, 224, 246, 0.02) 48%,
+      rgba(255, 255, 255, 0.07) 100%
+    ),
+    rgba(13, 15, 21, 0.975);
+}
+
+/* Directional Fresnel optical specular rim */
+.ms-pill::before,
+.ms-sheet::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    138deg,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(255, 255, 255, 0.2) 28%,
+    rgba(255, 255, 255, 0.08) 54%,
+    rgba(255, 255, 255, 0.22) 80%,
+    rgba(255, 255, 255, 0.48) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ms-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 999px;
+}
+
+.ms-pill.collapsed.compact {
+  height: 38px;
+  padding: 0 6px 0 14px;
+  gap: 9px;
+  cursor: grab;
+}
+
+.ms-pill.collapsed.compact:hover {
+  background:
+    radial-gradient(125% 88% at 50% -24%, rgba(255, 255, 255, 0.26) 0%, rgba(255, 255, 255, 0.04) 50%, transparent 70%),
+    linear-gradient(
+      158deg,
+      rgba(255, 255, 255, 0.15) 0%,
+      rgba(214, 228, 250, 0.04) 48%,
+      rgba(255, 255, 255, 0.11) 100%
+    ),
+    rgba(18, 20, 28, 0.98);
+}
+
+.ms-pill.collapsed.active-bar {
+  height: 38px;
+  max-width: 268px;
+  padding: 0 6px 0 13px;
+  gap: 8px;
+  cursor: grab;
+  transform-origin: right center;
+  animation: msGlideIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-pill.expanded {
+  width: 376px;
+  height: 44px;
+  padding: 0 7px 0 15px;
+  gap: 8px;
+  transform-origin: right center;
+  animation: msGlideIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-pill.listening::before {
+  background: linear-gradient(
+    138deg,
+    rgba(134, 239, 172, 0.92) 0%,
+    rgba(52, 211, 153, 0.34) 35%,
+    rgba(255, 255, 255, 0.14) 60%,
+    rgba(134, 239, 172, 0.68) 100%
+  );
+}
+
+.ms-pill.waiting::before,
+.ms-sheet.whisper.ask::before,
+.ms-sheet.whisper.warn::before {
+  background: linear-gradient(
+    138deg,
+    rgba(253, 224, 71, 0.85) 0%,
+    rgba(251, 191, 36, 0.28) 38%,
+    rgba(255, 255, 255, 0.12) 64%,
+    rgba(253, 224, 71, 0.55) 100%
+  );
+}
+
+.ms-pill.confirm::before,
+.ms-sheet.confirm::before,
+.ms-sheet.error::before {
+  background: linear-gradient(
+    138deg,
+    rgba(255, 138, 128, 0.9) 0%,
+    rgba(255, 94, 87, 0.34) 38%,
+    rgba(255, 255, 255, 0.14) 64%,
+    rgba(255, 138, 128, 0.62) 100%
+  );
+}
+
+.ms-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dim);
+  flex-shrink: 0;
+}
+
+.ms-dot.idle {
+  background: var(--green);
+}
+
+.ms-dot.listening {
+  background: var(--green);
+  animation: msBreath 1.6s ease-in-out infinite;
+}
+
+.ms-dot.running {
+  background: #ffffff;
+}
+
+.ms-dot.waiting {
+  background: var(--amber);
+}
+
+.ms-dot.confirm {
+  background: var(--red);
+}
+
+.ms-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1.7px solid rgba(255, 255, 255, 0.24);
+  border-top-color: #ffffff;
+  flex-shrink: 0;
+  animation: msSpin 0.85s linear infinite;
+}
+
+.ms-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.ms-wave-bar {
+  width: 2.5px;
+  min-height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #86efac 0%, #34d399 100%);
+  transition: height 75ms ease-out;
+}
+
+.ms-wave.connecting .ms-wave-bar {
+  animation: msWavePulse 0.9s ease-in-out infinite;
+}
+
+.ms-wave.connecting .ms-wave-bar:nth-child(2) {
+  animation-delay: 0.14s;
+}
+
+.ms-wave.connecting .ms-wave-bar:nth-child(3) {
+  animation-delay: 0.28s;
+}
+
+.ms-wave.connecting .ms-wave-bar:nth-child(4) {
+  animation-delay: 0.42s;
+}
+
+.ms-divider {
+  width: 1px;
+  height: 14px;
+  background: linear-gradient(180deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  flex-shrink: 0;
+}
+
+.ms-live-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 184px;
+}
+
+.ms-mic-trigger,
+.ms-mini-act,
+.ms-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ms-mic-trigger:hover:not(:disabled),
+.ms-mini-act:hover,
+.ms-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.ms-mic-trigger:disabled,
+.ms-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ms-icon-btn.recording {
+  background: rgba(52, 211, 153, 0.28);
+  color: #a7f3d0;
+}
+
+.ms-mini-act.danger,
+.ms-icon-btn.danger {
+  background: rgba(255, 94, 87, 0.28);
+  color: #ffd0cd;
+}
+
+.ms-icon-btn.subtle {
+  color: rgba(255, 255, 255, 0.66);
+}
+
+.ms-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ms-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  user-select: text;
+}
+
+.ms-input::placeholder {
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.ms-send-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.92);
+  color: #141720;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ms-sheet {
+  width: 376px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  animation: msPop 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.ms-sheet.whisper {
+  padding: 9px 13px;
+  user-select: text;
+}
+
+.ms-sheet.whisper.voice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.ms-sheet.whisper.ask,
+.ms-sheet.whisper.warn {
+  color: #fef08a;
+}
+
+.ms-sheet.error {
+  color: #ffd0cd;
+}
+
+.ms-sheet.dismissible {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ms-sheet-close {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.ms-sheet-close:hover {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.ms-whisper-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ms-sheet.confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ms-sheet-title {
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.ms-sheet-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ms-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ms-btn {
+  border-radius: 999px;
+  padding: 5px 13px;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  border: none;
+}
+
+.ms-btn.ghost {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.ms-btn.primary {
+  background: rgba(255, 255, 255, 0.92);
+  color: #141720;
+}
+
+@keyframes msSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes msBreath {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes msPop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes msGlideIn {
+  from {
+    opacity: 0.85;
+    transform: scaleX(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes msWavePulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scaleY(0.62);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}

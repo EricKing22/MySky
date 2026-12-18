@@ -20,6 +20,10 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MAX_TRACKED_FILE_BYTES = 512 * 1024
 _ZERO_OID = "0" * 40
+_LOCAL_IDENTITY_EMAIL_RE = re.compile(
+    r"@(?:[a-z0-9-]+\.)*(?:local|localhost|localdomain|internal|lan)$",
+    re.IGNORECASE,
+)
 
 FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -81,7 +85,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "non_empty_credential_assignment",
         re.compile(
-            r"\bMYSKY_[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|SECRET|PASSWORD)\s*=\s*['\"]?[^\s'\"#]{3,}"
+            r"\bMYSKY_[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\s*=\s*['\"]?[^\s'\"#]{3,}"
         ),
     ),
 ]
@@ -290,9 +294,9 @@ def scan_git_history(root: pathlib.Path) -> list[str]:
     if "HEAD" in ref_names:
         rev_args.append("HEAD")
 
-    # 1. Scan every reachable commit message (fail closed if git log fails).
+    # 1. Scan every reachable commit message and author/committer identity (fail closed if git log fails).
     msg_proc = subprocess.run(
-        ["git", "-C", str(root), "log", *rev_args, "--format=%H%x1f%B%x1e"],
+        ["git", "-C", str(root), "log", *rev_args, "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -303,12 +307,22 @@ def scan_git_history(root: pathlib.Path) -> list[str]:
             f"git-history: [git_history_unreadable] git log failed (exit {msg_proc.returncode})"
         ]
     for record in msg_proc.stdout.split("\x1e"):
-        if "\x1f" not in record:
+        parts = record.split("\x1f", 3)
+        if len(parts) < 4:
             continue
-        sha, body = record.split("\x1f", 1)
+        sha, author_email, committer_email, body = parts
         sha = sha.strip()
-        if sha:
-            violations.extend(scan_text(f"git-commit-msg:{sha[:8]}", body))
+        if not sha:
+            continue
+        for role, email in (
+            ("author", author_email.strip()),
+            ("committer", committer_email.strip()),
+        ):
+            if not email or _LOCAL_IDENTITY_EMAIL_RE.search(email):
+                violations.append(
+                    f"git-commit-identity:{sha[:8]}:{role}: [local_commit_identity] policy violation"
+                )
+        violations.extend(scan_text(f"git-commit-msg:{sha[:8]}", body))
 
     # 2. Enumerate every historical (blob_oid, path) pair in one subprocess.
     blob_paths, collect_errors = _collect_history_blob_paths(root, rev_args)

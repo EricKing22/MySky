@@ -25,9 +25,16 @@ mysky demo
 make setup-hooks
 make check
 
-# Start the gateway (configure backend via .env or CLI flags)
+# Start the gateway (default port 8000; configure backend via .env or CLI flags)
 cp .env.example .env
 mysky gateway --host 127.0.0.1 --port 8000 --provider mock
+
+# Start the Electron Liquid Glass HUD against the virtual desktop (safe sandbox; spawns UI daemon on a free loopback port)
+cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
+# (Omit MYSKY_VIRTUAL=1 ONLY when you explicitly intend to control your real desktop!)
+
+# Or start the standalone local UI daemon directly (default port 8765, avoiding gateway port 8000)
+mysky ui --host 127.0.0.1 --port 8765 --virtual
 
 # Inspect local desktop runtime capabilities
 mysky doctor

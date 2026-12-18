@@ -405,3 +405,81 @@ async def test_response_id_mismatch_is_rejected_while_matching_id_succeeds() -> 
                     await planner.plan(ctx)
             await planner.close()
         assert close_codes == [1000]
+
+
+@pytest.mark.asyncio
+async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_without_asr() -> None:
+    for emit_asr in (True, False):
+        seen_turns: list[dict[str, Any]] = []
+
+        async def _handler(
+            ws: Any,
+            turns: list[dict[str, Any]] = seen_turns,
+            send_asr: bool = emit_asr,
+        ) -> None:
+            info: dict[str, Any] = {"audio": False, "user_text": ""}
+            turns.append(info)
+            async for raw in ws:
+                msg = json.loads(raw)
+                t = msg.get("type")
+                if t == "session.update":
+                    await ws.send(json.dumps({"type": "session.updated"}))
+                elif t == "input_audio_buffer.append":
+                    info["audio"] = True
+                elif t == "response.create":
+                    info["user_text"] = msg.get("response", {}).get("aura_user_text", "")
+                    if len(turns) == 1:
+                        if send_asr:
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "conversation.item.input_audio_transcription.completed",
+                                        "transcript": "Click CONFIRM",
+                                    }
+                                )
+                            )
+                        delta = '{"action":"click","x":9999,"y":0}'
+                    elif len(turns) == 2:
+                        # Second attempt intentionally omits ASR event and fails schema once more.
+                        delta = '{"action":"click","x":2020,"y":0}'
+                    else:
+                        delta = '{"action":"click","x":500,"y":500}'
+                    await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+            bport = backend.sockets[0].getsockname()[1]
+            planner = RealtimeDuplexPlanner(
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1", max_parse_retries=2
+                )
+            )
+            frame = VirtualDesktopRuntime().capture_frame(1)
+            res = await planner.plan(
+                TurnContext(
+                    session_id="s-retry",
+                    revision=1,
+                    step=1,
+                    goal="voice_turn",
+                    frame=frame,
+                    utterance_id="",
+                    audio_pcm16=b"\x01\x02" * 160,
+                    platform_os="linux",
+                )
+            )
+            await planner.close()
+
+        assert res.action.kind is ActionKind.CLICK
+        assert len(seen_turns) == 3
+        assert seen_turns[0]["audio"] is True
+        assert "Target OS: linux" in seen_turns[0]["user_text"]
+        if emit_asr:
+            assert seen_turns[1]["audio"] is False
+            assert seen_turns[2]["audio"] is False
+            assert "Goal: Click CONFIRM" in seen_turns[1]["user_text"]
+            assert "Goal: Click CONFIRM" in seen_turns[2]["user_text"]
+        else:
+            assert seen_turns[1]["audio"] is True
+            assert seen_turns[2]["audio"] is True

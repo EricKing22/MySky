@@ -4,13 +4,91 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
 DuplexMode = Literal["single", "dual"]
+
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "sessiontoken",
+        "auth",
+        "authorization",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "bearer",
+        "sig",
+        "signature",
+        "credential",
+        "credentials",
+    }
+)
+_QUERY_KEY_SEP_RE = re.compile(r"[\s_\-.]+")
+
+
+def parse_gateway_url(raw_url: str) -> tuple[bool, str, int, str]:
+    """Validate and normalize a gateway URL, rejecting userinfo, credential queries, and bad schemes.
+
+    Returns `(is_tls, hostname_lower, effective_port, normalized_url)`.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Gateway URL must be a non-empty URL without whitespace or control chars")
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"ws", "wss", "http", "https"}:
+        raise ValueError(f"Unsupported gateway URL scheme: {scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Gateway URL must not contain embedded credentials")
+    if parsed.query:
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            norm = _QUERY_KEY_SEP_RE.sub("", key.strip().lower())
+            if norm in _SENSITIVE_QUERY_KEYS or any(
+                part in norm for part in ("token", "secret", "password", "apikey", "credential")
+            ):
+                raise ValueError("Gateway URL query must not contain credential parameters")
+    if not parsed.hostname:
+        raise ValueError("Gateway URL must include a hostname")
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Gateway URL contains an invalid port") from exc
+    is_tls = scheme in {"wss", "https"}
+    port = explicit_port if explicit_port is not None else (443 if is_tls else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError("Gateway URL port out of range")
+    host = parsed.hostname.lower()
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{explicit_port}" if explicit_port is not None else netloc_host
+    normalized = urlunsplit((scheme, netloc, parsed.path or "", parsed.query or "", ""))
+    return is_tls, host, port, normalized
+
+
+def gateway_origin_key(raw_url: str) -> tuple[bool, str, int]:
+    """Return normalized `(is_tls, host, port)` used to bind gateway bearer tokens."""
+    is_tls, host, port, _ = parse_gateway_url(raw_url)
+    return (is_tls, host, port)
+
+
+def same_gateway_origin(url_a: str, url_b: str) -> bool:
+    """Return True iff both URLs are valid and resolve to the exact same `(is_tls, host, port)`."""
+    try:
+        return gateway_origin_key(url_a) == gateway_origin_key(url_b)
+    except ValueError:
+        return False
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -96,6 +174,7 @@ class ModelSettings:
     temperature: float = 0.0
     max_tokens: int = 256
     timeout_s: float = 30.0
+    max_parse_retries: int = 1
     # Optional backend-specific request fields (e.g. `{"chat_template_kwargs":{"enable_thinking":false}}`).
     extra_body: dict[str, Any] = field(default_factory=dict)
 
@@ -115,6 +194,7 @@ class ModelSettings:
             temperature=_env_float("MYSKY_MODEL_TEMPERATURE", 0.0),
             max_tokens=max(32, _env_int("MYSKY_MODEL_MAX_TOKENS", 256)),
             timeout_s=max(2.0, _env_float("MYSKY_MODEL_TIMEOUT_S", 30.0)),
+            max_parse_retries=min(3, max(0, _env_int("MYSKY_MODEL_MAX_PARSE_RETRIES", 1))),
             extra_body=_env_json_object("MYSKY_MODEL_EXTRA_BODY"),
         )
 
@@ -125,14 +205,16 @@ class AudioSettings:
     frame_ms: int = 32
     highpass_hz: float = 80.0
     vad_threshold: float = 0.58
-    min_speech_rms: float = 0.022
-    active_rms_multiplier: float = 1.65
+    min_speech_rms: float = 0.012
+    active_rms_multiplier: float = 1.35
     min_snr_ratio: float = 2.6
     noise_floor_cap: float = 0.010
+    pre_roll_frames: int = 6
     onset_frames_idle: int = 3
     onset_frames_active: int = 4
-    silence_release_frames: int = 12
+    silence_release_frames: int = 22
     max_utterance_ms: int = 15000
+    partial_interval_ms: int = 0
     asr_url: str = ""
     asr_api_key: str = ""
     asr_model: str = "whisper-1"
@@ -148,14 +230,16 @@ class AudioSettings:
             frame_ms=max(10, _env_int("MYSKY_AUDIO_FRAME_MS", 32)),
             highpass_hz=_env_float("MYSKY_HIGHPASS_HZ", 80.0),
             vad_threshold=_env_float("MYSKY_VAD_THRESHOLD", 0.58),
-            min_speech_rms=_env_float("MYSKY_MIN_SPEECH_RMS", 0.022),
-            active_rms_multiplier=_env_float("MYSKY_ACTIVE_RMS_MULTIPLIER", 1.65),
+            min_speech_rms=_env_float("MYSKY_MIN_SPEECH_RMS", 0.012),
+            active_rms_multiplier=_env_float("MYSKY_ACTIVE_RMS_MULTIPLIER", 1.35),
             min_snr_ratio=_env_float("MYSKY_MIN_SNR_RATIO", 2.6),
             noise_floor_cap=_env_float("MYSKY_NOISE_FLOOR_CAP", 0.010),
+            pre_roll_frames=max(0, _env_int("MYSKY_PRE_ROLL_FRAMES", 6)),
             onset_frames_idle=max(1, _env_int("MYSKY_ONSET_FRAMES_IDLE", 3)),
             onset_frames_active=max(1, _env_int("MYSKY_ONSET_FRAMES_ACTIVE", 4)),
-            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 12)),
+            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 22)),
             max_utterance_ms=max(1000, _env_int("MYSKY_MAX_UTTERANCE_MS", 15000)),
+            partial_interval_ms=max(0, _env_int("MYSKY_AUDIO_PARTIAL_INTERVAL_MS", 0)),
             asr_url=_env_str("MYSKY_ASR_URL", ""),
             asr_api_key=_env_str("MYSKY_ASR_API_KEY", ""),
             asr_model=_env_str("MYSKY_ASR_MODEL", "whisper-1") or "whisper-1",
@@ -176,6 +260,7 @@ class SafetySettings:
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 40
     max_steps: int = 20
+    noop_settle_limit: int = 2
 
     @classmethod
     def from_env(cls) -> SafetySettings:
@@ -196,6 +281,7 @@ class SafetySettings:
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
             max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
+            noop_settle_limit=max(1, _env_int("MYSKY_NOOP_SETTLE_LIMIT", 2)),
         )
 
 
@@ -213,6 +299,7 @@ class DuplexSettings:
     force_respond: bool = True
     connect_timeout_s: float = 10.0
     turn_timeout_s: float = 15.0
+    max_parse_retries: int = 1
 
     @classmethod
     def from_env(cls) -> DuplexSettings:
@@ -237,6 +324,7 @@ class DuplexSettings:
             force_respond=_env_bool("MYSKY_DUPLEX_FORCE_RESPOND", True),
             connect_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_CONNECT_TIMEOUT_S", 10.0)),
             turn_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_TURN_TIMEOUT_S", 15.0)),
+            max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 1))),
         )
 
 

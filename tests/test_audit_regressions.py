@@ -849,7 +849,9 @@ def test_audio_cap_split_preserves_silence_streak_for_next_barge_in() -> None:
         )
 
     for cap_ms, voiced_frames in ((15000, 463), (1000, 25)):
-        pipe = AudioGatePipeline(AudioSettings(max_utterance_ms=cap_ms), active=True)
+        pipe = AudioGatePipeline(
+            AudioSettings(max_utterance_ms=cap_ms, silence_release_frames=12), active=True
+        )
         events = (
             pipe.push_pcm16(_tone(voiced_frames))
             + pipe.push_pcm16(bytes(1024 * 12))
@@ -1217,3 +1219,2150 @@ async def test_bounds_failure_fails_closed_and_pin_bounds_isolated_across_cold_t
         assert f_b.result(timeout=4.0) == ((2559, 559), (2559, 559))
     assert rt_tls.queries == 0
     assert rt_tls._get_pinned_bounds() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [ActionKind.CLICK, ActionKind.SCROLL])
+@pytest.mark.parametrize("mode", ["control", "cancel", "focus", "manual"])
+async def test_x11_post_mousemove_recheck_blocks_click_and_scroll_on_cancel_focus_takeover(
+    kind: ActionKind, mode: str
+) -> None:
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    screen = VirtualDesktopRuntime()
+    trace: list[str] = []
+    protected = False
+
+    class _X11Adapter(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(title="1Password" if protected else "Demo")
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    rt = _X11Adapter()
+    rt.system = "linux"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    ctrl = MySkyController(rt, cfg)
+
+    def _fake_run(argv: list[str], **_kw: Any) -> Any:
+        nonlocal protected
+        if argv[1] == "mousemove":
+            trace.append("mousemove")
+            screen.pointer_px = (int(argv[-2]), int(argv[-1]))
+            if mode == "cancel":
+                ctrl.cancel()
+            elif mode == "focus":
+                protected = True
+            elif mode == "manual":
+                screen.pointer_px = (20, 20)
+        else:
+            trace.append(f"button_{argv[-1]}")
+        return SimpleNamespace(returncode=0)
+
+    action = DesktopAction(
+        kind=kind, target=NormCoord(500, 500), delta_y=-2 if kind is ActionKind.SCROLL else 0
+    )
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner([action, DesktopAction(ActionKind.DONE)]))
+    )
+    try:
+        with patch.object(desktop_mod, "subprocess", SimpleNamespace(run=_fake_run)):
+            await asyncio.wait_for(
+                ctrl.run_goal("pointing", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=6.0,
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    button_calls = sum(t.startswith("button_") for t in trace)
+    assert button_calls == (1 if mode == "control" else 0), f"{kind}/{mode}: {trace}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["control", "external_early", "external_late", "overlap"])
+async def test_clipboard_overlap_and_external_mutation_abort_paste(mode: str) -> None:
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+
+    screen = VirtualDesktopRuntime()
+    clipboard_bytes = b""
+    pb_gen = 1
+    fgs = 0
+    ready = False
+    pasted: list[bytes] = []
+    old_entered = threading.Event()
+    release = threading.Event()
+
+    class _ClipDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> Any:
+            nonlocal clipboard_bytes, pb_gen, fgs
+            if ready:
+                fgs += 1
+                if (mode == "external_early" and fgs == 1) or (
+                    mode == "external_late" and fgs == 2
+                ):
+                    clipboard_bytes = b"external-overwrite"
+                    pb_gen += 1
+                    time.sleep(0.08)
+            return screen.foreground_window()
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    def _fake_run(argv: list[str], **kw: Any) -> Any:
+        nonlocal clipboard_bytes, pb_gen, ready
+        if argv[0] == "pbpaste":
+            return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
+        if argv[0] == "pbcopy":
+            val = bytes(kw["input"])
+            if val == b"old":
+                old_entered.set()
+                release.wait(timeout=3.0)
+            clipboard_bytes = val
+            pb_gen += 1
+            if val == b"new":
+                ready = True
+            return SimpleNamespace(returncode=0, stdout=b"")
+        pasted.append(clipboard_bytes)
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    fake_appkit = SimpleNamespace(
+        NSPasteboard=SimpleNamespace(
+            generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_gen)
+        )
+    )
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+
+    class _GoalTypePlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            return await ScriptedPlanner(
+                [DesktopAction(kind=ActionKind.TYPE_TEXT, text=ctx.goal)]
+            ).plan(ctx)
+
+    server, task, port = await _run_with_server(create_gateway_app(cfg, planner=_GoalTypePlanner()))
+    url = f"ws://127.0.0.1:{port}/ws/session"
+    try:
+        with (
+            patch.object(
+                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+            ),
+            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+        ):
+            if mode == "overlap":
+                rt_old = _ClipDesktop()
+                rt_old.system = "darwin"
+                prev_ctrl = MySkyController(rt_old, cfg)
+                old_t = asyncio.create_task(prev_ctrl.run_goal("old", gateway_url=url))
+                assert await asyncio.to_thread(old_entered.wait, 3.0)
+                prev_ctrl.cancel()
+                old_t.cancel()
+                await asyncio.gather(old_t, return_exceptions=True)
+
+            rt_new = _ClipDesktop()
+            rt_new.system = "darwin"
+            await asyncio.wait_for(
+                MySkyController(rt_new, cfg).run_goal("new", gateway_url=url), timeout=5.0
+            )
+    finally:
+        release.set()
+        server.should_exit = True
+        await task
+
+    if mode == "control":
+        assert pasted == [b"new"]
+    else:
+        assert pasted == []
+
+
+@pytest.mark.asyncio
+async def test_linux_direct_type_and_macos_unverified_clipboard_fail_closed() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+
+    screen = VirtualDesktopRuntime()
+    linux_cmds: list[list[str]] = []
+
+    class _DirectDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> Any:
+            return screen.foreground_window()
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+    server, task, port = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner([DesktopAction(kind=ActionKind.TYPE_TEXT, text="-hello 你好")]),
+        )
+    )
+    url = f"ws://127.0.0.1:{port}/ws/session"
+    try:
+        # 1. Linux X11 submits text directly via xdotool type without ever touching xclip.
+        rt_lin = _DirectDesktop()
+        rt_lin.system = "linux"
+        with (
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(
+                    run=lambda argv, **_kw: (
+                        linux_cmds.append(list(argv)),
+                        SimpleNamespace(returncode=0, stdout=b""),
+                    )[1],
+                    PIPE=-1,
+                    DEVNULL=-3,
+                ),
+            ),
+            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+        ):
+            res_lin = await asyncio.wait_for(
+                MySkyController(rt_lin, cfg).run_goal("lin-type", gateway_url=url), timeout=5.0
+            )
+        assert res_lin.receipts and res_lin.receipts[0].ok is True
+        assert linux_cmds == [
+            ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", "-hello 你好"]
+        ]
+
+        # 2. macOS without AppKit and without Quartz Unicode events fails closed (zero pbcopy/osascript).
+        mac_cmds: list[list[str]] = []
+        rt_mac_bare = _DirectDesktop()
+        rt_mac_bare.system = "darwin"
+        with (
+            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": None}),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(
+                    run=lambda argv, **_kw: (
+                        mac_cmds.append(list(argv)),
+                        SimpleNamespace(returncode=0, stdout=b""),
+                    )[1],
+                    PIPE=-1,
+                    DEVNULL=-3,
+                ),
+            ),
+        ):
+            res_bare = await asyncio.wait_for(
+                MySkyController(rt_mac_bare, cfg).run_goal("mac-bare", gateway_url=url),
+                timeout=5.0,
+            )
+        assert res_bare.receipts and res_bare.receipts[0].ok is False
+        assert mac_cmds == []
+
+        # 3. macOS without AppKit but WITH Quartz Unicode API types directly without touching clipboard.
+        posted_chunks: list[str] = []
+
+        def _mk_ev(_src: Any, keycode: int, down: bool) -> dict[str, Any]:
+            return {"keycode": keycode, "down": down, "text": ""}
+
+        def _set_uni(ev: dict[str, Any], _n: int, text: str) -> None:
+            ev["text"] = text
+
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev["down"] and ev["text"]:
+                posted_chunks.append(ev["text"])
+
+        quartz_uni = SimpleNamespace(
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            CGEventCreateKeyboardEvent=_mk_ev,
+            CGEventKeyboardSetUnicodeString=_set_uni,
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventPost=_post,
+        )
+        rt_mac_q = _DirectDesktop()
+        rt_mac_q.system = "darwin"
+        with (
+            patch.dict(sys.modules, {"Quartz": quartz_uni, "AppKit": None}),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(
+                    run=lambda argv, **_kw: (
+                        mac_cmds.append(list(argv)),
+                        SimpleNamespace(returncode=0, stdout=b""),
+                    )[1],
+                    PIPE=-1,
+                    DEVNULL=-3,
+                ),
+            ),
+        ):
+            res_q = await asyncio.wait_for(
+                MySkyController(rt_mac_q, cfg).run_goal("mac-quartz", gateway_url=url), timeout=5.0
+            )
+        assert res_q.receipts and res_q.receipts[0].ok is True
+        assert "".join(posted_chunks) == "-hello 你好"
+        assert mac_cmds == []
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["readback_cancel", "readback_focus", "readback_takeover"])
+async def test_clipboard_readback_recheck_aborts_and_releases_lease(case: str) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    screen = VirtualDesktopRuntime()
+    clipboard_bytes = b""
+    pasted: list[bytes] = []
+    protected = False
+    trigger_next_verify = True
+    change_calls = 0
+
+    class _ReadbackDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(title="1Password" if protected else "Demo")
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    rt = _ReadbackDesktop()
+    rt.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+    ctrl = MySkyController(rt, cfg)
+
+    def _change_count() -> int:
+        nonlocal protected, trigger_next_verify, change_calls
+        change_calls += 1
+        # Calls 1..3 are prepare_action precheck + c1 + c2; call 4 is verify1.
+        if change_calls == 4 and trigger_next_verify:
+            trigger_next_verify = False
+            if case == "readback_cancel":
+                ctrl.cancel()
+            elif case == "readback_focus":
+                protected = True
+            elif case == "readback_takeover":
+                screen.pointer_px = (900, 600)
+        return 1
+
+    fake_appkit = SimpleNamespace(
+        NSPasteboard=SimpleNamespace(
+            generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
+        )
+    )
+
+    def _fake_run(argv: list[str], **kw: Any) -> Any:
+        nonlocal clipboard_bytes
+        if argv[0] == "pbpaste":
+            return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
+        if argv[0] == "pbcopy":
+            clipboard_bytes = bytes(kw["input"])
+            return SimpleNamespace(returncode=0, stdout=b"")
+        pasted.append(clipboard_bytes)
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    server, task, port = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner([DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")]),
+        )
+    )
+    url = f"ws://127.0.0.1:{port}/ws/session"
+    try:
+        with (
+            patch.object(
+                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+            ),
+            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+        ):
+            await asyncio.wait_for(ctrl.run_goal("first", gateway_url=url), timeout=5.0)
+            assert pasted == []
+            assert desktop_mod._CLIPBOARD_IDLE.is_set()
+            assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None
+            # Lease must be cleanly released so a subsequent healthy task succeeds immediately.
+            protected = False
+            screen.pointer_px = (640, 360)
+            ctrl2 = MySkyController(rt, cfg)
+            res2 = await asyncio.wait_for(ctrl2.run_goal("second", gateway_url=url), timeout=5.0)
+            assert res2.receipts and res2.receipts[0].ok is True
+            assert pasted == [b"hello"]
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_macos_appkit_change_count_detects_external_clipboard_mutation_without_pbpaste() -> (
+    None
+):
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+
+    screen = VirtualDesktopRuntime()
+    pb_count = 10
+    pasted: list[bytes] = []
+    pbpaste_calls = 0
+    arm_mutation = False
+    ready_to_mutate = False
+
+    class _FakePasteboard:
+        def changeCount(self) -> int:
+            return pb_count
+
+    fake_appkit = SimpleNamespace(
+        NSPasteboard=SimpleNamespace(generalPasteboard=lambda: _FakePasteboard())
+    )
+
+    class _MacDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> Any:
+            nonlocal pb_count, ready_to_mutate
+            if ready_to_mutate:
+                ready_to_mutate = False
+                pb_count += 1
+            return screen.foreground_window()
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    def _fake_run(argv: list[str], **kw: Any) -> Any:
+        nonlocal pb_count, pbpaste_calls, ready_to_mutate
+        if argv[0] == "pbpaste":
+            pbpaste_calls += 1
+            return SimpleNamespace(returncode=0, stdout=b"mac")
+        if argv[0] == "pbcopy":
+            pb_count += 1
+            if arm_mutation:
+                ready_to_mutate = True
+            return SimpleNamespace(returncode=0, stdout=b"")
+        pasted.append(b"pasted")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+    server, task, port = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner([DesktopAction(kind=ActionKind.TYPE_TEXT, text="mac")]),
+        )
+    )
+    url = f"ws://127.0.0.1:{port}/ws/session"
+    try:
+        with (
+            patch.object(
+                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+            ),
+            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+        ):
+            rt1 = _MacDesktop()
+            rt1.system = "darwin"
+            arm_mutation = True
+            await asyncio.wait_for(
+                MySkyController(rt1, cfg).run_goal("mutated", gateway_url=url), timeout=5.0
+            )
+            assert pasted == []
+
+            rt2 = _MacDesktop()
+            rt2.system = "darwin"
+            arm_mutation = False
+            await asyncio.wait_for(
+                MySkyController(rt2, cfg).run_goal("clean", gateway_url=url), timeout=5.0
+            )
+            assert pasted == [b"pasted"]
+            # Each run calls pbpaste once during staging to bind changeCount to content, never in dispatch.
+            assert pbpaste_calls == 2
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.protocol import ProtocolError, parse_action_payload
+    from mysky.runtime import desktop as desktop_mod
+
+    with pytest.raises(ProtocolError, match="surrogate"):
+        parse_action_payload(json.dumps({"kind": "type_text", "text": chr(0xD800)}))
+    with pytest.raises(ProtocolError, match="NUL"):
+        parse_action_payload(json.dumps({"kind": "type_text", "text": "ab\x00cd"}))
+
+    fake_appkit = SimpleNamespace(
+        NSPasteboard=SimpleNamespace(
+            generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: 7)
+        )
+    )
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    with (
+        patch.object(
+            desktop_mod,
+            "subprocess",
+            SimpleNamespace(
+                run=lambda *a, **kw: SimpleNamespace(returncode=0, stdout=b"ok"),
+                PIPE=-1,
+                DEVNULL=-3,
+            ),
+        ),
+        patch.dict(sys.modules, {"AppKit": fake_appkit}),
+    ):
+        with pytest.raises(UnicodeEncodeError):
+            rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text=chr(0xD800)))
+        with pytest.raises(ValueError, match="NUL"):
+            rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="a\x00b"))
+        assert desktop_mod._CLIPBOARD_IDLE.is_set()
+        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None
+        prep = rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="ok"))
+        assert prep is not None and prep["pb_change_count"] == 7
+        rt.release_action_prep(prep)
+        assert desktop_mod._CLIPBOARD_IDLE.is_set()
+
+
+@pytest.mark.asyncio
+async def test_x11_late_human_takeover_during_post_move_foreground_query_blocks_button() -> None:
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    screen = VirtualDesktopRuntime()
+    trace: list[str] = []
+
+    class _LateMoveDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            if trace and trace[-1] == "mousemove":
+                screen.pointer_px = (20, 20)
+                trace.append("human_during_fg")
+            return WindowInfo(title="Demo")
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    rt = _LateMoveDesktop()
+    rt.system = "linux"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    ctrl = MySkyController(rt, cfg)
+
+    def _fake_run(argv: list[str], **_kw: Any) -> Any:
+        if argv[1] == "mousemove":
+            trace.append("mousemove")
+            screen.pointer_px = (int(argv[-2]), int(argv[-1]))
+        else:
+            trace.append(f"button_{argv[-1]}")
+        return SimpleNamespace(returncode=0)
+
+    action = DesktopAction(kind=ActionKind.DOUBLE_CLICK, target=NormCoord(500, 500))
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner([action, DesktopAction(ActionKind.DONE)]))
+    )
+    try:
+        with patch.object(desktop_mod, "subprocess", SimpleNamespace(run=_fake_run)):
+            await asyncio.wait_for(
+                ctrl.run_goal("late-move", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=6.0,
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    assert not any(t.startswith("button_") for t in trace), trace
+
+
+@pytest.mark.asyncio
+async def test_protected_window_switch_during_second_clipboard_verify_blocks_paste() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    async def _trial(backend: str, switch_phase: int, target_app: str) -> int:
+        screen = VirtualDesktopRuntime()
+        active_app = "fixture"
+        clipboard_bytes = b""
+        change_calls = 0
+        read_calls = 0
+        input_calls = 0
+
+        class _FocusDesktop(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return screen.pointer_position()
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(title="ordinary", app_name=active_app)
+
+        def _at_read(idx: int) -> None:
+            nonlocal active_app
+            if idx == switch_phase:
+                active_app = target_app
+                time.sleep(0.08)
+
+        def _change_count() -> int:
+            nonlocal change_calls
+            change_calls += 1
+            # Calls 1..3 are prepare_action precheck + c1 + c2; 4 is verify1, 5 is verify2.
+            if change_calls > 3:
+                _at_read(change_calls - 3)
+            return 1
+
+        def _fake_run(argv: list[str], **kw: Any) -> Any:
+            nonlocal clipboard_bytes, read_calls, input_calls
+            if argv[0] == "pbpaste":
+                read_calls += 1
+                return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
+            if argv[0] == "pbcopy":
+                clipboard_bytes = bytes(kw.get("input", b""))
+            else:
+                input_calls += 1
+            return SimpleNamespace(returncode=0)
+
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt = _FocusDesktop()
+        rt.system = "darwin"
+        ctrl = MySkyController(rt, cfg)
+        action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="fixture")
+        server, task, port = await _run_with_server(
+            create_gateway_app(
+                cfg, planner=ScriptedPlanner([action, DesktopAction(ActionKind.DONE)])
+            )
+        )
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
+            )
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                await asyncio.wait_for(
+                    ctrl.run_goal("focus-check", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                    timeout=6.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+        return input_calls
+
+    assert await _trial("appkit", 0, "1Password") == 1
+    assert await _trial("appkit", 1, "1Password") == 0
+    assert await _trial("appkit", 2, "1Password") == 0
+    # Switching to an unrelated non-protected app mid-check must also block paste.
+    assert await _trial("appkit", 2, "OtherEditor") == 0
+
+
+@pytest.mark.asyncio
+async def test_real_platform_window_identity_and_protected_frame_blocking() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+
+    # 1. Protected app with ordinary title must block BEFORE uploading any screenshot.
+    async def _frame_trial(case: str) -> tuple[list[int], Any]:
+        received_frames: list[int] = []
+
+        class _FrameRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 256, 144)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (10, 10)
+
+        class _RecPlanner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                received_frames.append(len(ctx.frame.jpeg_bytes))
+                return await super().plan(ctx)
+
+        def _fg_cmd(argv: list[str], **_kw: Any) -> Any:
+            if case == "unreadable":
+                return SimpleNamespace(returncode=1, stdout="")
+            app_name = "1Password" if case == "app" else "Editor"
+            title = "1Password" if case == "title" else "ordinary"
+            return SimpleNamespace(returncode=0, stdout=f"{app_name}\t42\t9001\t{title}\n")
+
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt = _FrameRt()
+        rt.system = "darwin"
+        server, task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=_RecPlanner([DesktopAction(kind=ActionKind.DONE)]))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": None}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_fg_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+            ):
+                summary = await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        "frame-guard", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+        return received_frames, summary
+
+    for case in ("clean", "title", "app", "unreadable"):
+        received_frames, summary = await _frame_trial(case)
+        assert len(received_frames) == (1 if case == "clean" else 0), f"{case}: {summary}"
+
+    # 2. Real platform window ID parsing distinguishes same-title windows & fails closed on hidden/no-id.
+    async def _target_trial(platform_name: str, phase: str) -> list[str]:
+        active = "window_A"
+        wid = "1001"
+        title = "Untitled"
+        app_name = "Editor"
+        targets: list[str] = []
+        clipboard_bytes = b""
+        change_calls = 0
+        window_queries = 0
+
+        class _RealFgRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (50, 50)
+
+        def _switch_to_b() -> None:
+            nonlocal active, wid, title
+            active = "window_B"
+            wid = "2002"
+            title = (
+                "Untitled"
+                if phase == "same_title"
+                else ("1Password" if phase in ("hidden", "protected") else "OtherEditor")
+            )
+
+        def _change_count() -> int:
+            nonlocal change_calls
+            change_calls += 1
+            if (phase == "before_first" and change_calls == 4) or (
+                phase in ("protected", "other", "same_title") and change_calls == 5
+            ):
+                _switch_to_b()
+            return 1
+
+        def _cmd(argv: list[str], **kw: Any) -> Any:
+            nonlocal clipboard_bytes, window_queries
+            if argv[0] == "xdotool" and argv[1] == "getactivewindow":
+                window_queries += 1
+                if phase == "hidden" and window_queries >= 7:
+                    return SimpleNamespace(returncode=1, stdout="")
+                if phase in ("protected", "other", "same_title") and window_queries == 7:
+                    _switch_to_b()
+                return SimpleNamespace(returncode=0, stdout=f"{wid}\n")
+            if argv[0] == "xdotool" and argv[1] == "getwindowname":
+                return SimpleNamespace(returncode=0, stdout=f"{title}\n")
+            if argv[0] == "xdotool" and argv[1] == "getwindowclassname":
+                return SimpleNamespace(returncode=0, stdout=f"{app_name}\n")
+            if argv[0] == "osascript" and "frontmost" in argv[-1]:
+                window_queries += 1
+                if phase == "hidden" and window_queries >= 4:
+                    return SimpleNamespace(returncode=1, stdout="")
+                if phase == "no_id":
+                    return SimpleNamespace(returncode=0, stdout=f"{app_name}, {title}\n")
+                return SimpleNamespace(returncode=0, stdout=f"{app_name}\t42\t{wid}\t{title}\n")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
+            if argv[0] == "pbcopy":
+                clipboard_bytes = bytes(kw["input"])
+                return SimpleNamespace(returncode=0, stdout=b"")
+            targets.append(active)
+            return SimpleNamespace(returncode=0, stdout="")
+
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt = _RealFgRt()
+        rt.system = platform_name
+        fake_appkit = (
+            SimpleNamespace(
+                NSPasteboard=SimpleNamespace(
+                    generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
+                )
+            )
+            if platform_name == "darwin"
+            else None
+        )
+        action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="fixture")
+        server, task, port = await _run_with_server(
+            create_gateway_app(
+                cfg, planner=ScriptedPlanner([action, DesktopAction(kind=ActionKind.DONE)])
+            )
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        "target-id", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+        return targets
+
+    for plat in ("linux", "darwin"):
+        assert await _target_trial(plat, "clean") == ["window_A"]
+        for bad in ("protected", "other", "same_title", "hidden"):
+            assert await _target_trial(plat, bad) == [], f"{plat}/{bad}"
+    assert await _target_trial("darwin", "before_first") == []
+    assert await _target_trial("darwin", "no_id") == []
+
+
+def test_mid_utterance_audio_reset_marks_tail_incomplete_until_silence() -> None:
+    import numpy as np
+    from fastapi.testclient import TestClient
+
+    from mysky.audio import MockASRBackend
+
+    sr = 16000
+    t = np.arange(512, dtype=np.float32) / sr
+    tone = (np.sin(2.0 * np.pi * 440.0 * t) * 0.2 * 32767.0).astype(np.int16).tobytes()
+    silence = np.zeros(512, dtype=np.int16).tobytes()
+
+    cfg = AppSettings()
+    asr = MockASRBackend(["tail only", "next healthy"])
+    app = create_gateway_app(cfg, asr=asr)
+    with TestClient(app) as client, client.websocket_connect("/ws/audio") as ws:
+        for _ in range(12):
+            ws.send_bytes(tone)
+        # Simulate backpressure recovery mid-utterance followed by remaining voiced tail + silence.
+        ws.send_json({"type": "reset", "speech_dropped": True})
+        for _ in range(12):
+            ws.send_bytes(tone)
+        for _ in range(30):
+            ws.send_bytes(silence)
+        # Subsequent healthy utterance after clean silence boundary.
+        for _ in range(12):
+            ws.send_bytes(tone)
+        for _ in range(30):
+            ws.send_bytes(silence)
+
+        events: list[dict[str, Any]] = []
+        finals = 0
+        while finals < 2:
+            ev = ws.receive_json()
+            events.append(ev)
+            if ev.get("type") == "transcript.final":
+                finals += 1
+
+    final_events = [e for e in events if e.get("type") == "transcript.final"]
+    assert len(final_events) == 2
+    assert final_events[0]["text"] == "tail only"
+    assert final_events[0]["audio_incomplete"] is True
+    assert final_events[1]["text"] == "next healthy"
+    assert final_events[1]["audio_incomplete"] is False
+
+    # Silence-time reset (no voiced frames dropped, not in speech) must NOT poison the next utterance.
+    asr2 = MockASRBackend(["clean after silence"])
+    app2 = create_gateway_app(cfg, asr=asr2)
+    with TestClient(app2) as client, client.websocket_connect("/ws/audio") as ws:
+        for _ in range(10):
+            ws.send_bytes(silence)
+        ws.send_json({"type": "reset"})
+        for _ in range(12):
+            ws.send_bytes(tone)
+        for _ in range(30):
+            ws.send_bytes(silence)
+        final_ev = None
+        while final_ev is None:
+            ev = ws.receive_json()
+            if ev.get("type") == "transcript.final":
+                final_ev = ev
+    assert final_ev["text"] == "clean after silence"
+    assert final_ev["audio_incomplete"] is False
+
+    # Consecutive resets separated by <3 silent frames must preserve damaged state until silence boundary.
+    for quiet_frames in (0, 1, 2, 3, 4):
+        asr_rec = MockASRBackend(["after second reset", "later healthy"])
+        app_rec = create_gateway_app(cfg, asr=asr_rec)
+        with TestClient(app_rec) as client, client.websocket_connect("/ws/audio") as ws:
+            for _ in range(6):
+                ws.send_bytes(tone)
+            ws.send_json({"type": "reset", "speech_dropped": True})
+            for _ in range(quiet_frames):
+                ws.send_bytes(silence)
+            # Second unflagged reset (e.g. silent-frame congestion) must NOT wipe unresolved damage.
+            ws.send_json({"type": "reset"})
+            for _ in range(12):
+                ws.send_bytes(tone)
+            ws.send_json({"type": "flush"})
+            for _ in range(12):
+                ws.send_bytes(tone)
+            ws.send_json({"type": "flush"})
+            got_finals: list[dict[str, Any]] = []
+            while len(got_finals) < 2:
+                ev = ws.receive_json()
+                if ev.get("type") == "transcript.final":
+                    got_finals.append(ev)
+        expect_damaged = quiet_frames < max(3, cfg.audio.onset_frames_idle)
+        assert got_finals[0]["audio_incomplete"] is expect_damaged, f"quiet={quiet_frames}"
+        assert got_finals[1]["audio_incomplete"] is False
+
+
+@pytest.mark.asyncio
+async def test_x11_unreadable_class_and_direct_type_error_redaction() -> None:
+    import json
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    import mysky.runtime.desktop as desktop_mod
+    from mysky.providers.openai_compat import OpenAICompatPlanner
+    from mysky.runtime import LocalDesktopRuntime
+
+    marker = "secretMarkerR7"
+
+    async def _run_case(mode: str) -> tuple[int, int, list[bool], list[str]]:
+        frames: list[int] = []
+        type_calls = 0
+        history_seen: list[Any] = []
+        bodies_seen: list[Any] = []
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        offline = OpenAICompatPlanner(cfg.model, client=SimpleNamespace())  # type: ignore[arg-type]
+
+        class _Rt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (50, 50)
+
+        class _Planner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                frames.append(ctx.frame.frame_seq)
+                if ctx.step > 1:
+                    history_seen.append(ctx.history)
+                    bodies_seen.append(offline.build_request_body(ctx))
+                return await super().plan(ctx)
+
+        def _cmd(argv: list[str], **kw: Any) -> Any:
+            nonlocal type_calls
+            if argv[0] == "xdotool" and argv[1] == "getactivewindow":
+                return SimpleNamespace(returncode=0, stdout="101\n")
+            if argv[0] == "xdotool" and argv[1] == "getwindowname":
+                return SimpleNamespace(returncode=0, stdout="ordinary\n")
+            if argv[0] == "xdotool" and argv[1] == "getwindowclassname":
+                if mode == "class_exit1":
+                    return SimpleNamespace(returncode=1, stdout="")
+                if mode == "class_empty":
+                    return SimpleNamespace(returncode=0, stdout="   \n")
+                return SimpleNamespace(returncode=0, stdout="Editor\n")
+            type_calls += 1
+            if mode == "exit_nonzero":
+                raise subprocess.CalledProcessError(1, argv)
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout", 5))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        rt = _Rt()
+        rt.system = "linux"
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text=marker)
+        server, task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=_Planner([act, DesktopAction(kind=ActionKind.DONE)]))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": None, "AppKit": None}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                summary = await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        "x11-r7", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+
+        leaked = [
+            any(marker in r.detail for r in summary.receipts),
+            marker in json.dumps(history_seen),
+            marker in json.dumps(bodies_seen),
+        ]
+        return len(frames), type_calls, leaked, [r.detail for r in summary.receipts]
+
+    for bad_cls in ("class_exit1", "class_empty"):
+        n_frames, n_type, leaked, _ = await _run_case(bad_cls)
+        assert n_frames == 0 and n_type == 0 and not any(leaked), bad_cls
+
+    for fail_mode, expected_prefix in (
+        ("exit_nonzero", "dispatch_exit_error:type_text:rc=1"),
+        ("timeout", "dispatch_timeout:type_text"),
+    ):
+        n_frames, n_type, leaked, details = await _run_case(fail_mode)
+        assert n_frames == 2 and n_type == 1 and not any(leaked), (fail_mode, leaked, details)
+        assert details[0] == expected_prefix
+
+
+@pytest.mark.asyncio
+async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    import mysky.runtime.desktop as desktop_mod
+    from mysky.runtime import LocalDesktopRuntime, WindowInfo
+
+    # 1. macOS in-process: switching to protected app during final CGWindowListCopyWindowInfo
+    # or tampering clipboard during final enumeration must never paste.
+    async def _mac_mode_trial(mode: str) -> None:
+        pid = 42
+        wid = 501
+        list_calls = 0
+        generation = 1
+        pcm = b""
+        pastes: list[tuple[int, int]] = []
+        frames_seen = 0
+
+        def _frontmost() -> Any:
+            cur_pid = pid
+            return SimpleNamespace(
+                processIdentifier=lambda: cur_pid,
+                localizedName=lambda: "1Password" if cur_pid == 84 else "Editor",
+            )
+
+        def _winlist(*_args: Any) -> list[dict[str, Any]]:
+            nonlocal pid, wid, list_calls, generation, pcm
+            list_calls += 1
+            if mode == "no_row" or (mode == "lost_capture_id" and list_calls <= 2):
+                return []
+            if mode == "lost_capture_id" and list_calls == 3:
+                wid = 502
+            if mode == "during_final_list" and list_calls == 5:
+                pid = 84
+                wid = 999
+                return [
+                    {
+                        "kCGWindowOwnerPID": 84,
+                        "kCGWindowNumber": 999,
+                        "kCGWindowName": "ordinary",
+                        "kCGWindowLayer": 0,
+                        "kCGWindowOwnerName": "1Password",
+                    },
+                    {
+                        "kCGWindowOwnerPID": 42,
+                        "kCGWindowNumber": 501,
+                        "kCGWindowName": "ordinary",
+                        "kCGWindowLayer": 0,
+                        "kCGWindowOwnerName": "Editor",
+                    },
+                ]
+            if mode == "tamper_final_list" and list_calls == 5:
+                pcm = b"tampered"
+                generation += 1
+            return [
+                {
+                    "kCGWindowOwnerPID": pid,
+                    "kCGWindowNumber": wid,
+                    "kCGWindowName": "ordinary",
+                    "kCGWindowLayer": 0,
+                    "kCGWindowOwnerName": "1Password" if pid == 84 else "Editor",
+                }
+            ]
+
+        def _cmd(argv: list[str], **kw: Any) -> Any:
+            nonlocal pcm, generation
+            if argv[0] == "pbcopy":
+                pcm = bytes(kw["input"])
+                generation += 1
+                return SimpleNamespace(returncode=0, stdout=b"")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=pcm)
+            pastes.append((pid, wid))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        class _MacRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (50, 50)
+
+        class _CountingPlanner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                nonlocal frames_seen
+                frames_seen += 1
+                return await super().plan(ctx)
+
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt = _MacRt()
+        rt.system = "darwin"
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: generation)
+            ),
+            NSWorkspace=SimpleNamespace(
+                sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=_frontmost)
+            ),
+        )
+        fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=_winlist)
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")
+        server, task, port = await _run_with_server(
+            create_gateway_app(
+                cfg, planner=_CountingPlanner([act, DesktopAction(kind=ActionKind.DONE)])
+            )
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        f"mac-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+        assert pastes == [], f"mode={mode} pasted={pastes}"
+        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
+        if mode in ("no_row", "lost_capture_id"):
+            assert frames_seen == 0, f"mode={mode} leaked {frames_seen} frames"
+
+    for m in ("during_final_list", "tamper_final_list", "no_row", "lost_capture_id"):
+        await _mac_mode_trial(m)
+
+    # 2. AppleScript malformed PID / missing value must be unreadable; missing/legacy ID must yield empty window_id.
+    rt_as = LocalDesktopRuntime()
+    rt_as.system = "darwin"
+    for bad_out, expect_readable in (
+        ("Editor\tmalformed\t701\tordinary\n", False),
+        ("Editor\t42\tmissing value\tordinary\n", False),
+        ("Editor\t42\t\tordinary\n", True),
+        ("Editor, ordinary\n", True),
+    ):
+        with (
+            patch.dict(sys.modules, {"AppKit": None, "Quartz": None}),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(
+                    run=lambda *_a, _o=bad_out, **_kw: SimpleNamespace(returncode=0, stdout=_o),
+                    PIPE=-1,
+                    DEVNULL=-3,
+                ),
+            ),
+        ):
+            info = rt_as.foreground_window()
+        assert info.readable is expect_readable and info.window_id == "", bad_out
+
+    # 3. Strict _matches_captured_window (empty title/ID at capture -> populated window at approve)
+    # and _frame_window_violation (all-empty WindowInfo(readable=True) -> 0 frames).
+    cfg2 = AppSettings(safety=SafetySettings(mode="autonomous"))
+    blank_rt = VirtualDesktopRuntime()
+    blank_rt.foreground_window = lambda: WindowInfo(  # type: ignore[method-assign]
+        title="", app_name="", window_id="", readable=True
+    )
+    blank_frames = 0
+
+    class _BlankPlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            nonlocal blank_frames
+            blank_frames += 1
+            return await super().plan(ctx)
+
+    s2, t2, p2 = await _run_with_server(
+        create_gateway_app(cfg2, planner=_BlankPlanner([DesktopAction(kind=ActionKind.DONE)]))
+    )
+    try:
+        res_blank = await MySkyController(blank_rt, cfg2).run_goal(
+            "blank-win", gateway_url=f"ws://127.0.0.1:{p2}/ws/session"
+        )
+    finally:
+        s2.should_exit = True
+        await t2
+    assert blank_frames == 0 and "unable to verify" in res_blank.reason
+
+    # Empty title on capture -> populated title on approve must block mutating click.
+    title_calls = 0
+    rt_title = VirtualDesktopRuntime()
+
+    def _title_fg() -> WindowInfo:
+        nonlocal title_calls
+        title_calls += 1
+        return WindowInfo(
+            title="" if title_calls <= 2 else "Confirm Transfer",
+            app_name="Browser",
+            window_id="x11:1001",
+            readable=True,
+        )
+
+    rt_title.foreground_window = _title_fg  # type: ignore[method-assign]
+    s3, t3, p3 = await _run_with_server(
+        create_gateway_app(
+            cfg2,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.DONE),
+                ]
+            ),
+        )
+    )
+    try:
+        res_title = await MySkyController(rt_title, cfg2).run_goal(
+            "empty-title-switch", gateway_url=f"ws://127.0.0.1:{p3}/ws/session"
+        )
+    finally:
+        s3.should_exit = True
+        await t3
+    # Empty title on capture -> populated title on approve must NOT click on stale screenshot
+    # (bounded re-observe skips the stale click cleanly without mutating the new view).
+    assert rt_title.buttons[0].clicked_count == 0
+    assert any(r.blocked and "foreground title changed" in r.detail for r in res_title.receipts)
+
+
+@pytest.mark.asyncio
+async def test_unstable_frame_retries_strictly_respect_max_fps_cadence() -> None:
+    clock = [100.0]
+    capture_times: list[float] = []
+    fg_calls = 0
+    frames_sent: list[int] = []
+
+    rt = VirtualDesktopRuntime()
+    orig_capture = rt.capture_image
+
+    def _capture() -> Any:
+        capture_times.append(clock[0])
+        return orig_capture()
+
+    def _fg() -> Any:
+        nonlocal fg_calls
+        fg_calls += 1
+        # Attempt 1 unstable (wid 1 != wid 2); attempt 2 stable (wid 2 == wid 2).
+        wid = "win-1" if fg_calls == 1 else "win-2"
+        return VirtualDesktopRuntime(window_id=wid).foreground_window()
+
+    async def _fake_sleep(seconds: float) -> bool:
+        clock[0] += seconds
+        return False
+
+    class _FakeClock:
+        @staticmethod
+        def monotonic() -> float:
+            return clock[0]
+
+    rt.capture_image = _capture  # type: ignore[method-assign]
+    rt.foreground_window = _fg  # type: ignore[method-assign]
+
+    class _RecordingPlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            frames_sent.append(ctx.frame.frame_seq)
+            return await super().plan(ctx)
+
+    cfg = AppSettings(gateway=GatewaySettings(max_fps=4.0))
+    ctrl = MySkyController(rt, cfg)
+    ctrl._sleep_or_cancel = _fake_sleep  # type: ignore[method-assign]
+
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=_RecordingPlanner([DesktopAction(kind=ActionKind.DONE)]))
+    )
+    try:
+        with patch("mysky.client.controller.time", _FakeClock):
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("cadence-retry", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=5.0,
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    assert summary.completed is True
+    assert frames_sent == [2]
+    assert len(capture_times) == 2
+    assert (capture_times[1] - capture_times[0]) >= 0.25 - 1e-6
+
+
+@pytest.mark.asyncio
+async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction() -> None:
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from starlette.websockets import WebSocket
+
+    import mysky.gateway.server as server_mod
+    import mysky.runtime.desktop as desktop_mod
+    from mysky.runtime import LocalDesktopRuntime
+
+    # 1. macOS _macos_foreground_inprocess: first visible layer-0 window with missing/invalid PID
+    # or window ID must fail closed (never fall through to a background window), and protected
+    # NSWorkspace localizedName must never be overwritten by a benign kCGWindowOwnerName.
+    async def _layer_trial(mode: str) -> tuple[int, list[tuple[int, int]]]:
+        list_calls = 0
+        generation = 1
+        pcm = b""
+        pastes: list[tuple[int, int]] = []
+        frames_seen = 0
+        ws_name = "1Password" if mode == "workspace_only" else "Editor"
+
+        def _frontmost() -> Any:
+            return SimpleNamespace(processIdentifier=lambda: 42, localizedName=lambda: ws_name)
+
+        def _winlist(*_args: Any) -> list[dict[str, Any]]:
+            nonlocal list_calls
+            list_calls += 1
+            ordinary: dict[str, Any] = {
+                "kCGWindowOwnerPID": 42,
+                "kCGWindowNumber": 501,
+                "kCGWindowLayer": 0,
+                "kCGWindowOwnerName": "Agent Helper" if mode == "workspace_only" else "Editor",
+                "kCGWindowName": "ordinary",
+                "kCGWindowAlpha": 1.0,
+            }
+            if mode == "owner_only":
+                ordinary["kCGWindowOwnerName"] = "1Password"
+            if mode in ("clean", "workspace_only", "owner_only"):
+                return [ordinary]
+            if mode == "late_no_wid" and list_calls < 5:
+                return [ordinary]
+            top: dict[str, Any] = dict(ordinary, kCGWindowNumber=502, kCGWindowName="1Password")
+            if mode == "above":
+                top["kCGWindowLayer"] = 1
+            elif mode == "transparent":
+                top["kCGWindowAlpha"] = 0.0
+            elif mode == "no_pid":
+                top.pop("kCGWindowOwnerPID")
+            elif mode in ("no_wid", "late_no_wid"):
+                top.pop("kCGWindowNumber")
+            elif mode == "zero_wid":
+                top["kCGWindowNumber"] = 0
+            return [top, ordinary]
+
+        def _cmd(argv: list[str], **kw: Any) -> Any:
+            nonlocal pcm, generation
+            if argv[0] == "pbcopy":
+                pcm = bytes(kw["input"])
+                generation += 1
+                return SimpleNamespace(returncode=0, stdout=b"")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=pcm)
+            pastes.append((42, 501))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        class _MacRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (50, 50)
+
+        class _Planner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                nonlocal frames_seen
+                frames_seen += 1
+                return await super().plan(ctx)
+
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt = _MacRt()
+        rt.system = "darwin"
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: generation)
+            ),
+            NSWorkspace=SimpleNamespace(
+                sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=_frontmost)
+            ),
+        )
+        fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=_winlist)
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")
+        server, task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=_Planner([act, DesktopAction(kind=ActionKind.DONE)]))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        f"layer-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+        return frames_seen, pastes
+
+    for ok_mode in ("clean", "above", "transparent"):
+        n_frames, pastes = await _layer_trial(ok_mode)
+        assert n_frames == 2 and pastes == [(42, 501)], ok_mode
+    for bad_mode in ("workspace_only", "owner_only", "no_pid", "no_wid", "zero_wid"):
+        n_frames, pastes = await _layer_trial(bad_mode)
+        assert n_frames == 0 and pastes == [], bad_mode
+    n_frames, pastes = await _layer_trial("late_no_wid")
+    assert n_frames == 1 and pastes == []
+
+    # 2. Protected window title must never appear in wire action.receipt packets or gateway history.
+    marker = "SecretVaultWindowTitleR8"
+
+    async def _title_trial(phase: str) -> None:
+        active_reads = 0
+        hidden = False
+        wire_msgs: list[dict[str, Any]] = []
+        sessions: list[Any] = []
+        orig_cls = server_mod.SessionState
+        orig_recv = WebSocket.receive
+
+        def _make_session(*a: Any, **k: Any) -> Any:
+            inst = orig_cls(*a, **k)
+            sessions.append(inst)
+            return inst
+
+        async def _capture_recv(ws: WebSocket, *a: Any, **k: Any) -> Any:
+            payload = await orig_recv(ws, *a, **k)
+            if "text" in payload:
+                wire_msgs.append(json.loads(payload["text"]))
+            return payload
+
+        def _x_cmd(argv: list[str], **_kw: Any) -> Any:
+            nonlocal active_reads, hidden
+            if argv[1] == "getactivewindow":
+                active_reads += 1
+                return SimpleNamespace(returncode=0, stdout="101\n")
+            if argv[1] == "getwindowname":
+                hidden = active_reads >= (5 if phase == "approval" else 7)
+                return SimpleNamespace(returncode=0, stdout=f"{marker if hidden else 'ordinary'}\n")
+            if argv[1] == "getwindowclassname":
+                return SimpleNamespace(
+                    returncode=0, stdout=f"{'1Password' if hidden else 'Editor'}\n"
+                )
+            raise AssertionError(f"unexpected dispatch {argv}")
+
+        class _X11Rt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (50, 50)
+
+        cfg2 = AppSettings(safety=SafetySettings(mode="autonomous"))
+        rt2 = _X11Rt()
+        rt2.system = "linux"
+        act2 = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")
+        server2, task2, port2 = await _run_with_server(
+            create_gateway_app(
+                cfg2, planner=ScriptedPlanner([act2, DesktopAction(kind=ActionKind.DONE)])
+            )
+        )
+        try:
+            with (
+                patch.object(server_mod, "SessionState", _make_session),
+                patch.object(WebSocket, "receive", _capture_recv),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_x_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
+            ):
+                await asyncio.wait_for(
+                    MySkyController(rt2, cfg2).run_goal(
+                        f"title-{phase}", gateway_url=f"ws://127.0.0.1:{port2}/ws/session"
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server2.should_exit = True
+            await task2
+
+        assert len(sessions) == 1
+        assert not any(marker in json.dumps(m) for m in wire_msgs), wire_msgs
+        assert not any(marker in json.dumps(v) for v in sessions[0].history), sessions[0].history
+        assert any(
+            m.get("type") == "action.receipt" and m.get("detail") == "blocked:protected_foreground"
+            for m in wire_msgs
+        )
+
+    for ph in ("approval", "final"):
+        await _title_trial(ph)
+
+    # 3. Gateway rejects arbitrary free text after 'blocked: ' prefix & preserves CamelCase error codes.
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "blocked: protected foreground window 'SecretTitle'", ok=False, blocked=True
+        )
+        == "blocked"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "dispatch_error:type_text:RuntimeError", ok=False, blocked=False
+        )
+        == "dispatch_error:type_text:RuntimeError"
+    )
+
+    # 4. Linux doctor_checks no longer probes or warns about unused xclip.
+    with (
+        patch.object(desktop_mod.platform, "system", lambda: "Linux"),
+        patch.object(desktop_mod.shutil, "which", lambda name: name != "xclip"),
+    ):
+        report = desktop_mod.doctor_checks()
+    assert "xclip" not in report
+    assert not any("xclip" in w for w in report["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_same_window_title_reobserve_capture_jitter_and_strict_gateway_enums() -> None:
+    import mysky.gateway.server as server_mod
+    from mysky.runtime import WindowInfo
+
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"), gateway=GatewaySettings(max_fps=15))
+
+    # 1. Single same-window title update ("Mail" -> "Mail (1)") during model planning skips the
+    # stale click, re-observes a fresh frame, and succeeds on the replanned click.
+    rt_ok = VirtualDesktopRuntime(window_title="Mail")
+    fg_n = 0
+
+    def _fg_once() -> WindowInfo:
+        nonlocal fg_n
+        fg_n += 1
+        title = "Mail" if fg_n <= 2 else "Mail (1)"
+        return WindowInfo(
+            title=title, app_name="VirtualDesktop", window_id="virtual-main", readable=True
+        )
+
+    rt_ok.foreground_window = _fg_once  # type: ignore[method-assign]
+    seen_titles: list[str] = []
+
+    class _TitlePlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            seen_titles.append(ctx.frame.window_title)
+            return await super().plan(ctx)
+
+    s1, t1, p1 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=_TitlePlanner(
+                [
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.DONE),
+                ]
+            ),
+        )
+    )
+    try:
+        res_ok = await asyncio.wait_for(
+            MySkyController(rt_ok, cfg).run_goal(
+                "mail-badge", gateway_url=f"ws://127.0.0.1:{p1}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s1.should_exit = True
+        await t1
+    assert res_ok.completed is True and rt_ok.buttons[0].clicked_count == 1
+    assert seen_titles == ["Mail", "Mail (1)", "Mail (1)"]
+    assert res_ok.receipts[0].blocked is True and "title changed" in res_ok.receipts[0].detail
+
+    # 2. Continuous title churn exceeding _TITLE_CHANGE_RETRIES fails closed with 0 clicks.
+    rt_churn = VirtualDesktopRuntime(window_title="Tick 0")
+    churn_n = 0
+
+    def _fg_churn() -> WindowInfo:
+        nonlocal churn_n
+        churn_n += 1
+        return WindowInfo(
+            title=f"Tick {churn_n}",
+            app_name="VirtualDesktop",
+            window_id="virtual-main",
+            readable=True,
+        )
+
+    rt_churn.foreground_window = _fg_churn  # type: ignore[method-assign]
+    s2, t2, p2 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))] * 5
+            ),
+        )
+    )
+    try:
+        res_churn = await asyncio.wait_for(
+            MySkyController(rt_churn, cfg).run_goal(
+                "mail-churn", gateway_url=f"ws://127.0.0.1:{p2}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s2.should_exit = True
+        await t2
+    assert res_churn.completed is False and rt_churn.buttons[0].clicked_count == 0
+
+    # 3. Non-protected title tick during screenshot grab discards the unstable capture and retries
+    # cleanly once the window settles; protected pre-capture title still blocks at 0 frames.
+    rt_tick = VirtualDesktopRuntime(window_title="Clock 12:00")
+    tick_n = 0
+
+    def _fg_tick() -> WindowInfo:
+        nonlocal tick_n
+        tick_n += 1
+        return WindowInfo(
+            title="Clock 12:00" if tick_n == 1 else "Clock 12:01",
+            app_name="VirtualDesktop",
+            window_id="virtual-main",
+            readable=True,
+        )
+
+    rt_tick.foreground_window = _fg_tick  # type: ignore[method-assign]
+    s3, t3, p3 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.DONE),
+                ]
+            ),
+        )
+    )
+    try:
+        res_tick = await asyncio.wait_for(
+            MySkyController(rt_tick, cfg).run_goal(
+                "clock-tick", gateway_url=f"ws://127.0.0.1:{p3}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s3.should_exit = True
+        await t3
+    assert res_tick.completed is True and rt_tick.buttons[0].clicked_count == 1
+
+    # 4. Empty window_id with title change still fails closed immediately (no re-observe).
+    rt_noid = VirtualDesktopRuntime(window_title="A", window_id="")
+    noid_n = 0
+
+    def _fg_noid() -> WindowInfo:
+        nonlocal noid_n
+        noid_n += 1
+        return WindowInfo(
+            title="A" if noid_n <= 2 else "B",
+            app_name="VirtualDesktop",
+            window_id="",
+            readable=True,
+        )
+
+    rt_noid.foreground_window = _fg_noid  # type: ignore[method-assign]
+    s4, t4, p4 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.DONE),
+                ]
+            ),
+        )
+    )
+    try:
+        res_noid = await asyncio.wait_for(
+            MySkyController(rt_noid, cfg).run_goal(
+                "noid-change", gateway_url=f"ws://127.0.0.1:{p4}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s4.should_exit = True
+        await t4
+    assert res_noid.completed is False and rt_noid.buttons[0].clicked_count == 0
+
+    # 5. Gateway enforces closed WIRE_REJECTION_CODES, known ActionKind, and strict integer exit codes.
+    assert (
+        server_mod._sanitize_receipt_detail("blocked:future_reason", ok=False, blocked=True)
+        == "blocked"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "dispatch_exit_error:type_text:rc=oops", ok=False, blocked=False
+        )
+        == "failed"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "dispatch_timeout:unknown_fixture", ok=False, blocked=False
+        )
+        == "failed"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "dispatch_exit_error:type_text:rc=-15", ok=False, blocked=False
+        )
+        == "dispatch_exit_error:type_text:rc=-15"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "blocked:foreground_title_changed", ok=False, blocked=True
+        )
+        == "blocked:foreground_title_changed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_title_reobserve_r10_grab_swap_takeover_identity_and_loop_rollback() -> None:
+    from PIL import Image
+
+    from mysky.runtime import WindowInfo
+
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
+        gateway=GatewaySettings(max_fps=15),
+    )
+
+    # 1. P0-1: Same-window tab swap during screenshot grab (Page A pixels + Page B title) must
+    # mark window_stable=False, discard the mixed capture, and only expose Page B to the planner.
+    rt_swap = VirtualDesktopRuntime(window_title="Tab A")
+    swap_state = {"page": "A", "title": "Tab A", "shots": 0}
+    seen_pages: list[str] = []
+
+    def _swap_capture() -> Any:
+        swap_state["shots"] = int(swap_state["shots"]) + 1
+        page = str(swap_state["page"])
+        img = Image.new("RGB", (256, 160), "blue" if page == "A" else "orange")
+        if swap_state["shots"] == 1:
+            swap_state["title"] = "Tab B"
+            swap_state["page"] = "B"
+        return img
+
+    def _swap_fg() -> WindowInfo:
+        return WindowInfo(
+            title=str(swap_state["title"]),
+            app_name="Browser",
+            window_id="x11:11",
+            readable=True,
+        )
+
+    rt_swap.capture_image = _swap_capture  # type: ignore[method-assign]
+    rt_swap.foreground_window = _swap_fg  # type: ignore[method-assign]
+
+    class _SwapPlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            import io
+
+            px = Image.open(io.BytesIO(ctx.frame.jpeg_bytes)).getpixel((128, 80))
+            page = "A" if px[2] > px[0] else "B"
+            seen_pages.append(page)
+            act = (
+                DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+                if page == "A"
+                else DesktopAction(kind=ActionKind.DONE)
+            )
+            return await ScriptedPlanner([act]).plan(ctx)
+
+    s1, t1, p1 = await _run_with_server(create_gateway_app(cfg, planner=_SwapPlanner([])))
+    try:
+        res_swap = await asyncio.wait_for(
+            MySkyController(rt_swap, cfg).run_goal(
+                "swap-in-grab", gateway_url=f"ws://127.0.0.1:{p1}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s1.should_exit = True
+        await t1
+    assert (
+        res_swap.completed is True and seen_pages == ["B"] and rt_swap.buttons[0].clicked_count == 0
+    )
+
+    # 2. P0-2: Human pointer takeover/drift beats same-window title update on BOTH approval and
+    # pre-dispatch paths (must abort with human takeover / drift, never re-observe and click).
+    for takeover_case in ("approval_takeover", "pre_takeover", "pre_drift"):
+        rt_ptr = VirtualDesktopRuntime(window_title="Reader")
+        fg_calls = 0
+        ptr_calls = 0
+
+        def _ptr_fg(case: str = takeover_case) -> WindowInfo:
+            nonlocal fg_calls
+            fg_calls += 1
+            cut = 3 if case == "approval_takeover" else 4
+            title = "Reader" if fg_calls < cut else "Reader (1)"
+            return WindowInfo(title=title, app_name="Viewer", window_id="x11:11", readable=True)
+
+        def _ptr_pos(case: str = takeover_case) -> tuple[int, int]:
+            nonlocal ptr_calls
+            ptr_calls += 1
+            if case == "approval_takeover" and ptr_calls == 2:
+                return (168, 80)
+            if case == "pre_takeover" and ptr_calls == 3:
+                return (168, 80)
+            if case == "pre_drift" and ptr_calls in (3, 4):
+                return (75, 80) if ptr_calls == 3 else (125, 80)
+            return (100, 80)
+
+        rt_ptr.foreground_window = _ptr_fg  # type: ignore[method-assign]
+        rt_ptr.pointer_position = _ptr_pos  # type: ignore[method-assign]
+        s2, t2, p2 = await _run_with_server(
+            create_gateway_app(
+                cfg,
+                planner=ScriptedPlanner(
+                    [
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.DONE),
+                    ]
+                ),
+            )
+        )
+        try:
+            res_ptr = await asyncio.wait_for(
+                MySkyController(rt_ptr, cfg).run_goal(
+                    takeover_case, gateway_url=f"ws://127.0.0.1:{p2}/ws/session"
+                ),
+                timeout=5.0,
+            )
+        finally:
+            s2.should_exit = True
+            await t2
+        assert res_ptr.completed is False and rt_ptr.buttons[0].clicked_count == 0, takeover_case
+        assert any(
+            "takeover" in r.detail.lower() or "pointer moved" in r.detail.lower()
+            for r in res_ptr.receipts
+        ), (takeover_case, res_ptr.receipts)
+
+    # 3. P0-3: Forced re-observation pins original (window_id, app_name, owner_name) across BOTH
+    # pre- and post-capture samples; switching window/owner or a 1-sample empty ID gap aborts with
+    # 0 new frames uploaded and 0 clicks.
+    for id_case in ("switch_id", "switch_owner", "empty_id_gap"):
+        rt_id = VirtualDesktopRuntime(window_title="Doc")
+        id_calls = 0
+        pushed_frames = 0
+
+        def _id_fg(case: str = id_case) -> WindowInfo:
+            nonlocal id_calls
+            id_calls += 1
+            wid = "mac:42:701"
+            owner = "Viewer"
+            title = "Doc" if id_calls <= 2 else "Doc (1)"
+            if id_calls == 4:
+                if case == "switch_id":
+                    wid = "mac:42:702"
+                elif case == "switch_owner":
+                    owner = "Viewer2"
+                elif case == "empty_id_gap":
+                    wid = ""
+            return WindowInfo(
+                title=title, app_name="Editor", owner_name=owner, window_id=wid, readable=True
+            )
+
+        rt_id.foreground_window = _id_fg  # type: ignore[method-assign]
+
+        class _CountPlanner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                nonlocal pushed_frames
+                pushed_frames += 1
+                return await super().plan(ctx)
+
+        s3, t3, p3 = await _run_with_server(
+            create_gateway_app(
+                cfg,
+                planner=_CountPlanner(
+                    [
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.DONE),
+                    ]
+                ),
+            )
+        )
+        try:
+            res_id = await asyncio.wait_for(
+                MySkyController(rt_id, cfg).run_goal(
+                    id_case, gateway_url=f"ws://127.0.0.1:{p3}/ws/session"
+                ),
+                timeout=5.0,
+            )
+        finally:
+            s3.should_exit = True
+            await t3
+        assert res_id.completed is False and pushed_frames == 1, (id_case, pushed_frames, res_id)
+        assert rt_id.buttons[0].clicked_count == 0, id_case
+
+    # 4. P1: Two pre-dispatch same-window title re-observes on identical click coordinates must
+    # restore SafetyGuard loop state so the 3rd (stable) click succeeds instead of hitting loop_guard.
+    rt_twice = VirtualDesktopRuntime(window_title="Mail")
+    twice_calls = 0
+
+    def _twice_fg() -> WindowInfo:
+        nonlocal twice_calls
+        twice_calls += 1
+        if twice_calls <= 3:
+            title = "Mail"
+        elif twice_calls <= 7:
+            title = "Mail (1)"
+        else:
+            title = "Mail (2)"
+        return WindowInfo(title=title, app_name="Viewer", window_id="x11:11", readable=True)
+
+    rt_twice.foreground_window = _twice_fg  # type: ignore[method-assign]
+    s4, t4, p4 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    DesktopAction(kind=ActionKind.DONE),
+                ]
+            ),
+        )
+    )
+    try:
+        res_twice = await asyncio.wait_for(
+            MySkyController(rt_twice, cfg).run_goal(
+                "twice-pre-loop-rollback", gateway_url=f"ws://127.0.0.1:{p4}/ws/session"
+            ),
+            timeout=5.0,
+        )
+    finally:
+        s4.should_exit = True
+        await t4
+    assert res_twice.completed is True and rt_twice.buttons[0].clicked_count == 1
+    assert sum(1 for r in res_twice.receipts if r.blocked and "title changed" in r.detail) == 2
+    assert not any("loop guard" in r.detail.lower() for r in res_twice.receipts)
+
+
+@pytest.mark.asyncio
+async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboard_checks() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+
+    has_replace = "replace" in DesktopAction.__dataclass_fields__
+    replace_opts = [False, True] if has_replace else [False]
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
+        gateway=GatewaySettings(max_fps=15),
+    )
+
+    def _type_action(text: str, repl: bool) -> DesktopAction:
+        kwargs: dict[str, Any] = {"kind": ActionKind.TYPE_TEXT, "text": text}
+        if has_replace:
+            kwargs["replace"] = repl
+        return DesktopAction(**kwargs)
+
+    async def _run_staged_case(mode: str, title_at: int, repl: bool) -> None:
+        title = "Mail"
+        fg_reads = 0
+        ptr_reads = 0
+        cb_count = 1
+        cb_data = b"initial"
+        pastes: list[bytes] = []
+        frames_seen = 0
+
+        def _winlist(*_args: Any) -> list[dict[str, Any]]:
+            nonlocal fg_reads, title, cb_count, cb_data
+            fg_reads += 1
+            if fg_reads == title_at:
+                title = "Mail (1)"
+            if mode == "external_pre" and fg_reads == 4:
+                cb_count += 1
+                cb_data = b"external"
+            return [
+                {
+                    "kCGWindowNumber": 501,
+                    "kCGWindowOwnerPID": 42,
+                    "kCGWindowName": title,
+                    "kCGWindowOwnerName": "Owner",
+                    "kCGWindowAlpha": 1.0,
+                    "kCGWindowLayer": 0,
+                }
+            ]
+
+        def _location(_ev: Any) -> Any:
+            nonlocal ptr_reads, cb_count, cb_data
+            ptr_reads += 1
+            x = 100
+            if mode == "drift_af" and ptr_reads == 4:
+                x = 75
+            elif mode == "drift_af" and ptr_reads == 5:
+                x = 125
+            elif mode == "external_after" and ptr_reads == 4:
+                cb_count += 1
+                cb_data = b"external"
+            return SimpleNamespace(x=x, y=80)
+
+        def _cmd(argv: list[str], **kw: Any) -> Any:
+            nonlocal cb_count, cb_data
+            if argv[0] == "pbcopy":
+                cb_data = bytes(kw["input"])
+                cb_count += 1
+                return SimpleNamespace(returncode=0, stdout=b"")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=cb_data)
+            pastes.append(cb_data)
+            return SimpleNamespace(returncode=0, stdout=b"")
+
+        class _MacStagedRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return VirtualDesktopRuntime().capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 256, 160)
+
+        class _StagedPlanner(ScriptedPlanner):
+            async def plan(self, ctx: Any) -> Any:
+                nonlocal frames_seen
+                frames_seen += 1
+                if ctx.step == 1:
+                    act = _type_action("original", repl)
+                elif ctx.step == 2 and not pastes:
+                    act = _type_action("fresh", repl)
+                else:
+                    act = DesktopAction(kind=ActionKind.DONE)
+                return await ScriptedPlanner([act]).plan(ctx)
+
+        rt = _MacStagedRt()
+        rt.system = "darwin"
+        fake_appkit = SimpleNamespace(
+            NSWorkspace=SimpleNamespace(
+                sharedWorkspace=lambda: SimpleNamespace(
+                    frontmostApplication=lambda: SimpleNamespace(
+                        processIdentifier=lambda: 42, localizedName=lambda: "Viewer"
+                    )
+                )
+            ),
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: cb_count)
+            ),
+        )
+        fake_quartz = SimpleNamespace(
+            CGWindowListCopyWindowInfo=_winlist,
+            CGEventCreate=lambda _s: None,
+            CGEventGetLocation=_location,
+        )
+        server, task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=_StagedPlanner([]))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": fake_appkit}),
+                patch.object(
+                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
+                ),
+            ):
+                res = await asyncio.wait_for(
+                    MySkyController(rt, cfg).run_goal(
+                        f"staged-{mode}-{title_at}",
+                        gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            server.should_exit = True
+            await task
+
+        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
+        if mode == "badge":
+            assert res.completed is True and pastes == [b"fresh"] and frames_seen == 3
+        elif mode == "drift_af":
+            assert res.completed is False and pastes == [] and frames_seen == 1
+            assert any("pointer moved" in r.detail.lower() for r in res.receipts)
+        else:
+            assert res.completed is False and pastes == [] and frames_seen == 1
+            assert cb_data == b"external"
+            assert any("clipboard" in r.detail.lower() for r in res.receipts)
+
+    for repl in replace_opts:
+        for title_at in (4, 5):
+            await _run_staged_case("badge", title_at, repl)
+            await _run_staged_case("drift_af", title_at, repl)
+        for ext_mode in ("external_pre", "external_after"):
+            await _run_staged_case(ext_mode, 4, repl)

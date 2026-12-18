@@ -12,7 +12,7 @@ src/mysky/
 ├── runtime/
 │   ├── base.py            # DesktopRuntime interface & ExecutionReceipt
 │   ├── virtual.py         # Deterministic headless PIL desktop for offline E2E testing
-│   └── desktop.py         # Cross-platform macOS (Quartz/pbcopy) & Linux X11 (mss/xdotool/xclip) runtime
+│   └── desktop.py         # Cross-platform macOS (Quartz/pbcopy) & Linux X11 (mss/xdotool) runtime
 ├── audio/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)
 │   └── asr.py             # Streaming/HTTP ASR backend abstraction
@@ -24,7 +24,9 @@ src/mysky/
 │   └── server.py          # FastAPI HTTP + WebSocket gateway (/healthz, /v1/plan, /ws/session, /ws/audio, /)
 ├── client/
 │   └── controller.py      # ScreenMonitor frame pump + MySkyController agent loop
-└── cli.py                 # Unified CLI (`mysky gateway|run|demo|doctor`)
+├── ui_server.py           # Local FastAPI/WS UI daemon for HUD, Preferences & audio relay
+└── cli.py                 # Unified CLI (`mysky gateway|run|ui|demo|doctor`)
+desktop/                   # Clean-room Electron + React/Vite shadowless Liquid Glass HUD & Settings
 ```
 
 ## Wire Protocol (`mysky.v1`)
