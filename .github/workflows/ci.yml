@@ -1,4 +1,5 @@
-name: CI
+name: MySky CI (Full-Duplex Omni)
+run-name: "Full-Duplex Omni · ${{ github.event_name }} on ${{ github.ref_name }}"
 
 on:
   push:
@@ -6,24 +7,42 @@ on:
   pull_request:
     branches: ["main"]
 
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.12"]
+permissions:
+  contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Repo Hygiene & History Gate (zero-leakage)
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout full history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
+
+      - name: Verify tracked files and full git history
+        run: python scripts/check_hygiene.py --all
+
+  quality:
+    name: Code Quality (ruff lint/format + mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Install package and dev tools
         run: |
@@ -38,8 +57,29 @@ jobs:
       - name: Static type check (mypy)
         run: mypy src
 
-      - name: Repository hygiene gate
-        run: python scripts/check_hygiene.py --all
+  test:
+    name: Unit Tests, Demo & Duplex Bench (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
 
       - name: Run unit and integration tests
         run: pytest -v
@@ -48,4 +88,6 @@ jobs:
         run: |
           mysky demo
           mysky duplex-bench --profile aura_silent --mode single
+          mysky duplex-bench --profile aura_silent --mode dual
+          mysky duplex-bench --profile minicpm_tdm --mode single
           mysky duplex-bench --profile minicpm_tdm --mode dual
