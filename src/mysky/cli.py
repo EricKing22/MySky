@@ -13,6 +13,7 @@ import uvicorn
 from . import __version__
 from .client import MySkyController
 from .config import AppSettings
+from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
@@ -49,9 +50,15 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument(
         "--port", type=int, default=None, help="Bind port (default: MYSKY_GATEWAY_PORT or 8000)"
     )
-    gw.add_argument("--provider", choices=["openai_compat", "mock"], default=None)
+    gw.add_argument("--provider", choices=["openai_compat", "mock", "duplex"], default=None)
     gw.add_argument("--model-base-url", default=None)
     gw.add_argument("--model", default=None)
+    gw.add_argument(
+        "--duplex-url", default=None, help="External Realtime full-duplex WebSocket URL"
+    )
+    gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
+    gw.add_argument("--duplex-profile", choices=["aura_silent", "minicpm_tdm"], default=None)
+    gw.add_argument("--duplex-mode", choices=["single", "dual"], default=None)
 
     run = sub.add_parser("run", help="Run a desktop goal against a MySky gateway")
     run.add_argument("goal", help="Natural-language desktop goal")
@@ -60,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
     )
+
+    bench = sub.add_parser("duplex-bench", help="Run a synthetic offline full-duplex benchmark")
+    bench.add_argument("--profile", choices=["aura_silent", "minicpm_tdm"], default="aura_silent")
+    bench.add_argument("--mode", choices=["single", "dual"], default="single")
 
     sub.add_parser("demo", help="Run a self-contained offline virtual desktop demo")
     sub.add_parser("doctor", help="Inspect OS display and input runtime readiness")
@@ -121,6 +132,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo":
         return asyncio.run(_run_demo())
 
+    if args.command == "duplex-bench":
+        report = asyncio.run(run_duplex_bench(profile=args.profile, mode=args.mode))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        ok = (
+            report["silent_gate_noop"]
+            and report["confirm_clicks"] == 1
+            and report["audio_uploads"] == 1
+            and report["utterance_cache_entries"] == 1
+        )
+        return 0 if ok else 1
+
     if args.command == "gateway":
         gw = replace(
             settings.gateway,
@@ -133,7 +155,14 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.model_base_url or settings.model.base_url,
             model=args.model or settings.model.model,
         )
-        app = create_gateway_app(replace(settings, gateway=gw, model=mdl))
+        dpx = replace(
+            settings.duplex,
+            ws_url=args.duplex_url or settings.duplex.ws_url,
+            model=args.duplex_model or settings.duplex.model,
+            profile=args.duplex_profile or settings.duplex.profile,
+            mode=args.duplex_mode or settings.duplex.mode,
+        )
+        app = create_gateway_app(replace(settings, gateway=gw, model=mdl, duplex=dpx))
         uvicorn.run(app, host=gw.host, port=gw.port)
         return 0
 

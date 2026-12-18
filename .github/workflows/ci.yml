@@ -44,5 +44,8 @@ jobs:
       - name: Run unit and integration tests
         run: pytest -v
 
-      - name: Run offline virtual desktop demo
-        run: mysky demo
+      - name: Run offline virtual desktop demo and duplex benchmarks
+        run: |
+          mysky demo
+          mysky duplex-bench --profile aura_silent --mode single
+          mysky duplex-bench --profile minicpm_tdm --mode dual

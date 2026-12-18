@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
-ProviderKind = Literal["openai_compat", "mock"]
+ProviderKind = Literal["openai_compat", "mock", "duplex"]
+DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
+DuplexMode = Literal["single", "dual"]
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -101,7 +103,9 @@ class ModelSettings:
     def from_env(cls) -> ModelSettings:
         provider = cast(
             ProviderKind,
-            _env_choice("MYSKY_MODEL_PROVIDER", ("openai_compat", "mock"), "openai_compat"),
+            _env_choice(
+                "MYSKY_MODEL_PROVIDER", ("openai_compat", "mock", "duplex"), "openai_compat"
+            ),
         )
         return cls(
             provider=provider,
@@ -196,11 +200,53 @@ class SafetySettings:
 
 
 @dataclass(frozen=True)
+class DuplexSettings:
+    """Environment-driven settings for an external Realtime full-duplex Omni server."""
+
+    ws_url: str = "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+    model: str = "your-duplex-omni-model"
+    profile: DuplexProfile = "aura_silent"
+    mode: DuplexMode = "single"
+    api_key: str = ""
+    temperature: float = 0.0
+    max_tokens: int = 160
+    force_respond: bool = True
+    connect_timeout_s: float = 10.0
+    turn_timeout_s: float = 15.0
+
+    @classmethod
+    def from_env(cls) -> DuplexSettings:
+        profile = cast(
+            DuplexProfile,
+            _env_choice("MYSKY_DUPLEX_PROFILE", ("aura_silent", "minicpm_tdm"), "aura_silent"),
+        )
+        mode = cast(
+            DuplexMode,
+            _env_choice("MYSKY_DUPLEX_MODE", ("single", "dual"), "single"),
+        )
+        return cls(
+            ws_url=_env_str(
+                "MYSKY_DUPLEX_WS_URL", "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+            ),
+            model=_env_str("MYSKY_DUPLEX_MODEL", "your-duplex-omni-model"),
+            profile=profile,
+            mode=mode,
+            api_key=_env_str("MYSKY_DUPLEX_API_KEY", ""),
+            temperature=_env_float("MYSKY_DUPLEX_TEMPERATURE", 0.0),
+            max_tokens=max(32, _env_int("MYSKY_DUPLEX_MAX_TOKENS", 160)),
+            force_respond=_env_bool("MYSKY_DUPLEX_FORCE_RESPOND", True),
+            connect_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_CONNECT_TIMEOUT_S", 10.0)),
+            turn_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_TURN_TIMEOUT_S", 15.0)),
+        )
+
+
+@dataclass(frozen=True)
 class AppSettings:
     gateway: GatewaySettings = field(default_factory=GatewaySettings)
     model: ModelSettings = field(default_factory=ModelSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
     safety: SafetySettings = field(default_factory=SafetySettings)
+    duplex: DuplexSettings = field(default_factory=DuplexSettings)
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
 
     @classmethod
@@ -212,5 +258,6 @@ class AppSettings:
             model=ModelSettings.from_env(),
             audio=AudioSettings.from_env(),
             safety=SafetySettings.from_env(),
+            duplex=DuplexSettings.from_env(),
             gateway_url=_env_str("MYSKY_GATEWAY_URL", default_url),
         )

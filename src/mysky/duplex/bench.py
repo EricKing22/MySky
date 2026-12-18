@@ -1,0 +1,141 @@
+"""Self-contained synthetic offline benchmark for full-duplex streaming profiles."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import websockets
+
+from ..config import DuplexMode, DuplexProfile, DuplexSettings
+from ..protocol import ActionKind
+from ..providers.base import TurnContext
+from ..providers.mock import ScriptedPlanner
+from ..runtime.virtual import VirtualDesktopRuntime
+from .realtime_adapter import RealtimeDuplexPlanner
+
+
+def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
+    """Create an in-process mock `/v1/realtime?duplex=1` endpoint that records audio upload counts."""
+
+    async def _handler(ws: Any) -> None:
+        # Emit an unsolicited session.created to verify handshake resilience.
+        await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
+
+        saw_audio = False
+        is_dual = False
+        last_item_text = ""
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                session_cfg = msg.get("session") or {}
+                instructions = str(session_cfg.get("instructions") or "")
+                is_dual = "watcher" in instructions.lower()
+                await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
+            elif mtype == "input_audio_buffer.append":
+                saw_audio = True
+                stats["audio_uploads"] += 1
+            elif mtype == "conversation.item.create":
+                item = msg.get("item") or {}
+                parts = item.get("content") or []
+                if parts and isinstance(parts[0], dict):
+                    last_item_text = str(parts[0].get("text") or "")
+            elif mtype == "response.create":
+                resp = msg.get("response") or {}
+                user_text = str(resp.get("aura_user_text") or last_item_text)
+                if saw_audio:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "Click CONFIRM button",
+                            }
+                        )
+                    )
+                if "SILENT_CHECK" in user_text:
+                    delta = "<|silent|>"
+                elif is_dual:
+                    delta = "Click CONFIRM button"
+                elif "Step: 1" in user_text:
+                    delta = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
+                else:
+                    delta = json.dumps({"action": "done", "reason": "Confirmed via duplex"})
+                await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    return _handler
+
+
+async def run_duplex_bench(
+    *,
+    profile: DuplexProfile = "aura_silent",
+    mode: DuplexMode = "single",
+) -> dict[str, Any]:
+    """Run an offline 3-turn benchmark (silent gate + Step 1 audio + Step 2 cached visual)."""
+    stats = {"audio_uploads": 0}
+    async with websockets.serve(_make_mock_realtime_handler(stats), "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
+            model=f"synthetic-{profile}",
+            profile=profile,
+            mode=mode,
+        )
+        grounder = ScriptedPlanner() if mode == "dual" else None
+        planner = RealtimeDuplexPlanner(cfg, grounding_planner=grounder)
+        runtime = VirtualDesktopRuntime()
+
+        t0 = time.perf_counter()
+        frame1 = runtime.capture_frame(1)
+
+        # Turn 0: cognitive silent gate check
+        silent_res = await planner.plan(
+            TurnContext(session_id="bench", revision=1, step=0, goal="SILENT_CHECK", frame=frame1)
+        )
+
+        # Turn 1: initial spoken utterance (uploads synthetic silent PCM16 once)
+        step1_res = await planner.plan(
+            TurnContext(
+                session_id="bench",
+                revision=1,
+                step=1,
+                goal="Click CONFIRM button",
+                frame=frame1,
+                utterance_id="utt-1",
+                audio_pcm16=b"\x00\x00" * 320,
+            )
+        )
+        runtime.dispatch(step1_res.action, "bench-1")
+
+        # Turn 2: visual follow-up reuses cached ASR transcript without re-uploading audio
+        frame2 = runtime.capture_frame(2)
+        step2_res = await planner.plan(
+            TurnContext(
+                session_id="bench",
+                revision=1,
+                step=2,
+                goal="Click CONFIRM button",
+                frame=frame2,
+                utterance_id="utt-1",
+                audio_pcm16=b"\x00\x00" * 320,
+            )
+        )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        cache_entries = len(planner.utterance_cache)
+        await planner.close()
+
+        return {
+            "profile": profile,
+            "mode": mode,
+            "silent_gate_noop": silent_res.action.kind is ActionKind.NOOP,
+            "step1_action": step1_res.action.kind.value,
+            "step2_action": step2_res.action.kind.value,
+            "confirm_clicks": runtime.buttons[0].clicked_count,
+            "audio_uploads": stats["audio_uploads"],
+            "utterance_cache_entries": cache_entries,
+            "total_ms": round(total_ms, 2),
+        }

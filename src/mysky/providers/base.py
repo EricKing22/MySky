@@ -22,6 +22,8 @@ class TurnContext:
     frame: FrameRecord
     history: tuple[dict[str, Any], ...] = ()
     extra_instructions: str = ""
+    utterance_id: str = ""
+    audio_pcm16: bytes | None = None
 
 
 @dataclass(frozen=True)

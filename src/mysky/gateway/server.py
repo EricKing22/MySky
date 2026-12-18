@@ -25,6 +25,7 @@ from ..audio import (
     should_suppress_transcript,
 )
 from ..config import AppSettings
+from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
     ActionProposal,
@@ -72,6 +73,9 @@ class GatewayAppState:
 def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
+    if settings.model.provider == "duplex":
+        grounder = OpenAICompatPlanner(settings.model) if settings.duplex.mode == "dual" else None
+        return RealtimeDuplexPlanner(settings.duplex, grounding_planner=grounder)
     return OpenAICompatPlanner(settings.model)
 
 
@@ -172,7 +176,7 @@ def create_gateway_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {
+        info: dict[str, Any] = {
             "ok": True,
             "version": __version__,
             "protocol": PROTOCOL_VERSION,
@@ -182,6 +186,10 @@ def create_gateway_app(
             "max_fps": cfg.gateway.max_fps,
             "max_frame_width": cfg.gateway.max_frame_width,
         }
+        if cfg.model.provider == "duplex":
+            info["duplex_profile"] = cfg.duplex.profile
+            info["duplex_mode"] = cfg.duplex.mode
+        return info
 
     @app.post("/v1/plan")
     async def plan_once(
@@ -347,6 +355,14 @@ def create_gateway_app(
             if session.latest_frame is None:
                 await ws.send_json({"type": "error", "detail": "No frame received yet"})
                 return
+            audio_pcm16: bytes | None = None
+            raw_audio = msg.get("audio_b64")
+            if isinstance(raw_audio, str) and raw_audio:
+                try:
+                    audio_pcm16 = base64.b64decode(raw_audio, validate=True)
+                except Exception as exc:
+                    await ws.send_json({"type": "error", "detail": f"Invalid base64 audio: {exc}"})
+                    return
             session.step += 1
             ctx = TurnContext(
                 session_id=session.session_id,
@@ -356,6 +372,8 @@ def create_gateway_app(
                 frame=session.latest_frame,
                 history=tuple(session.history[-8:]),
                 extra_instructions=str(msg.get("extra_instructions") or ""),
+                utterance_id=str(msg.get("utterance_id") or ""),
+                audio_pcm16=audio_pcm16,
             )
             try:
                 res = await active_planner.plan(ctx)
