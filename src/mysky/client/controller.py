@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import json
 import math
+import platform
 import threading
 import time
 from collections.abc import Callable
@@ -34,6 +35,7 @@ from ..protocol import (
     ProtocolError,
     parse_non_empty_str,
     parse_strict_int,
+    summarize_action,
 )
 from ..runtime import DesktopRuntime
 from ..runtime.base import DispatchAborted, WindowInfo
@@ -690,8 +692,9 @@ class MySkyController:
         require_wid = is_mutating and self.runtime.requires_stable_window_id()
         bound_window = expected_window if is_mutating else None
 
-        # Resolve display bounds & pre-stage blocking OS preparation (clipboard writes, etc.)
-        # BEFORE final live safety checks so no blocking query executes before first OS input.
+        # Resolve display bounds & pre-stage blocking OS preparation (scroll preferences,
+        # clipboard writes) BEFORE final live safety checks so no blocking query/subprocess
+        # executes between verification and the first OS input event.
         try:
             bounds = self.runtime.resolve_action_bounds(action)
         except Exception as exc:
@@ -857,9 +860,14 @@ class MySkyController:
                             receipts,
                         )
 
+                    consecutive_noops = 0
+                    succeeded_mutating_steps = 0
                     title_reobserve_count = 0
                     force_reobserve = False
                     reobserve_identity: tuple[str, str, str] | None = None
+                    platform_os = str(
+                        getattr(self.runtime, "system", "") or platform.system()
+                    ).lower()
                     for step in range(1, self.settings.safety.max_steps + 1):
                         if token.is_cancelled():
                             return await self._cancel_summary(ws, goal, step - 1, token, receipts)
@@ -934,7 +942,15 @@ class MySkyController:
                                 receipts,
                             )
 
-                        await ws.send(json.dumps({"type": "turn.request", "revision": active_rev}))
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "turn.request",
+                                    "revision": active_rev,
+                                    "platform_os": platform_os,
+                                }
+                            )
+                        )
                         reply = await self._recv_or_cancel(ws, token)
                         if reply is None or token.is_cancelled():
                             return await self._cancel_summary(ws, goal, step - 1, token, receipts)
@@ -1128,7 +1144,15 @@ class MySkyController:
                         if self._on_step is not None:
                             with contextlib.suppress(Exception):
                                 self._on_step(step, action, receipt)
-                        await ws.send(json.dumps({"type": "action.receipt", **receipt.to_dict()}))
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action.receipt",
+                                    **receipt.to_dict(),
+                                    "action": summarize_action(action),
+                                }
+                            )
+                        )
                         if post_takeover:
                             return self._fail(goal, step, active_rev, post_takeover, receipts)
 
@@ -1141,6 +1165,30 @@ class MySkyController:
                                 reason=action.reason or action.kind.value,
                                 receipts=receipts,
                             )
+
+                        if action.kind is ActionKind.NOOP:
+                            consecutive_noops += 1
+                            if consecutive_noops >= self.settings.safety.noop_settle_limit:
+                                made_progress = succeeded_mutating_steps > 0
+                                return ControllerRunSummary(
+                                    goal=goal,
+                                    completed=made_progress,
+                                    steps=step,
+                                    revision=active_rev,
+                                    reason=(
+                                        action.reason or "noop_settled"
+                                        if made_progress
+                                        else action.reason or "noop_without_progress"
+                                    ),
+                                    receipts=receipts,
+                                )
+                        else:
+                            consecutive_noops = 0
+                            if receipt.ok and action.kind not in {
+                                ActionKind.WAIT,
+                                ActionKind.ANNOTATE,
+                            }:
+                                succeeded_mutating_steps += 1
                 except BaseException:
                     # Cancel synchronously before `ws.__aexit__` awaits close so worker threads abort immediately.
                     token.cancel()

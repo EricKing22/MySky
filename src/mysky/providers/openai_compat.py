@@ -19,13 +19,19 @@ SYSTEM_PROMPT = (
     "as a single JSON object with no markdown commentary.\n"
     "Normalized coordinate system: x and y are integers in [0, 1000] where (0,0) is top-left "
     "and (1000,1000) is bottom-right.\n"
+    "Canonical scroll convention: delta_y < 0 scrolls DOWN (revealing lower page content), "
+    "delta_y > 0 scrolls UP; delta_x < 0 scrolls LEFT, delta_x > 0 scrolls RIGHT.\n"
+    'Text input convention: set "replace": true on type_text to select-all and clear the '
+    "focused field before pasting; omit or set false to insert at the current caret.\n"
+    "Keyboard convention: use standard OS modifiers (`cmd` on macOS/darwin, `ctrl` on Linux/Windows) "
+    "and prefer unambiguous shortcuts when safer than clicking small adjacent controls.\n"
     "Allowed actions:\n"
     '- {"action":"click","x":500,"y":500,"label":"short target name"}\n'
     '- {"action":"double_click","x":500,"y":500}\n'
     '- {"action":"right_click","x":500,"y":500}\n'
     '- {"action":"drag","x":100,"y":100,"end_x":400,"end_y":400}\n'
     '- {"action":"scroll","delta_y":-3}\n'
-    '- {"action":"type_text","text":"..."}\n'
+    '- {"action":"type_text","text":"...","replace":false}\n'
     '- {"action":"hotkey","keys":["cmd","l"]}\n'
     '- {"action":"open_app","text":"AppName or https://..."}\n'
     '- {"action":"wait","duration_ms":500}\n'
@@ -55,11 +61,13 @@ class OpenAICompatPlanner(VisionPlanner):
             f"Step: {ctx.step}",
             f"Foreground window: {ctx.frame.window_title or 'unknown'}",
         ]
+        if ctx.platform_os:
+            user_lines.append(f"Target OS: {ctx.platform_os}")
         if ctx.extra_instructions:
             user_lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
             compact_hist = json.dumps(list(ctx.history[-6:]), ensure_ascii=False)
-            user_lines.append(f"Recent receipts: {compact_hist}")
+            user_lines.append(f"Recent actions & receipts: {compact_hist}")
         user_lines.append("Respond with exactly one JSON action object.")
 
         body: dict[str, Any] = {
@@ -86,17 +94,11 @@ class OpenAICompatPlanner(VisionPlanner):
                 body[key] = value
         return body
 
-    async def plan(self, ctx: TurnContext) -> PlannerResult:
-        t0 = time.perf_counter()
-        endpoint = self.settings.base_url.rstrip("/") + "/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.settings.api_key:
-            headers["Authorization"] = f"Bearer {self.settings.api_key}"
-
+    async def _request_raw_text(
+        self, endpoint: str, headers: dict[str, str], body: dict[str, Any]
+    ) -> str:
         try:
-            resp = await self._client.post(
-                endpoint, headers=headers, json=self.build_request_body(ctx)
-            )
+            resp = await self._client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
             payload = resp.json()
             if not isinstance(payload, dict):
@@ -120,17 +122,50 @@ class OpenAICompatPlanner(VisionPlanner):
             raw_content = "".join(
                 str(part.get("text", "")) for part in raw_content if isinstance(part, dict)
             )
-        raw_text = str(raw_content or "").strip()
+        return str(raw_content or "").strip()
 
-        try:
-            action = parse_action_payload(raw_text)
-        except ProtocolError as exc:
-            raise PlannerError(f"Model produced invalid action JSON: {exc}") from exc
+    async def plan(self, ctx: TurnContext) -> PlannerResult:
+        t0 = time.perf_counter()
+        endpoint = self.settings.base_url.rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if self.settings.api_key:
+            headers["Authorization"] = f"Bearer {self.settings.api_key}"
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return PlannerResult(
-            action=action,
-            latency_ms=elapsed_ms,
-            model=self.settings.model,
-            raw_text=raw_text,
-        )
+        body = self.build_request_body(ctx)
+        max_attempts = 1 + max(0, int(self.settings.max_parse_retries))
+        last_exc: ProtocolError | None = None
+        raw_text = ""
+
+        for attempt in range(max_attempts):
+            raw_text = await self._request_raw_text(endpoint, headers, body)
+            try:
+                action = parse_action_payload(raw_text)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return PlannerResult(
+                    action=action,
+                    latency_ms=elapsed_ms,
+                    model=self.settings.model,
+                    raw_text=raw_text,
+                )
+            except ProtocolError as exc:
+                last_exc = exc
+                if attempt + 1 >= max_attempts:
+                    break
+                # Append bounded neutral schema/range feedback for self-correction.
+                body = dict(body)
+                messages = list(body["messages"])
+                assistant_snippet = raw_text[:400].strip() or "(empty response)"
+                messages.append({"role": "assistant", "content": assistant_snippet})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Schema validation error: {exc}. "
+                            "Respond with ONLY one valid mysky.v1 JSON action object using "
+                            "integer coordinates in [0, 1000] and no surrounding prose."
+                        ),
+                    }
+                )
+                body["messages"] = messages
+
+        raise PlannerError(f"Model produced invalid action JSON: {last_exc}") from last_exc

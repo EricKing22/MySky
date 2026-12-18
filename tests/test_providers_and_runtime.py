@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import sys
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from mysky.config import ModelSettings
-from mysky.protocol import ActionKind, DesktopAction, NormCoord
+from mysky.protocol import ActionKind, DesktopAction, NormCoord, ProtocolError, summarize_action
 from mysky.providers import OpenAICompatPlanner, PlannerError, TurnContext
-from mysky.runtime import VirtualDesktopRuntime
+from mysky.runtime import LocalDesktopRuntime, VirtualDesktopRuntime
 
 
 def test_virtual_desktop_dispatch_and_change_digest() -> None:
@@ -25,6 +28,23 @@ def test_virtual_desktop_dispatch_and_change_digest() -> None:
 
     type_r = rt.dispatch(DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello mysky"), "a2")
     assert type_r.ok and rt.typed_text == "hello mysky"
+
+    # `replace=True` overwrites existing field text cleanly instead of appending.
+    rep_r = rt.dispatch(
+        DesktopAction.from_dict({"action": "type_text", "text": "fresh query", "replace": True}),
+        "a3",
+    )
+    assert rep_r.ok and rt.typed_text == "fresh query"
+    with pytest.raises(ProtocolError):
+        DesktopAction.from_dict({"action": "type_text", "text": "x", "replace": "true"})
+
+    summary = summarize_action(
+        DesktopAction(
+            kind=ActionKind.TYPE_TEXT, text="sensitive-value", label="sensitive-value", replace=True
+        )
+    )
+    assert summary == {"kind": "type_text", "text_len": 15, "replace": True}
+    assert "sensitive-value" not in json.dumps(summary)
 
 
 @pytest.mark.asyncio
@@ -91,3 +111,300 @@ async def test_openai_compat_planner_standard_body_extra_body_and_error_wrapping
                 await planner.plan(ctx)
         finally:
             await bad_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_planner_bounded_schema_retry_recovers_out_of_range_coords() -> None:
+    calls: list[dict[str, Any]] = []
+    replies = [
+        '{"action": "click", "x": 1440, "y": 900}',  # out-of-range pixel coordinates
+        '{"action": "click", "x": 500, "y": 500, "label": "CONFIRM"}',
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        idx = min(len(calls) - 1, len(replies) - 1)
+        return httpx.Response(200, json={"choices": [{"message": {"content": replies[idx]}}]})
+
+    rt = VirtualDesktopRuntime()
+    ctx = TurnContext(
+        session_id="s-retry",
+        revision=1,
+        step=1,
+        goal="Click CONFIRM",
+        frame=rt.capture_frame(1),
+        platform_os="darwin",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        planner = OpenAICompatPlanner(
+            ModelSettings(
+                provider="openai_compat",
+                base_url="http://mock.local/v1",
+                model="test-vlm",
+                max_parse_retries=1,
+            ),
+            client=client,
+        )
+        res = await planner.plan(ctx)
+        assert res.action.kind is ActionKind.CLICK
+        assert res.action.target == NormCoord(500, 500)
+        assert len(calls) == 2
+        # Retry includes neutral schema/range feedback and target OS context.
+        first_user_text = calls[0]["messages"][1]["content"][0]["text"]
+        assert "Target OS: darwin" in first_user_text
+        retry_feedback = calls[1]["messages"][-1]["content"]
+        assert "[0, 1000]" in retry_feedback
+
+        # Persistently invalid output exhausts retries cleanly and raises PlannerError.
+        bad_calls = 0
+
+        def always_bad(_req: httpx.Request) -> httpx.Response:
+            nonlocal bad_calls
+            bad_calls += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"action":"click","x":9999,"y":0}'}}]},
+            )
+
+        bad_client = httpx.AsyncClient(transport=httpx.MockTransport(always_bad))
+        try:
+            bad_planner = OpenAICompatPlanner(
+                ModelSettings(provider="openai_compat", max_parse_retries=1),
+                client=bad_client,
+            )
+            with pytest.raises(PlannerError):
+                await bad_planner.plan(ctx)
+            assert bad_calls == 2
+        finally:
+            await bad_client.aclose()
+
+
+def test_local_desktop_macos_natural_scroll_normalization_and_type_replace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. macOS Natural Scrolling ON inverts wheel ticks so canonical delta_y < 0 scrolls DOWN.
+    q_nat = MagicMock()
+    rt_nat = LocalDesktopRuntime(macos_natural_scroll=True)
+    rt_nat.system = "darwin"
+    act_scroll = DesktopAction.from_dict({"action": "scroll", "delta_x": 2, "delta_y": -5})
+    with patch.dict(sys.modules, {"Quartz": q_nat}):
+        rec = rt_nat.dispatch(act_scroll, "s1")
+    assert rec.ok is True
+    assert q_nat.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (5, -2)
+
+    # 2. Auto-detect reads `defaults read -g com.apple.swipescrolldirection` on real macOS.
+    q_auto = MagicMock()
+    rt_auto = LocalDesktopRuntime()
+    rt_auto.system = "darwin"
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.shutil.which",
+        lambda name: "/usr/bin/defaults" if name == "defaults" else None,
+    )
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.subprocess.run",
+        lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": "1\n"})(),
+    )
+    with patch.dict(sys.modules, {"Quartz": q_auto}):
+        rec_auto = rt_auto.dispatch(act_scroll, "s2")
+    assert rec_auto.ok is True
+    assert q_auto.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (5, -2)
+
+    # 3. `type_text` with `replace=True` uses direct atomic xdotool on Linux and verified AppKit on macOS.
+    linux_cmds: list[list[str]] = []
+    rt_linux = LocalDesktopRuntime()
+    rt_linux.system = "linux"
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.subprocess.run",
+        lambda cmd, **_kw: (
+            linux_cmds.append(cmd),
+            type("P", (), {"returncode": 0, "stdout": ""})(),
+        )[1],
+    )
+    rep_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="updated", replace=True)
+    rec_linux = rt_linux.dispatch(rep_act, "r1")
+    assert rec_linux.ok and "replace" in rec_linux.detail
+    assert linux_cmds == [
+        [
+            "xdotool",
+            "key",
+            "--clearmodifiers",
+            "ctrl+a",
+            "type",
+            "--clearmodifiers",
+            "--delay",
+            "0",
+            "--",
+            "updated",
+        ]
+    ]
+
+    mac_cmds: list[list[str]] = []
+    mac_clip = b""
+    rt_mac = LocalDesktopRuntime(macos_natural_scroll=False)
+    rt_mac.system = "darwin"
+
+    def _mac_run(cmd: list[str], **kw: Any) -> Any:
+        nonlocal mac_clip
+        mac_cmds.append(cmd)
+        if cmd[0] == "pbcopy":
+            mac_clip = bytes(kw.get("input", b""))
+            return type("P", (), {"returncode": 0, "stdout": b""})()
+        if cmd[0] == "pbpaste":
+            return type("P", (), {"returncode": 0, "stdout": mac_clip})()
+        return type("P", (), {"returncode": 0, "stdout": ""})()
+
+    fake_appkit = type(
+        "AppKit",
+        (),
+        {
+            "NSPasteboard": type(
+                "PB",
+                (),
+                {
+                    "generalPasteboard": staticmethod(
+                        lambda: type("P", (), {"changeCount": lambda self: 9})()
+                    )
+                },
+            )
+        },
+    )()
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _mac_run)
+    with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": fake_appkit}):
+        rec_mac = rt_mac.dispatch(rep_act, "r2")
+    assert rec_mac.ok and "replace" in rec_mac.detail
+    assert mac_cmds[0] == ["pbcopy"]
+    assert mac_cmds[1] == ["pbpaste"]
+    assert len(mac_cmds) == 3
+    assert 'keystroke "a" using command down' in " ".join(mac_cmds[2])
+    assert 'keystroke "v" using command down' in " ".join(mac_cmds[2])
+    assert "key code 51" not in " ".join(mac_cmds[2])
+
+    # 4. Clipboard failure on macOS (or missing AppKit/Quartz Unicode) executes ZERO selection/paste commands.
+    fail_cmds: list[list[str]] = []
+
+    def _fail_clip(cmd: list[str], **_kw: Any) -> Any:
+        fail_cmds.append(cmd)
+        if cmd[0] == "pbcopy":
+            raise FileNotFoundError("pbcopy unavailable")
+        return type("P", (), {"returncode": 0, "stdout": b""})()
+
+    rt_fail = LocalDesktopRuntime(macos_natural_scroll=False)
+    rt_fail.system = "darwin"
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fail_clip)
+    with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": fake_appkit}):
+        rec_fail = rt_fail.dispatch(rep_act, "rf")
+    assert rec_fail.ok is False
+    assert [c[0] for c in fail_cmds] == ["pbcopy"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("os_name", "kind", "mode"),
+    [
+        ("darwin", ActionKind.SCROLL, "cancel"),
+        ("darwin", ActionKind.SCROLL, "focus"),
+        ("darwin", ActionKind.TYPE_TEXT, "cancel"),
+        ("darwin", ActionKind.TYPE_TEXT, "focus"),
+    ],
+)
+async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protected_focus(
+    os_name: str,
+    kind: ActionKind,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from mysky.client.controller import MySkyController, _DispatchOutcome, _RunToken
+    from mysky.config import AppSettings
+    from mysky.runtime.base import WindowInfo
+
+    trace: list[str] = []
+    focus_title = "Editor"
+
+    class _TraceRt(LocalDesktopRuntime):
+        def foreground_window(self) -> WindowInfo:
+            trace.append("focus")
+            return WindowInfo(title=focus_title)
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (50, 50)
+
+    rt = _TraceRt()
+    rt.system = os_name
+    ctrl = MySkyController(rt, AppSettings())
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    clip_buf = b""
+
+    def _fake_run(cmd: list[str], **kw: Any) -> Any:
+        nonlocal focus_title, clip_buf
+        if cmd[0] == "pbpaste":
+            trace.append("readback")
+            return type("P", (), {"returncode": 0, "stdout": clip_buf})()
+        if cmd[0] in {"defaults", "pbcopy"}:
+            trace.append(cmd[0])
+            if cmd[0] == "pbcopy" and "input" in kw:
+                clip_buf = bytes(kw["input"])
+            if mode == "cancel":
+                ctrl.cancel()
+            else:
+                focus_title = "1Password"
+            return type("P", (), {"returncode": 0, "stdout": "1\n"})()
+        trace.append(f"INPUT:{cmd[0]}")
+        return type("P", (), {"returncode": 0, "stdout": ""})()
+
+    fake_appkit = type(
+        "AppKit",
+        (),
+        {
+            "NSPasteboard": type(
+                "PB",
+                (),
+                {
+                    "generalPasteboard": staticmethod(
+                        lambda: type("P", (), {"changeCount": lambda self: 11})()
+                    )
+                },
+            )
+        },
+    )()
+    q_mock = MagicMock()
+    q_mock.CGEventPost.side_effect = lambda *_a: trace.append("INPUT:wheel")
+    act = (
+        DesktopAction(kind=ActionKind.SCROLL, delta_y=-2)
+        if kind is ActionKind.SCROLL
+        else DesktopAction(kind=ActionKind.TYPE_TEXT, text="new", replace=True)
+    )
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fake_run)
+    monkeypatch.setattr("mysky.runtime.desktop.shutil.which", lambda name: f"/usr/bin/{name}")
+    with patch.dict(sys.modules, {"Quartz": q_mock, "AppKit": fake_appkit}):
+        outcome, rec, _ = await asyncio.to_thread(
+            ctrl._safe_dispatch_sync, act, "a1", "Editor", tok
+        )
+    assert rec is None
+    assert outcome is (_DispatchOutcome.CANCELLED if mode == "cancel" else _DispatchOutcome.BLOCKED)
+    assert not any(t.startswith("INPUT:") for t in trace), f"{os_name}/{kind}/{mode}: {trace}"
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_planner_empty_response_retry_uses_non_empty_assistant_placeholder() -> (
+    None
+):
+    sent: list[dict[str, Any]] = []
+    replies = ["", '{"action": "done", "reason": "ok"}']
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(req.content.decode("utf-8")))
+        idx = min(len(sent) - 1, len(replies) - 1)
+        return httpx.Response(200, json={"choices": [{"message": {"content": replies[idx]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        planner = OpenAICompatPlanner(ModelSettings(max_parse_retries=1), client=client)
+        res = await planner.plan(
+            TurnContext("s-empty", 1, 1, "test", VirtualDesktopRuntime().capture_frame(1))
+        )
+    assert res.action.kind is ActionKind.DONE
+    assert sent[1]["messages"][-2]["role"] == "assistant"
+    assert sent[1]["messages"][-2]["content"] == "(empty response)"

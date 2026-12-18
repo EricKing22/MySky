@@ -231,7 +231,12 @@ class NormCoord:
 
 @dataclass(frozen=True)
 class DesktopAction:
-    """Canonical atomic desktop action."""
+    """Canonical atomic desktop action.
+
+    Canonical scroll sign across all platforms:
+      - `delta_y < 0` scrolls DOWN (revealing lower content); `delta_y > 0` scrolls UP.
+      - `delta_x < 0` scrolls LEFT; `delta_x > 0` scrolls RIGHT.
+    """
 
     kind: ActionKind
     target: NormCoord | None = None
@@ -243,6 +248,7 @@ class DesktopAction:
     duration_ms: int = 0
     label: str = ""
     reason: str = ""
+    replace: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"action": self.kind.value}
@@ -254,6 +260,8 @@ class DesktopAction:
             out["end_y"] = self.end_target.y
         if self.text:
             out["text"] = self.text
+        if self.replace:
+            out["replace"] = True
         if self.keys:
             out["keys"] = list(self.keys)
         if self.delta_x:
@@ -335,6 +343,10 @@ class DesktopAction:
         if kind is ActionKind.WAIT and duration_ms == 0:
             duration_ms = 500
 
+        raw_replace = data.get("replace", False)
+        if not isinstance(raw_replace, bool):
+            raise ProtocolError(f"Field 'replace' must be a boolean, got {raw_replace!r}")
+
         return cls(
             kind=kind,
             target=target,
@@ -346,7 +358,33 @@ class DesktopAction:
             duration_ms=duration_ms,
             label=str(data.get("label") or "").strip()[:120],
             reason=str(data.get("reason") or "").strip()[:300],
+            replace=raw_replace,
         )
+
+
+def summarize_action(action: DesktopAction) -> dict[str, Any]:
+    """Return a compact, credential-safe structured summary of an executed action for history."""
+    summary: dict[str, Any] = {"kind": action.kind.value}
+    if action.target is not None:
+        summary["x"] = action.target.x
+        summary["y"] = action.target.y
+    if action.end_target is not None:
+        summary["end_x"] = action.end_target.x
+        summary["end_y"] = action.end_target.y
+    if action.keys:
+        summary["keys"] = list(action.keys)
+    if action.kind is ActionKind.TYPE_TEXT:
+        summary["text_len"] = len(action.text)
+        summary["replace"] = action.replace
+    elif action.kind is ActionKind.OPEN_APP and action.text:
+        summary["app"] = action.text[:80]
+    if action.delta_x:
+        summary["delta_x"] = action.delta_x
+    if action.delta_y:
+        summary["delta_y"] = action.delta_y
+    if action.label and action.kind is not ActionKind.TYPE_TEXT:
+        summary["label"] = action.label[:60]
+    return summary
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:

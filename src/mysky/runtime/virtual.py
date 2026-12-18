@@ -139,9 +139,13 @@ class VirtualDesktopRuntime(DesktopRuntime):
             changed = bool(action.delta_x or action.delta_y)
             detail = f"scrolled dx={action.delta_x} dy={action.delta_y}"
         elif action.kind is ActionKind.TYPE_TEXT:
-            self.typed_text += action.text
+            if action.replace:
+                self.typed_text = action.text
+                detail = f"replaced with {len(action.text)} chars"
+            else:
+                self.typed_text += action.text
+                detail = f"typed {len(action.text)} chars"
             changed = True
-            detail = f"typed {len(action.text)} chars"
         elif action.kind is ActionKind.HOTKEY:
             self.hotkeys.append(action.keys)
             changed = True

@@ -578,7 +578,7 @@ def _describe_action_concrete(action: DesktopAction) -> str:
         return f"hotkey {'+'.join(action.keys)}"
     if action.kind is ActionKind.TYPE_TEXT:
         preview = action.text[:48] + ("..." if len(action.text) > 48 else "")
-        mode = "replace " if getattr(action, "replace", False) else ""
+        mode = "replace " if action.replace else ""
         return f"type_text ({mode}{len(action.text)} chars): {preview!r}"
     if action.kind is ActionKind.OPEN_APP:
         return f"open_app {action.text[:80]!r}"

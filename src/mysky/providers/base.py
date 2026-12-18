@@ -22,6 +22,7 @@ class TurnContext:
     frame: FrameRecord
     history: tuple[dict[str, Any], ...] = ()
     extra_instructions: str = ""
+    platform_os: str = ""
 
 
 @dataclass(frozen=True)

@@ -172,6 +172,7 @@ class ModelSettings:
     temperature: float = 0.0
     max_tokens: int = 256
     timeout_s: float = 30.0
+    max_parse_retries: int = 1
     # Optional backend-specific request fields (e.g. `{"chat_template_kwargs":{"enable_thinking":false}}`).
     extra_body: dict[str, Any] = field(default_factory=dict)
 
@@ -189,6 +190,7 @@ class ModelSettings:
             temperature=_env_float("MYSKY_MODEL_TEMPERATURE", 0.0),
             max_tokens=max(32, _env_int("MYSKY_MODEL_MAX_TOKENS", 256)),
             timeout_s=max(2.0, _env_float("MYSKY_MODEL_TIMEOUT_S", 30.0)),
+            max_parse_retries=min(3, max(0, _env_int("MYSKY_MODEL_MAX_PARSE_RETRIES", 1))),
             extra_body=_env_json_object("MYSKY_MODEL_EXTRA_BODY"),
         )
 
@@ -254,6 +256,7 @@ class SafetySettings:
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 40
     max_steps: int = 20
+    noop_settle_limit: int = 2
 
     @classmethod
     def from_env(cls) -> SafetySettings:
@@ -274,6 +277,7 @@ class SafetySettings:
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
             max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
+            noop_settle_limit=max(1, _env_int("MYSKY_NOOP_SETTLE_LIMIT", 2)),
         )
 
 

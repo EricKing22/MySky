@@ -126,9 +126,45 @@ def _parse_positive_int(value: Any) -> int | None:
 class LocalDesktopRuntime(DesktopRuntime):
     """Real OS desktop runtime with clean platform dispatch for macOS and Linux X11."""
 
-    def __init__(self, monitor_index: int = 1) -> None:
+    def __init__(self, monitor_index: int = 1, *, macos_natural_scroll: bool | None = None) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
+        self._macos_natural_scroll_override = macos_natural_scroll
+        self._macos_natural_scroll_cache: bool | None = None
+
+    def _is_macos_natural_scroll(self) -> bool:
+        """Detect macOS Natural Scrolling (`com.apple.swipescrolldirection`) so canonical
+        `delta_y < 0` always scrolls DOWN and `delta_y > 0` always scrolls UP.
+        """
+        if self._macos_natural_scroll_override is not None:
+            return self._macos_natural_scroll_override
+        env_raw = os.environ.get("MYSKY_MACOS_NATURAL_SCROLL", "").strip().lower()
+        if env_raw in {"1", "true", "yes", "on"}:
+            return True
+        if env_raw in {"0", "false", "no", "off"}:
+            return False
+        if self._macos_natural_scroll_cache is not None:
+            return self._macos_natural_scroll_cache
+        if self.system != "darwin" or not shutil.which("defaults"):
+            return False
+        try:
+            proc = subprocess.run(
+                ["defaults", "read", "-g", "com.apple.swipescrolldirection"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode == 0:
+                val = proc.stdout.strip().lower()
+                detected = val not in {"0", "false", "no"}
+            else:
+                # Key absent on macOS means factory default (Natural Scrolling enabled).
+                detected = True
+        except Exception:
+            detected = True
+        self._macos_natural_scroll_cache = detected
+        return detected
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""
@@ -314,7 +350,9 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._assert_clipboard_owned(expected_seq, expected_digest)
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Validate/stage text input BEFORE final live safety & cancellation checks."""
+        """Stage blocking OS queries and verified text input BEFORE final live safety checks."""
+        if action.kind is ActionKind.SCROLL and self.system == "darwin":
+            return {"macos_natural_scroll": self._is_macos_natural_scroll()}
         if action.kind is ActionKind.TYPE_TEXT:
             self._validate_type_text(action.text)
             if self.system == "linux":
@@ -331,7 +369,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 try:
                     import Quartz
 
-                    if self._supports_quartz_unicode(Quartz):
+                    if self._supports_quartz_unicode(Quartz, require_command_flag=action.replace):
                         return {"direct_quartz_type": True}
                 except Exception:
                     pass
@@ -755,12 +793,31 @@ class LocalDesktopRuntime(DesktopRuntime):
             self._validate_type_text(action.text)
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
-            subprocess.run(
-                ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", action.text],
-                check=True,
-                timeout=5,
-            )
-            return f"x11 type {len(action.text)} chars"
+            if action.replace:
+                subprocess.run(
+                    [
+                        "xdotool",
+                        "key",
+                        "--clearmodifiers",
+                        "ctrl+a",
+                        "type",
+                        "--clearmodifiers",
+                        "--delay",
+                        "0",
+                        "--",
+                        action.text,
+                    ],
+                    check=True,
+                    timeout=5,
+                )
+            else:
+                subprocess.run(
+                    ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", action.text],
+                    check=True,
+                    timeout=5,
+                )
+            verb = "replace" if action.replace else "type"
+            return f"x11 {verb} {len(action.text)} chars"
         if action.kind is ActionKind.HOTKEY:
             canonical = parse_canonical_hotkey(action.keys)
             combo = "+".join(self._x11_key(k) for k in canonical)
@@ -846,8 +903,17 @@ class LocalDesktopRuntime(DesktopRuntime):
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
             dx = clamp_scroll(action.delta_x)
             dy = clamp_scroll(action.delta_y)
+            prep = self._get_pinned_prep() or {}
+            natural = (
+                bool(prep["macos_natural_scroll"])
+                if "macos_natural_scroll" in prep
+                else self._is_macos_natural_scroll()
+            )
+            # Cancel macOS Natural Scrolling inversion so canonical delta_y < 0 always scrolls DOWN.
+            wheel_y = -dy if natural else dy
+            wheel_x = -dx if natural else dx
             ev = Quartz.CGEventCreateScrollWheelEvent(
-                None, Quartz.kCGScrollEventUnitLine, 2, dy, dx
+                None, Quartz.kCGScrollEventUnitLine, 2, wheel_y, wheel_x
             )
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             return f"macos scroll dx={dx} dy={dy}"
@@ -857,11 +923,19 @@ class LocalDesktopRuntime(DesktopRuntime):
             use_direct_quartz = bool(prep.get("direct_quartz_type")) or (
                 not prep.get("clipboard_prepared")
                 and self._macos_pasteboard_change_count() is None
-                and self._supports_quartz_unicode(Quartz)
+                and self._supports_quartz_unicode(Quartz, require_command_flag=action.replace)
             )
             if use_direct_quartz:
                 if self._is_dispatch_cancelled():
                     raise DispatchAborted("cancelled", "cancelled")
+                if action.replace:
+                    sel_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+                    Quartz.CGEventSetFlags(sel_down, Quartz.kCGEventFlagMaskCommand)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, sel_down)
+                    sel_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+                    Quartz.CGEventSetFlags(sel_up, Quartz.kCGEventFlagMaskCommand)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, sel_up)
+                    self._recheck_before_input(None)
                 for idx, chunk in enumerate(self._chunk_utf16(action.text)):
                     if idx > 0:
                         self._recheck_before_input(None)
@@ -872,7 +946,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                     ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
                     Quartz.CGEventKeyboardSetUnicodeString(ev_up, u16_len, chunk)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
-                return f"macos type {len(action.text)} chars"
+                verb = "replace" if action.replace else "type"
+                return f"macos {verb} {len(action.text)} chars"
             direct_lease: int | None = None
             try:
                 if prep.get("clipboard_prepared"):
@@ -885,18 +960,32 @@ class LocalDesktopRuntime(DesktopRuntime):
                         raise DispatchAborted("cancelled", "cancelled")
                     if self._macos_pasteboard_change_count() != pb_count:
                         raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
-                subprocess.run(
-                    [
-                        "osascript",
-                        "-e",
-                        'tell application "System Events" to keystroke "v" using command down',
-                    ],
-                    check=True,
-                    timeout=5,
-                )
+                if action.replace:
+                    subprocess.run(
+                        [
+                            "osascript",
+                            "-e",
+                            'tell application "System Events" to keystroke "a" using command down',
+                            "-e",
+                            'tell application "System Events" to keystroke "v" using command down',
+                        ],
+                        check=True,
+                        timeout=5,
+                    )
+                else:
+                    subprocess.run(
+                        [
+                            "osascript",
+                            "-e",
+                            'tell application "System Events" to keystroke "v" using command down',
+                        ],
+                        check=True,
+                        timeout=5,
+                    )
             finally:
                 self._release_clipboard_lease(direct_lease)
-            return f"macos paste {len(action.text)} chars"
+            verb = "replace" if action.replace else "paste"
+            return f"macos {verb} {len(action.text)} chars"
         if action.kind is ActionKind.OPEN_APP:
             cmd = ["open", action.text] if "://" in action.text else ["open", "-a", action.text]
             subprocess.run(cmd, check=True, timeout=5)

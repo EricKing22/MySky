@@ -51,6 +51,7 @@ class StatelessPlanRequest(BaseModel):
     width: int = Field(default=1280, ge=1)
     height: int = Field(default=720, ge=1)
     window_title: str = ""
+    platform_os: str = ""
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -131,6 +132,16 @@ _SAFE_RECEIPT_DETAIL_RE = re.compile(
 )
 
 
+_SAFE_TYPE_TEXT_DETAIL_RE = re.compile(
+    r"^(?:"
+    r"(?:x11|macos) (?:type|paste|replace) \d+ chars"
+    r"|(?:typed|replaced with) \d+ chars"
+    r"|aborted before input"
+    r"|ok|blocked|failed"
+    r")$"
+)
+
+
 def _is_valid_dispatch_error_detail(detail: str) -> bool:
     if detail.startswith("dispatch_timeout:"):
         return detail[len("dispatch_timeout:") :] in _VALID_ACTION_KINDS
@@ -149,13 +160,14 @@ def _is_valid_dispatch_error_detail(detail: str) -> bool:
     return False
 
 
-def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool) -> str:
+def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool, action_kind: str = "") -> str:
     """Keep only bounded, allowlisted receipt details in session history (never raw argv/stderr)."""
     detail = str(raw or "").strip()[:160]
+    pattern = _SAFE_TYPE_TEXT_DETAIL_RE if action_kind == "type_text" else _SAFE_RECEIPT_DETAIL_RE
     if detail and (
         detail in WIRE_REJECTION_CODES
         or _is_valid_dispatch_error_detail(detail)
-        or _SAFE_RECEIPT_DETAIL_RE.fullmatch(detail)
+        or pattern.fullmatch(detail)
     ):
         return detail
     if ok:
@@ -271,6 +283,7 @@ def create_gateway_app(
             goal=req.goal,
             frame=frame,
             history=tuple(req.history[-8:]),
+            platform_os=req.platform_os[:32],
         )
         try:
             result = await active_planner.plan(ctx)
@@ -381,16 +394,20 @@ def create_gateway_app(
         if mtype == "action.receipt":
             ok_val = bool(msg.get("ok"))
             blocked_val = bool(msg.get("blocked", False))
-            session.history.append(
-                {
-                    "action_id": str(msg.get("action_id") or "")[:64],
-                    "ok": ok_val,
-                    "detail": _sanitize_receipt_detail(
-                        msg.get("detail"), ok=ok_val, blocked=blocked_val
-                    ),
-                    "blocked": blocked_val,
-                }
-            )
+            raw_act = msg.get("action")
+            act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
+            act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
+            entry: dict[str, Any] = {
+                "action_id": str(msg.get("action_id") or "")[:64],
+                "ok": ok_val,
+                "detail": _sanitize_receipt_detail(
+                    msg.get("detail"), ok=ok_val, blocked=blocked_val, action_kind=act_kind
+                ),
+                "blocked": blocked_val,
+            }
+            if act_summary is not None:
+                entry["action"] = act_summary
+            session.history.append(entry)
             return
 
         if mtype == "turn.request":
@@ -420,6 +437,7 @@ def create_gateway_app(
                 frame=session.latest_frame,
                 history=tuple(session.history[-8:]),
                 extra_instructions=str(msg.get("extra_instructions") or ""),
+                platform_os=str(msg.get("platform_os") or "")[:32],
             )
             try:
                 res = await active_planner.plan(ctx)
@@ -561,6 +579,39 @@ def _parse_json_safe(raw: str) -> dict[str, Any]:
         return val if isinstance(val, dict) else {}
     except Exception:
         return {}
+
+
+def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
+    """Retain only safe, bounded structural action fields in session history."""
+    allowed_scalar = (
+        "kind",
+        "x",
+        "y",
+        "end_x",
+        "end_y",
+        "delta_x",
+        "delta_y",
+        "text_len",
+        "replace",
+    )
+    out: dict[str, Any] = {}
+    for key in allowed_scalar:
+        val = raw.get(key)
+        if val is not None and isinstance(val, str | int | bool):
+            out[key] = val[:40] if isinstance(val, str) else val
+    keys = raw.get("keys")
+    if isinstance(keys, list):
+        out["keys"] = [str(k)[:24] for k in keys[:6]]
+    kind = out.get("kind")
+    if kind != "type_text":
+        sval = raw.get("label")
+        if isinstance(sval, str) and sval.strip():
+            out["label"] = sval.strip()[:80]
+    if kind == "open_app":
+        aval = raw.get("app")
+        if isinstance(aval, str) and aval.strip():
+            out["app"] = aval.strip()[:80]
+    return out
 
 
 async def _emit_audio_event(

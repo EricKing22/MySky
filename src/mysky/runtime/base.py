@@ -154,9 +154,9 @@ class DesktopRuntime(ABC):
         return (ox, oy, width, height)
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Perform non-input preparation (e.g. clipboard staging) BEFORE the final live
-        safety & cancellation check so no blocking subprocess runs between verification
-        and the first OS input event.
+        """Perform non-input preparation (e.g. OS scroll preference, clipboard staging) BEFORE
+        the final live safety & cancellation check so no blocking subprocess runs between
+        verification and the first OS input event.
         """
         _ = action
         return None

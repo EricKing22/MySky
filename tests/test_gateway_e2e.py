@@ -233,3 +233,99 @@ async def test_controller_e2e_against_live_uvicorn_gateway() -> None:
     finally:
         server.should_exit = True
         await task
+
+
+@pytest.mark.asyncio
+async def test_controller_settles_after_consecutive_noops_and_records_structured_history() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    observed_contexts: list[TurnContext] = []
+
+    class _NoopSettlingPlanner(VisionPlanner):
+        model_name = "noop-settle-mock"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            observed_contexts.append(ctx)
+            if ctx.step == 1:
+                return PlannerResult(
+                    action=DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                    ),
+                    latency_ms=1.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=10, noop_settle_limit=2),
+    )
+    app = create_gateway_app(cfg, planner=_NoopSettlingPlanner())
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = server.servers[0].sockets[0].getsockname()[1]
+        rt = VirtualDesktopRuntime()
+        ctrl = MySkyController(rt, cfg)
+        summary = await ctrl.run_goal(
+            "Click CONFIRM and settle", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert summary.completed is True
+        assert summary.steps == 3
+        assert summary.reason == "duplex_silent_gate"
+        assert rt.buttons[0].clicked_count == 1
+        # Turn 2 must receive structured action summary from Turn 1 receipt plus platform_os.
+        assert observed_contexts[1].platform_os
+        assert observed_contexts[1].history[0]["action"]["kind"] == "click"
+        assert observed_contexts[1].history[0]["action"]["x"] == 500
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_controller_noop_without_succeeded_action_marks_incomplete() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt
+    from mysky.providers import ScriptedPlanner
+
+    cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=6, noop_settle_limit=2),
+    )
+    for actions in (
+        [DesktopAction(kind=ActionKind.NOOP, reason="idle")] * 3,
+        [
+            DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "z")),
+            DesktopAction(kind=ActionKind.NOOP, reason="idle"),
+            DesktopAction(kind=ActionKind.NOOP, reason="idle"),
+        ],
+    ):
+        app = create_gateway_app(cfg, planner=ScriptedPlanner(actions=actions))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.02)
+        try:
+            port = server.servers[0].sockets[0].getsockname()[1]
+
+            class _FailHotkeyRt(VirtualDesktopRuntime):
+                def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+                    if action.kind is ActionKind.HOTKEY:
+                        return ExecutionReceipt(action_id=action_id, ok=False, detail="fail")
+                    return super().dispatch(action, action_id)
+
+            ctrl = MySkyController(_FailHotkeyRt(), cfg)
+            summary = await ctrl.run_goal(
+                "Do work", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+            )
+            assert summary.completed is False
+        finally:
+            server.should_exit = True
+            await task

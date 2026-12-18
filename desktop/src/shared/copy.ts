@@ -132,6 +132,7 @@ export function humanizeNoticeText(raw: string): string {
   const text = (raw || "").trim();
   if (!text) return "";
   if (/^noop$/i.test(text)) return "当前无需操作";
+  if (/^(?:noop_settled|duplex_silent_gate)$/i.test(text)) return "画面已稳定，操作完成";
   if (/^done$/i.test(text)) return "已完成";
   if (/^max_steps_reached$/i.test(text)) return "已达到最大执行步数，任务已停止。";
   if (/^human pointer takeover detected/i.test(text)) return "检测到你移动了鼠标，已自动暂停并交还控制权。";
