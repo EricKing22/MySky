@@ -1,0 +1,204 @@
+"""Local client-side safety guard, loop protection, and human takeover detection."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .config import SafetySettings
+from .protocol import (
+    READ_ONLY_ACTIONS,
+    ActionKind,
+    DesktopAction,
+    ProtocolError,
+    parse_canonical_hotkey,
+)
+
+RISKY_HOTKEY_COMBOS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"cmd", "q"}),
+        frozenset({"alt", "f4"}),
+        frozenset({"cmd", "shift", "w"}),
+        frozenset({"ctrl", "alt", "delete"}),
+        frozenset({"cmd", "backspace"}),
+    }
+)
+
+# Defense-in-depth substring heuristics to prompt confirmation for obvious shell footguns;
+# this is NOT a complete security sandbox (e.g. flag permutations like `rm -fr` can bypass it).
+RISKY_TEXT_TOKENS: tuple[str, ...] = (
+    "rm -rf",
+    "sudo ",
+    "mkfs",
+    "shutdown",
+    "reboot",
+)
+
+
+@dataclass(frozen=True)
+class SafetyVerdict:
+    allowed: bool
+    requires_confirmation: bool = False
+    blocked: bool = False
+    reason: str = "ok"
+
+
+class SafetyGuard:
+    """Enforces client-side invariants independently of any remote model or gateway."""
+
+    def __init__(
+        self,
+        settings: SafetySettings,
+        confirm_callback: Callable[[DesktopAction, str], bool] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.confirm_callback = confirm_callback
+        self._last_pointer_px: tuple[int, int] | None = None
+        self._last_click_signature: tuple[str, int, int, str] | None = None
+        self._repeat_click_count: int = 0
+
+    def is_protected_window(self, title: str) -> bool:
+        low = (title or "").strip().lower()
+        if not low:
+            return False
+        return any(pattern in low for pattern in self.settings.protected_titles)
+
+    def detect_human_takeover(self, current_pointer_px: tuple[int, int] | None) -> bool:
+        if self._last_pointer_px is None or current_pointer_px is None:
+            return False
+        dx = current_pointer_px[0] - self._last_pointer_px[0]
+        dy = current_pointer_px[1] - self._last_pointer_px[1]
+        return math.hypot(dx, dy) >= self.settings.takeover_mouse_threshold_px
+
+    def record_dispatched_pointer(self, pointer_px: tuple[int, int] | None) -> None:
+        self._last_pointer_px = pointer_px
+
+    def reset_task_state(self) -> None:
+        self._last_pointer_px = None
+        self._last_click_signature = None
+        self._repeat_click_count = 0
+
+    def check_live_dispatch_invariants(
+        self,
+        *,
+        window_title: str,
+        current_pointer_px: tuple[int, int] | None = None,
+    ) -> SafetyVerdict:
+        """Pure, side-effect-free pre-dispatch check for protected windows and pointer takeover."""
+        if self.is_protected_window(window_title):
+            return SafetyVerdict(
+                allowed=False,
+                blocked=True,
+                reason=f"Foreground window '{window_title}' is protected",
+            )
+        if self.detect_human_takeover(current_pointer_px):
+            return SafetyVerdict(
+                allowed=False,
+                blocked=True,
+                reason="Human pointer takeover detected; yielding control",
+            )
+        return SafetyVerdict(allowed=True, reason="ok")
+
+    def check_action(
+        self,
+        action: DesktopAction,
+        *,
+        window_title: str,
+        frame_digest: str,
+        current_pointer_px: tuple[int, int] | None = None,
+    ) -> SafetyVerdict:
+        """Evaluate all local safety invariants before physical dispatch.
+
+        Evaluation order (strictest-first):
+          1. Protected foreground window blocklist (password managers, system settings).
+          2. Physical pointer displacement check (immediate yield on human takeover).
+          3. Read-only Guide mode filter.
+          4. Static-screen repeated-click loop breaker.
+          5. Destructive hotkey/text confirmation gate (bypassed only in `autonomous` mode).
+        """
+        live_verdict = self.check_live_dispatch_invariants(
+            window_title=window_title,
+            current_pointer_px=current_pointer_px,
+        )
+        if not live_verdict.allowed:
+            return live_verdict
+
+        if self.settings.mode == "guide" and action.kind not in READ_ONLY_ACTIONS:
+            return SafetyVerdict(
+                allowed=False,
+                blocked=True,
+                reason=f"Guide mode blocks mutating action '{action.kind.value}'",
+            )
+
+        # Loop guard: halt repeated identical clicks on an unchanged screen.
+        if (
+            action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}
+            and action.target
+        ):
+            sig = (action.kind.value, action.target.x, action.target.y, frame_digest)
+            if sig == self._last_click_signature:
+                self._repeat_click_count += 1
+            else:
+                self._last_click_signature = sig
+                self._repeat_click_count = 1
+            if self._repeat_click_count >= self.settings.loop_repeat_limit:
+                return SafetyVerdict(
+                    allowed=False,
+                    blocked=True,
+                    reason=(
+                        f"Loop guard triggered: repeated {action.kind.value} at "
+                        f"({action.target.x}, {action.target.y}) on unchanged screen"
+                    ),
+                )
+        else:
+            self._last_click_signature = None
+            self._repeat_click_count = 0
+
+        if action.kind is ActionKind.HOTKEY:
+            try:
+                canonical_keys = parse_canonical_hotkey(action.keys)
+            except ProtocolError as exc:
+                return SafetyVerdict(
+                    allowed=False,
+                    blocked=True,
+                    reason=f"Invalid hotkey specification: {exc}",
+                )
+        else:
+            canonical_keys = ()
+
+        risk_reason = self._destructive_reason(action, canonical_keys)
+        if risk_reason and self.settings.require_confirm_for_destructive:
+            if self.settings.mode == "autonomous":
+                return SafetyVerdict(allowed=True, reason="autonomous")
+            if self.confirm_callback is not None:
+                approved = bool(self.confirm_callback(action, risk_reason))
+                if approved:
+                    return SafetyVerdict(allowed=True, reason="user_confirmed")
+                return SafetyVerdict(
+                    allowed=False,
+                    requires_confirmation=True,
+                    reason=f"User denied risky action: {risk_reason}",
+                )
+            return SafetyVerdict(
+                allowed=False,
+                requires_confirmation=True,
+                reason=f"Confirmation required: {risk_reason}",
+            )
+
+        return SafetyVerdict(allowed=True, reason="ok")
+
+    def _destructive_reason(
+        self, action: DesktopAction, canonical_keys: tuple[str, ...] = ()
+    ) -> str | None:
+        if action.kind is ActionKind.HOTKEY:
+            keys = canonical_keys or parse_canonical_hotkey(action.keys)
+            combo = frozenset(keys)
+            if combo in RISKY_HOTKEY_COMBOS:
+                return f"risky hotkey {'+'.join(keys)}"
+        if action.kind is ActionKind.TYPE_TEXT:
+            low = action.text.lower()
+            for tok in RISKY_TEXT_TOKENS:
+                if tok in low:
+                    return f"potentially destructive text containing '{tok.strip()}'"
+        return None

@@ -1,0 +1,216 @@
+"""Typed environment-driven settings for MySky (zero hardcoded infrastructure)."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
+
+SafetyMode = Literal["supervised", "guide", "autonomous"]
+ProviderKind = Literal["openai_compat", "mock"]
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    low = raw.strip().lower()
+    if low in {"1", "true", "yes", "on"}:
+        return True
+    if low in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
+
+
+def _env_str(name: str, default: str = "") -> str:
+    raw = os.environ.get(name)
+    return default if raw is None else raw.strip()
+
+
+def _env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = _env_str(name, "").lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise ValueError(f"Invalid {name}={raw!r}; expected one of {', '.join(choices)}")
+    return raw
+
+
+def _env_json_object(name: str) -> dict[str, Any]:
+    raw = _env_str(name, "")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {name}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must decode to a JSON object")
+    return parsed
+
+
+@dataclass(frozen=True)
+class GatewaySettings:
+    host: str = "127.0.0.1"
+    port: int = 8000
+    auth_token: str = ""
+    max_frame_width: int = 1280
+    jpeg_quality: int = 80
+    max_fps: float = 4.0
+
+    @classmethod
+    def from_env(cls) -> GatewaySettings:
+        return cls(
+            host=_env_str("MYSKY_GATEWAY_HOST", "127.0.0.1"),
+            port=_env_int("MYSKY_GATEWAY_PORT", 8000),
+            auth_token=_env_str("MYSKY_GATEWAY_AUTH_TOKEN", ""),
+            max_frame_width=max(320, _env_int("MYSKY_MAX_FRAME_WIDTH", 1280)),
+            jpeg_quality=min(95, max(30, _env_int("MYSKY_JPEG_QUALITY", 80))),
+            max_fps=min(15.0, max(0.5, _env_float("MYSKY_MAX_FPS", 4.0))),
+        )
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    provider: ProviderKind = "openai_compat"
+    base_url: str = "http://127.0.0.1:8000/v1"
+    model: str = "your-vision-model"
+    api_key: str = ""
+    temperature: float = 0.0
+    max_tokens: int = 256
+    timeout_s: float = 30.0
+    # Optional backend-specific request fields (e.g. `{"chat_template_kwargs":{"enable_thinking":false}}`).
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls) -> ModelSettings:
+        provider = cast(
+            ProviderKind,
+            _env_choice("MYSKY_MODEL_PROVIDER", ("openai_compat", "mock"), "openai_compat"),
+        )
+        return cls(
+            provider=provider,
+            base_url=_env_str("MYSKY_MODEL_BASE_URL", "http://127.0.0.1:8000/v1"),
+            model=_env_str("MYSKY_MODEL_NAME", "your-vision-model"),
+            api_key=_env_str("MYSKY_MODEL_API_KEY", ""),
+            temperature=_env_float("MYSKY_MODEL_TEMPERATURE", 0.0),
+            max_tokens=max(32, _env_int("MYSKY_MODEL_MAX_TOKENS", 256)),
+            timeout_s=max(2.0, _env_float("MYSKY_MODEL_TIMEOUT_S", 30.0)),
+            extra_body=_env_json_object("MYSKY_MODEL_EXTRA_BODY"),
+        )
+
+
+@dataclass(frozen=True)
+class AudioSettings:
+    sample_rate: int = 16000
+    frame_ms: int = 32
+    highpass_hz: float = 80.0
+    vad_threshold: float = 0.58
+    min_speech_rms: float = 0.022
+    active_rms_multiplier: float = 1.65
+    min_snr_ratio: float = 2.6
+    noise_floor_cap: float = 0.010
+    onset_frames_idle: int = 3
+    onset_frames_active: int = 4
+    silence_release_frames: int = 12
+    max_utterance_ms: int = 15000
+    asr_url: str = ""
+    asr_api_key: str = ""
+    asr_model: str = "whisper-1"
+
+    @property
+    def frame_samples(self) -> int:
+        return int(self.sample_rate * self.frame_ms / 1000)
+
+    @classmethod
+    def from_env(cls) -> AudioSettings:
+        return cls(
+            sample_rate=max(8000, _env_int("MYSKY_AUDIO_SAMPLE_RATE", 16000)),
+            frame_ms=max(10, _env_int("MYSKY_AUDIO_FRAME_MS", 32)),
+            highpass_hz=_env_float("MYSKY_HIGHPASS_HZ", 80.0),
+            vad_threshold=_env_float("MYSKY_VAD_THRESHOLD", 0.58),
+            min_speech_rms=_env_float("MYSKY_MIN_SPEECH_RMS", 0.022),
+            active_rms_multiplier=_env_float("MYSKY_ACTIVE_RMS_MULTIPLIER", 1.65),
+            min_snr_ratio=_env_float("MYSKY_MIN_SNR_RATIO", 2.6),
+            noise_floor_cap=_env_float("MYSKY_NOISE_FLOOR_CAP", 0.010),
+            onset_frames_idle=max(1, _env_int("MYSKY_ONSET_FRAMES_IDLE", 3)),
+            onset_frames_active=max(1, _env_int("MYSKY_ONSET_FRAMES_ACTIVE", 4)),
+            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 12)),
+            max_utterance_ms=max(1000, _env_int("MYSKY_MAX_UTTERANCE_MS", 15000)),
+            asr_url=_env_str("MYSKY_ASR_URL", ""),
+            asr_api_key=_env_str("MYSKY_ASR_API_KEY", ""),
+            asr_model=_env_str("MYSKY_ASR_MODEL", "whisper-1") or "whisper-1",
+        )
+
+
+@dataclass(frozen=True)
+class SafetySettings:
+    mode: SafetyMode = "supervised"
+    protected_titles: tuple[str, ...] = (
+        "1password",
+        "bitwarden",
+        "keychain",
+        "password",
+        "system settings",
+    )
+    require_confirm_for_destructive: bool = True
+    loop_repeat_limit: int = 3
+    takeover_mouse_threshold_px: int = 40
+    max_steps: int = 20
+
+    @classmethod
+    def from_env(cls) -> SafetySettings:
+        mode = cast(
+            SafetyMode,
+            _env_choice("MYSKY_SAFETY_MODE", ("supervised", "guide", "autonomous"), "supervised"),
+        )
+        extra = _env_str("MYSKY_PROTECTED_TITLES", "")
+        titles = cls.protected_titles
+        if extra:
+            parsed = tuple(t.strip().lower() for t in extra.split(",") if t.strip())
+            if parsed:
+                titles = parsed
+        return cls(
+            mode=mode,
+            protected_titles=titles,
+            require_confirm_for_destructive=_env_bool("MYSKY_CONFIRM_DESTRUCTIVE", True),
+            loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
+            takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
+            max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
+        )
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    gateway: GatewaySettings = field(default_factory=GatewaySettings)
+    model: ModelSettings = field(default_factory=ModelSettings)
+    audio: AudioSettings = field(default_factory=AudioSettings)
+    safety: SafetySettings = field(default_factory=SafetySettings)
+    gateway_url: str = "ws://127.0.0.1:8000/ws/session"
+
+    @classmethod
+    def from_env(cls) -> AppSettings:
+        gw = GatewaySettings.from_env()
+        default_url = f"ws://{gw.host}:{gw.port}/ws/session"
+        return cls(
+            gateway=gw,
+            model=ModelSettings.from_env(),
+            audio=AudioSettings.from_env(),
+            safety=SafetySettings.from_env(),
+            gateway_url=_env_str("MYSKY_GATEWAY_URL", default_url),
+        )

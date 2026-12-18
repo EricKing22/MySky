@@ -1,0 +1,204 @@
+"""Automated repository hygiene tests delegating to `scripts/check_hygiene.py`."""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import subprocess
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _load_hygiene_module() -> Any:
+    script_path = REPO_ROOT / "scripts" / "check_hygiene.py"
+    spec = importlib.util.spec_from_file_location("mysky_check_hygiene", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_no_machine_specific_or_secret_leakage() -> None:
+    hygiene = _load_hygiene_module()
+    violations = hygiene.scan_directory(REPO_ROOT)
+    assert not violations, "Repository hygiene violations found:\n" + "\n".join(violations)
+
+
+def test_git_history_has_no_leakage() -> None:
+    hygiene = _load_hygiene_module()
+    violations = hygiene.scan_git_history(REPO_ROOT)
+    assert not violations, "Git history hygiene violations found:\n" + "\n".join(violations)
+
+
+def test_hygiene_scanner_catches_leakage_quoted_ports_and_never_echoes_secrets(
+    tmp_path: pathlib.Path,
+) -> None:
+    hygiene = _load_hygiene_module()
+    fake_tok = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    fake_env_key = "MYSKY_GATEWAY_" + "AUTH_TOKEN"
+    fake_port_key = "MYSKY_GATEWAY_" + "PORT"
+    fake_url = "http://" + "198.51." + "100.10" + ":" + "9090"
+    fake_cred_url = "https://" + "fixture:" + fake_tok + "@example.invalid" + ":" + "4567/v1"
+    fake_path = "/" + "home" + "/alice/secret"
+
+    (tmp_path / ".env").write_text(f"{fake_env_key}=demo\n", encoding="utf-8")
+    (tmp_path / "sample.wav").write_bytes(b"RIFF\x00\x00\x00\x00")
+    (tmp_path / "oversized.txt").write_text(
+        "x" * (hygiene.MAX_TRACKED_FILE_BYTES + 16), encoding="utf-8"
+    )
+    # Test 3-digit custom ports (caught) alongside allowed template ports 80/443/8000.
+    fake_port3_url = "http://" + "127.0.0.1" + ":" + "900/v1"
+    (tmp_path / "bad.md").write_text(
+        f"Connect to {fake_url} or {fake_path}\n"
+        f"Custom port URL {fake_port3_url}\n"
+        f"{fake_port_key}=900\n"
+        f"{fake_port_key}=9090\n"
+        f'{fake_port_key}="4567"\n'
+        f"export {fake_port_key}='4568'\n"
+        f"{fake_env_key}=supersecret123\n"
+        f"MYSKY_MODEL_BASE_URL={fake_cred_url}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ok.env.example").write_text(
+        f'{fake_port_key}="8000"\n{fake_port_key}=8000\n{fake_port_key}=80\n{fake_port_key}=443\n',
+        encoding="utf-8",
+    )
+
+    findings = hygiene.scan_directory(tmp_path)
+    joined = "\n".join(findings)
+    assert "[forbidden_env_file]" in joined
+    assert "[forbidden_binary_or_media_ext]" in joined
+    assert "[file_too_large]" in joined
+    assert "[non_loopback_ipv4]" in joined
+    assert joined.count("[non_template_service_port]") == 3
+    assert joined.count("[non_template_port_assignment]") == 4
+    assert "[non_empty_credential_assignment]" in joined
+    assert "[hardcoded_secret_prefix]" in joined
+    assert "[machine_user_home_path]" in joined
+    assert "ok.env.example" not in joined
+    # Diagnostic output must NEVER echo any secret or matched substring even on overlapping rules.
+    assert fake_tok not in joined
+    assert "supersecret123" not in joined
+    assert "example.invalid" not in joined
+
+
+def test_git_history_scanner_catches_deleted_renamed_artifacts_and_commit_messages(
+    tmp_path: pathlib.Path,
+) -> None:
+    hygiene = _load_hygiene_module()
+    repo = tmp_path / "hist_repo"
+    repo.mkdir()
+    git = lambda *args: subprocess.run(  # noqa: E731
+        ["git", "-C", str(repo), *args],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+
+    # Commit forbidden files, then rename them with identical content (same blob SHA).
+    (repo / ".env").write_text("MYSKY_MAX_FPS=4.0\n", encoding="utf-8")
+    (repo / "clip.wav").write_text("simulated audio header\n", encoding="utf-8")
+    (repo / "big.txt").write_text("z" * (hygiene.MAX_TRACKED_FILE_BYTES + 32), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-m", "init with leaked artifacts")
+
+    git("mv", ".env", ".env.example")
+    git("mv", "clip.wav", "note.txt")
+    (repo / "big.txt").unlink()
+    git("add", "-A")
+    leaked_ip = "198.51." + "100.42"
+    git("commit", "-m", f"cleanup old host {leaked_ip}")
+
+    # Working tree is clean, but historical scan must catch every renamed/deleted artifact and message.
+    assert hygiene.scan_directory(repo) == []
+    hist_joined = "\n".join(hygiene.scan_git_history(repo))
+    assert "[forbidden_env_file]" in hist_joined
+    assert "[forbidden_binary_or_media_ext]" in hist_joined
+    assert "[file_too_large]" in hist_joined
+    assert "[non_loopback_ipv4]" in hist_joined
+
+
+def test_git_history_scanner_fails_closed_on_missing_objects_or_unreadable_log(
+    tmp_path: pathlib.Path,
+) -> None:
+    from unittest.mock import patch
+
+    hygiene = _load_hygiene_module()
+    repo = tmp_path / "missing_repo"
+    repo.mkdir()
+
+    def git(*args: str, stdin: str | None = None) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    unknown_oid = "a" * 40
+    tree = git("mktree", "--missing", stdin=f"100644 blob {unknown_oid}\t.env\n")
+    old = git("commit-tree", tree, stdin="historical missing blob")
+    clean = git("mktree", stdin="")
+    head = git("commit-tree", clean, "-p", old, stdin="clean current")
+    git("update-ref", "refs/heads/main", head)
+
+    missing_joined = "\n".join(hygiene.scan_git_history(repo))
+    assert "[forbidden_env_file]" in missing_joined
+    assert "[unreadable_git_object]" in missing_joined
+
+    orig_run = subprocess.run
+
+    def _fail_log(args: list[str], *a: Any, **kw: Any) -> Any:
+        if "log" in args:
+            return subprocess.CompletedProcess(args, 128, stdout="", stderr="")
+        return orig_run(args, *a, **kw)
+
+    with patch.object(hygiene.subprocess, "run", side_effect=_fail_log):
+        err_violations = hygiene.scan_git_history(repo)
+    assert any("[git_history_unreadable]" in v for v in err_violations)
+
+
+def test_git_history_scanner_covers_detached_head_with_zero_named_refs(
+    tmp_path: pathlib.Path,
+) -> None:
+    hygiene = _load_hygiene_module()
+    origin = tmp_path / "origin_repo"
+    detached = tmp_path / "detached_repo"
+    origin.mkdir()
+    detached.mkdir()
+
+    def git(cwd: pathlib.Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+    git(origin, "init", "-b", "main")
+    git(origin, "config", "user.name", "Test")
+    git(origin, "config", "user.email", "test@example.invalid")
+    (origin / ".env").write_text("MYSKY_MAX_FPS=4.0\n", encoding="utf-8")
+    git(origin, "add", "-f", ".env")
+    leaked_ip = "198.51." + "100.77"
+    git(origin, "commit", "-m", f"seed {leaked_ip}")
+    git(origin, "mv", ".env", ".env.example")
+    git(origin, "commit", "-m", "clean current tree")
+    head_sha = git(origin, "rev-parse", "HEAD")
+
+    git(detached, "init", "-b", "main")
+    git(detached, "fetch", "--no-tags", str(origin), head_sha)
+    git(detached, "checkout", "--detach", "FETCH_HEAD")
+    assert git(detached, "for-each-ref") == ""
+
+    joined = "\n".join(hygiene.scan_git_history(detached))
+    assert "[forbidden_env_file]" in joined
+    assert "[non_loopback_ipv4]" in joined

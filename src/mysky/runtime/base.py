@@ -1,0 +1,214 @@
+"""Abstract runtime contract for desktop screen capture and input dispatch."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import threading
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from PIL import Image
+
+from ..protocol import (
+    ActionKind,
+    DesktopAction,
+    ExecutionReceipt,
+    FrameRecord,
+    NormCoord,
+    now_ms,
+)
+
+# Module-level thread-local store eliminates lazy per-instance TLS init races across worker threads.
+_PINNED_BOUNDS_TLS = threading.local()
+
+_POINTER_TARGET_ACTIONS = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
+        ActionKind.MOVE,
+        ActionKind.SCROLL,
+    }
+)
+
+
+def _pointer_coord(action: DesktopAction) -> NormCoord | None:
+    if action.kind is ActionKind.DRAG:
+        return action.end_target
+    if action.kind in _POINTER_TARGET_ACTIONS:
+        return action.target
+    return None
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    title: str = ""
+    app_name: str = ""
+
+
+def compute_frame_digest(image: Image.Image) -> str:
+    """Compute a fast 64-bit grayscale thumbnail digest before any JPEG encoding."""
+    reduced = image.reduce(8) if image.width >= 768 and image.height >= 480 else image
+    thumb = reduced.convert("L").resize((96, 60), Image.Resampling.BILINEAR).tobytes()
+    return hashlib.sha256(thumb).hexdigest()[:16]
+
+
+def encode_frame_jpeg(
+    image: Image.Image,
+    *,
+    max_width: int = 1280,
+    quality: int = 80,
+    digest: str | None = None,
+) -> tuple[bytes, str]:
+    """Resize if wider than `max_width`, encode JPEG, and return `(bytes, sha256_prefix)`."""
+    frame_digest = digest or compute_frame_digest(image)
+    rgb = image.convert("RGB")
+    if rgb.width > max_width:
+        new_h = max(1, round(rgb.height * (max_width / rgb.width)))
+        rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue(), frame_digest
+
+
+class DesktopRuntime(ABC):
+    """Extension point for integrating a real OS display or custom simulator.
+
+    Implement the five abstract methods below; `capture_frame()` and
+    `capture_if_changed()` automatically handle thumbnail hashing and JPEG resizing.
+    """
+
+    @abstractmethod
+    def screen_size(self) -> tuple[int, int]:
+        """Return `(width, height)` of the observed display surface."""
+        raise NotImplementedError
+
+    def screen_bounds(self) -> tuple[int, int, int, int]:
+        """Return `(origin_x, origin_y, width, height)` for the active display surface."""
+        width, height = self.screen_size()
+        return (0, 0, width, height)
+
+    def _get_pinned_bounds(self) -> tuple[int, int, int, int] | None:
+        mapping: dict[int, tuple[int, int, int, int]] | None = getattr(
+            _PINNED_BOUNDS_TLS, "by_runtime", None
+        )
+        return mapping.get(id(self)) if mapping is not None else None
+
+    def _effective_screen_bounds(self) -> tuple[int, int, int, int]:
+        """Return thread-pinned display bounds when active, else query `screen_bounds()`."""
+        pinned = self._get_pinned_bounds()
+        return pinned if pinned is not None else self.screen_bounds()
+
+    @contextlib.contextmanager
+    def pin_screen_bounds(self, bounds: tuple[int, int, int, int] | None) -> Iterator[None]:
+        """Pin pre-resolved display bounds on the current thread for baseline + dispatch reuse."""
+        if bounds is None:
+            yield
+            return
+        mapping: dict[int, tuple[int, int, int, int]] | None = getattr(
+            _PINNED_BOUNDS_TLS, "by_runtime", None
+        )
+        if mapping is None:
+            mapping = {}
+            _PINNED_BOUNDS_TLS.by_runtime = mapping
+        key = id(self)
+        had_prev = key in mapping
+        prev = mapping.get(key)
+        mapping[key] = bounds
+        try:
+            yield
+        finally:
+            if had_prev and prev is not None:
+                mapping[key] = prev
+            else:
+                mapping.pop(key, None)
+
+    def resolve_action_bounds(self, action: DesktopAction) -> tuple[int, int, int, int] | None:
+        """Query `screen_bounds()` once if `action` uses screen coordinates, else return None."""
+        needs_bounds = _pointer_coord(action) is not None or (
+            action.kind is ActionKind.DRAG and action.target is not None
+        )
+        if not needs_bounds:
+            return None
+        ox, oy, width, height = self.screen_bounds()
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid display bounds ({ox}, {oy}, {width}, {height})")
+        return (ox, oy, width, height)
+
+    def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
+        """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
+        coord = _pointer_coord(action)
+        if coord is None:
+            return None
+        ox, oy, width, height = self._effective_screen_bounds()
+        rx, ry = coord.to_device_px(width, height)
+        return (ox + rx, oy + ry)
+
+    @abstractmethod
+    def capture_image(self) -> Image.Image:
+        """Capture the current RGB screenshot."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def foreground_window(self) -> WindowInfo:
+        """Inspect the active foreground window title/app for safety gating."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def pointer_position(self) -> tuple[int, int] | None:
+        """Return current cursor `(x, y)` in display coordinates, or `None` if unavailable."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+        """Execute one safety-approved `DesktopAction` and return an `ExecutionReceipt`."""
+        raise NotImplementedError
+
+    def capture_frame(
+        self,
+        frame_seq: int,
+        *,
+        max_width: int = 1280,
+        quality: int = 80,
+    ) -> FrameRecord:
+        img = self.capture_image()
+        win = self.foreground_window()
+        jpeg_bytes, digest = encode_frame_jpeg(img, max_width=max_width, quality=quality)
+        return FrameRecord(
+            frame_seq=frame_seq,
+            captured_ms=now_ms(),
+            width=img.width,
+            height=img.height,
+            jpeg_bytes=jpeg_bytes,
+            digest=digest,
+            window_title=win.title,
+        )
+
+    def capture_if_changed(
+        self,
+        frame_seq: int,
+        *,
+        last_digest: str,
+        force: bool = False,
+        max_width: int = 1280,
+        quality: int = 80,
+    ) -> FrameRecord | None:
+        """Capture and hash first; skip JPEG encoding when the screen is unchanged."""
+        img = self.capture_image()
+        digest = compute_frame_digest(img)
+        if not force and digest == last_digest:
+            return None
+        win = self.foreground_window()
+        jpeg_bytes, _ = encode_frame_jpeg(img, max_width=max_width, quality=quality, digest=digest)
+        return FrameRecord(
+            frame_seq=frame_seq,
+            captured_ms=now_ms(),
+            width=img.width,
+            height=img.height,
+            jpeg_bytes=jpeg_bytes,
+            digest=digest,
+            window_title=win.title,
+        )

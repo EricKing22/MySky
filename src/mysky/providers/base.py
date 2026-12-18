@@ -1,0 +1,60 @@
+"""Abstract vision-action planner contract."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+from ..protocol import DesktopAction, FrameRecord
+
+
+class PlannerError(RuntimeError):
+    """Raised when the backing model fails or returns an invalid action."""
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    session_id: str
+    revision: int
+    step: int
+    goal: str
+    frame: FrameRecord
+    history: tuple[dict[str, Any], ...] = ()
+    extra_instructions: str = ""
+
+
+@dataclass(frozen=True)
+class PlannerResult:
+    action: DesktopAction
+    latency_ms: float
+    model: str
+    raw_text: str = ""
+
+
+class VisionPlanner(ABC):
+    """Extension point for plugging any vision-action or multimodal model into MySky.
+
+    Subclasses only need to implement `plan()`. Stateful planners (e.g. session caches
+    or persistent connections) may also override `on_revision_reset()`, `on_session_close()`,
+    and `close()`.
+    """
+
+    model_name: str = "unknown"
+
+    @abstractmethod
+    async def plan(self, ctx: TurnContext) -> PlannerResult:
+        """Propose a single canonical `DesktopAction` for the given screen turn."""
+        raise NotImplementedError
+
+    def on_revision_reset(self, session_id: str, revision: int) -> None:
+        """Hook invoked when a session starts a new goal or cancels an active one."""
+        return None
+
+    def on_session_close(self, session_id: str) -> None:
+        """Hook invoked when a gateway WebSocket session disconnects."""
+        return None
+
+    async def close(self) -> None:
+        """Release HTTP clients or background resources during gateway shutdown."""
+        return None
