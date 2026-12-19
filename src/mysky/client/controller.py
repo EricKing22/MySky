@@ -433,8 +433,168 @@ class MySkyController:
     _TITLE_CHANGE_RETRIES = 2
     _POST_DISPATCH_SETTLE_S = 0.08
     _POST_DISPATCH_POLL_S = 0.005
+    _FOCUS_HANDOFF_SETTLE_S = 0.65
+    _FOCUS_HANDOFF_POLL_S = 0.025
     _STALE_PTR_TOLERANCE_PX = 4.0
     _TITLE_CHANGED_PRE_DISPATCH = "blocked: foreground title changed during pre-dispatch check"
+
+    @staticmethod
+    def _is_transient_focus_handoff(fg: WindowInfo) -> bool:
+        """True when an auxiliary overlay app is handing OS focus back to a Layer-0 window.
+
+        On macOS, right after the floating HUD yields focus via `app.hide()`,
+        `NSWorkspace.frontmostApplication()` can briefly still report the HUD process
+        (`app_name`) while the topmost visible Layer-0 window has a verified distinct
+        `handoff_target_id` (`cgwin:<owner_pid>:<win_num>`) and `owner_name != app_name`.
+        Mid-read process switches, missing window IDs, empty window lists, and unreadable
+        environments leave `handoff_target_id == ""` and fail closed immediately.
+        """
+        return (
+            (not fg.readable)
+            and bool(fg.handoff_target_id)
+            and bool(fg.app_name)
+            and bool(fg.owner_name)
+            and fg.owner_name != fg.app_name
+        )
+
+    @staticmethod
+    def _step1_handoff_target(frame: FrameRecord) -> tuple[str, str, str] | None:
+        """Return `(target_window_id, target_owner, source_app)` if Step 1 saw one consistent
+        overlay-to-Layer-0 handoff, or `None` to fail closed immediately.
+        """
+        if frame.window_readable:
+            return None
+        has_handoff = bool(frame.pre_handoff_target_id or frame.handoff_target_id)
+        if not has_handoff:
+            return None
+
+        pre_target: tuple[str, str] | None = None
+        if frame.pre_handoff_target_id and frame.pre_window_owner:
+            pre_target = (frame.pre_handoff_target_id, frame.pre_window_owner)
+        elif frame.pre_window_id and (frame.pre_window_owner or frame.pre_window_app):
+            pre_target = (frame.pre_window_id, frame.pre_window_owner or frame.pre_window_app)
+
+        post_target: tuple[str, str] | None = None
+        if frame.handoff_target_id and frame.window_owner:
+            post_target = (frame.handoff_target_id, frame.window_owner)
+        elif frame.window_id and (frame.window_owner or frame.window_app):
+            post_target = (frame.window_id, frame.window_owner or frame.window_app)
+
+        if pre_target is None or post_target is None or pre_target != post_target:
+            return None
+        if (
+            frame.pre_handoff_target_id
+            and frame.handoff_target_id
+            and frame.pre_window_app != frame.window_app
+        ):
+            return None
+        source_app = frame.pre_window_app if frame.pre_handoff_target_id else frame.window_app
+        return (pre_target[0], pre_target[1], source_app)
+
+    def _check_pointer_takeover(
+        self,
+        guard: SafetyGuard,
+        *,
+        anchor_ptr: tuple[int, int] | None = None,
+        ptr_before: tuple[int, int] | None = None,
+        ptr_after: tuple[int, int] | None = None,
+    ) -> str | None:
+        for sample_ptr in (ptr_before, ptr_after):
+            if guard.detect_human_takeover(sample_ptr):
+                return "Human pointer takeover detected; yielding control"
+        ptr_samples = [p for p in (anchor_ptr, ptr_before, ptr_after) if p is not None]
+        for i in range(len(ptr_samples)):
+            for j in range(i + 1, len(ptr_samples)):
+                drift_px = math.hypot(
+                    ptr_samples[j][0] - ptr_samples[i][0],
+                    ptr_samples[j][1] - ptr_samples[i][1],
+                )
+                if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
+                    return f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check"
+        return None
+
+    def _wait_for_foreground_settle_sync(
+        self,
+        guard: SafetyGuard,
+        token: _RunToken,
+        *,
+        expected_target: tuple[str, str],
+        source_app: str = "",
+        check_pointer: bool = False,
+        prev_ptr: tuple[int, int] | None = None,
+        last_ptr_out: list[tuple[int, int] | None] | None = None,
+    ) -> tuple[_DispatchOutcome, str]:
+        """Wait briefly only while an auxiliary HUD yields OS focus to `expected_target`."""
+        target_id, target_owner = expected_target
+        last_poll_ptr: tuple[int, int] | None = prev_ptr
+
+        def _evaluate(fg: WindowInfo) -> tuple[_DispatchOutcome, str] | None:
+            if token.is_cancelled():
+                return _DispatchOutcome.CANCELLED, "cancelled"
+            if self._window_is_protected(guard, fg) is not None:
+                return _DispatchOutcome.BLOCKED, "blocked: protected foreground window"
+            if fg.readable:
+                fg_owner = fg.owner_name or fg.app_name
+                if fg.window_id == target_id and fg_owner == target_owner:
+                    return _DispatchOutcome.DISPATCHED, ""
+                return (
+                    _DispatchOutcome.BLOCKED,
+                    "blocked: foreground window changed during pre-dispatch check",
+                )
+            if (
+                self._is_transient_focus_handoff(fg)
+                and fg.handoff_target_id == target_id
+                and fg.owner_name == target_owner
+                and (not source_app or fg.app_name == source_app)
+            ):
+                return None
+            if fg.handoff_target_id:
+                return (
+                    _DispatchOutcome.BLOCKED,
+                    "blocked: foreground window changed during pre-dispatch check",
+                )
+            return _DispatchOutcome.BLOCKED, "blocked: unable to verify foreground window"
+
+        def _poll_once() -> tuple[_DispatchOutcome, str] | None:
+            nonlocal last_poll_ptr
+            if check_pointer:
+                cur_ptr = self.runtime.pointer_position()
+                if token.is_cancelled():
+                    return _DispatchOutcome.CANCELLED, "cancelled"
+                ptr_err = self._check_pointer_takeover(
+                    guard,
+                    anchor_ptr=prev_ptr,
+                    ptr_before=last_poll_ptr,
+                    ptr_after=cur_ptr,
+                )
+                if ptr_err is not None:
+                    return _DispatchOutcome.BLOCKED, ptr_err
+                if cur_ptr is not None:
+                    last_poll_ptr = cur_ptr
+            res = _evaluate(self.runtime.foreground_window())
+            if (
+                res is not None
+                and res[0] is _DispatchOutcome.DISPATCHED
+                and last_ptr_out is not None
+            ):
+                last_ptr_out.append(last_poll_ptr)
+            return res
+
+        first = _poll_once()
+        if first is not None:
+            return first
+
+        deadline = time.monotonic() + self._FOCUS_HANDOFF_SETTLE_S
+        while time.monotonic() < deadline and not token.is_cancelled():
+            time.sleep(min(self._FOCUS_HANDOFF_POLL_S, max(0.0, deadline - time.monotonic())))
+            if token.is_cancelled():
+                return _DispatchOutcome.CANCELLED, "cancelled"
+            res = _poll_once()
+            if res is not None:
+                return res
+        if token.is_cancelled():
+            return _DispatchOutcome.CANCELLED, "cancelled"
+        return _DispatchOutcome.BLOCKED, "blocked: unable to verify foreground window"
 
     @staticmethod
     def _window_is_protected(guard: SafetyGuard, fg: WindowInfo) -> str | None:
@@ -525,6 +685,7 @@ class MySkyController:
         require_window_id: bool = False,
         sampled_ptr_out: list[tuple[int, int] | None] | None = None,
         anchor_ptr: tuple[int, int] | None = None,
+        allow_focus_handoff_settle: bool = False,
     ) -> tuple[_DispatchOutcome, str]:
         """Verify live pointer, foreground window identity, and optional staged prep under a cap.
 
@@ -535,7 +696,9 @@ class MySkyController:
         """
         guard = token.guard or self.guard
         last_span_ms = 0.0
-        for _ in range(1 + self._DISPATCH_STALE_RETRIES):
+        settled_handoff = False
+        attempt = 0
+        while attempt < 1 + self._DISPATCH_STALE_RETRIES:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
 
@@ -575,6 +738,47 @@ class MySkyController:
             if win_err == self._TITLE_CHANGED_PRE_DISPATCH:
                 title_changed_err = win_err
                 win_err = None
+            if (
+                win_err == "blocked: unable to verify foreground window"
+                and allow_focus_handoff_settle
+                and not settled_handoff
+                and expected_window is not None
+                and bool(expected_window.window_id)
+                and self._is_transient_focus_handoff(fg)
+            ):
+                expected_owner = expected_window.owner_name or expected_window.app_name
+                if (
+                    fg.handoff_target_id != expected_window.window_id
+                    or fg.owner_name != expected_owner
+                ):
+                    return (
+                        _DispatchOutcome.BLOCKED,
+                        "blocked: foreground window changed during pre-dispatch check",
+                    )
+                pre_wait_ptr_err = self._check_pointer_takeover(
+                    guard,
+                    anchor_ptr=anchor_ptr,
+                    ptr_before=ptr_before,
+                    ptr_after=ptr_after,
+                )
+                if pre_wait_ptr_err is not None:
+                    return _DispatchOutcome.BLOCKED, pre_wait_ptr_err
+                settled_handoff = True
+                settle_last_ptr: list[tuple[int, int] | None] = []
+                settle_outcome, settle_err = self._wait_for_foreground_settle_sync(
+                    guard,
+                    token,
+                    expected_target=(expected_window.window_id, expected_owner),
+                    source_app=fg.app_name,
+                    check_pointer=True,
+                    prev_ptr=ptr_after,
+                    last_ptr_out=settle_last_ptr,
+                )
+                if settle_outcome is not _DispatchOutcome.DISPATCHED:
+                    return settle_outcome, settle_err
+                if anchor_ptr is None and settle_last_ptr and settle_last_ptr[-1] is not None:
+                    anchor_ptr = settle_last_ptr[-1]
+                continue
             if win_err is not None:
                 return _DispatchOutcome.BLOCKED, win_err
 
@@ -587,18 +791,14 @@ class MySkyController:
                 if not verdict.allowed:
                     return _DispatchOutcome.BLOCKED, verdict.reason
 
-            ptr_samples = [p for p in (anchor_ptr, ptr_before, ptr_after) if p is not None]
-            for i in range(len(ptr_samples)):
-                for j in range(i + 1, len(ptr_samples)):
-                    drift_px = math.hypot(
-                        ptr_samples[j][0] - ptr_samples[i][0],
-                        ptr_samples[j][1] - ptr_samples[i][1],
-                    )
-                    if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
-                        return (
-                            _DispatchOutcome.BLOCKED,
-                            f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check",
-                        )
+            ptr_err = self._check_pointer_takeover(
+                guard,
+                anchor_ptr=anchor_ptr,
+                ptr_before=ptr_before,
+                ptr_after=ptr_after,
+            )
+            if ptr_err is not None:
+                return _DispatchOutcome.BLOCKED, ptr_err
 
             last_ptr: tuple[int, int] | None = ptr_after
             if verify_prep is not None:
@@ -682,6 +882,7 @@ class MySkyController:
                 if sampled_ptr_out is not None:
                     sampled_ptr_out.append(last_ptr)
                 return _DispatchOutcome.DISPATCHED, ""
+            attempt += 1
 
         return (
             _DispatchOutcome.BLOCKED,
@@ -696,17 +897,21 @@ class MySkyController:
         token: _RunToken,
     ) -> tuple[int, int] | None:
         """Read post-dispatch pointer, briefly waiting only while async OS events report `pre_ptr`."""
+
+        def _is_settled_or_moved(ptr: tuple[int, int]) -> bool:
+            assert pre_ptr is not None
+            return (
+                not guard.detect_human_takeover(ptr)
+                or math.hypot(ptr[0] - pre_ptr[0], ptr[1] - pre_ptr[1])
+                > self._STALE_PTR_TOLERANCE_PX
+            )
+
         post_ptr = self.runtime.pointer_position()
         if (
             token.is_cancelled()
             or post_ptr is None
             or pre_ptr is None
-            or not guard.detect_human_takeover(post_ptr)
-        ):
-            return post_ptr
-        if (
-            math.hypot(post_ptr[0] - pre_ptr[0], post_ptr[1] - pre_ptr[1])
-            > self._STALE_PTR_TOLERANCE_PX
+            or _is_settled_or_moved(post_ptr)
         ):
             return post_ptr
         last_seen: tuple[int, int] = post_ptr
@@ -719,12 +924,7 @@ class MySkyController:
             if next_ptr is None:
                 continue
             last_seen = next_ptr
-            if not guard.detect_human_takeover(next_ptr):
-                return next_ptr
-            if (
-                math.hypot(next_ptr[0] - pre_ptr[0], next_ptr[1] - pre_ptr[1])
-                > self._STALE_PTR_TOLERANCE_PX
-            ):
+            if _is_settled_or_moved(next_ptr):
                 return next_ptr
         return last_seen
 
@@ -736,6 +936,7 @@ class MySkyController:
         token: _RunToken,
         *,
         expected_window: WindowInfo | None = None,
+        allow_focus_handoff_settle: bool = False,
     ) -> tuple[_DispatchOutcome, ExecutionReceipt | None, str]:
         """Resolve display geometry first, verify fresh live invariants & cancel, then dispatch."""
         guard = token.guard or self.guard
@@ -774,6 +975,12 @@ class MySkyController:
             )
 
         last_pre_ptr: list[tuple[int, int] | None] = [None]
+        pinned_prep: dict[str, Any] = dict(prep) if prep is not None else {}
+        has_verify = self.runtime.has_action_prep_verification(pinned_prep)
+        verify_prep = (lambda: self.runtime.verify_action_prep(pinned_prep)) if has_verify else None
+        verify_prep_fast = (
+            (lambda: self.runtime.verify_action_prep_fast(pinned_prep)) if has_verify else None
+        )
 
         def _recheck_mid_dispatch(expected_moved_ptr: tuple[int, int] | None) -> None:
             if token.is_cancelled():
@@ -797,6 +1004,8 @@ class MySkyController:
             status, detail = self._sample_live_invariants_sync(
                 fallback_title,
                 token,
+                verify_prep=verify_prep,
+                verify_prep_fast=verify_prep_fast,
                 expected_window=bound_window,
                 require_window_id=require_wid,
                 anchor_ptr=settled_anchor,
@@ -809,7 +1018,6 @@ class MySkyController:
                 detail = "blocked: foreground window changed during pre-dispatch check"
             raise DispatchAborted("blocked", detail)
 
-        pinned_prep: dict[str, Any] = dict(prep) if prep is not None else {}
         pinned_prep["_recheck"] = _recheck_mid_dispatch
         pinned_prep["_is_cancelled"] = token.is_cancelled
 
@@ -819,13 +1027,6 @@ class MySkyController:
             except Exception:
                 expected_ptr = None
 
-            has_verify = self.runtime.has_action_prep_verification(pinned_prep)
-            verify_prep = (
-                (lambda: self.runtime.verify_action_prep(pinned_prep)) if has_verify else None
-            )
-            verify_prep_fast = (
-                (lambda: self.runtime.verify_action_prep_fast(pinned_prep)) if has_verify else None
-            )
             sampled_ptr: list[tuple[int, int] | None] = []
             status, detail = self._sample_live_invariants_sync(
                 fallback_title,
@@ -835,6 +1036,7 @@ class MySkyController:
                 expected_window=bound_window,
                 require_window_id=require_wid,
                 sampled_ptr_out=sampled_ptr,
+                allow_focus_handoff_settle=allow_focus_handoff_settle,
             )
             if status is not _DispatchOutcome.DISPATCHED:
                 return status, None, detail
@@ -959,7 +1161,10 @@ class MySkyController:
                             return await self._cancel_summary(ws, goal, step - 1, token, receipts)
 
                         frame: FrameRecord | None = None
-                        for attempt in range(self._UNSTABLE_FRAME_RETRIES):
+                        settled_step1_focus = False
+                        step1_bound_target: tuple[str, str] | None = None
+                        attempt = 0
+                        while attempt < self._UNSTABLE_FRAME_RETRIES:
                             cand = await self._acquire_step_frame(
                                 step, active_rev, force=(attempt > 0 or force_reobserve)
                             )
@@ -968,8 +1173,52 @@ class MySkyController:
                                     ws, goal, step - 1, token, receipts
                                 )
                             frame_err = self._frame_window_violation(run_guard, cand)
+                            if (
+                                frame_err == "blocked: unable to verify foreground window"
+                                and step == 1
+                                and not settled_step1_focus
+                            ):
+                                handoff = self._step1_handoff_target(cand)
+                                if handoff is not None:
+                                    target_id, target_owner, source_app = handoff
+                                    settled_step1_focus = True
+                                    settle_outcome, settle_err = await asyncio.to_thread(
+                                        self._wait_for_foreground_settle_sync,
+                                        run_guard,
+                                        token,
+                                        expected_target=(target_id, target_owner),
+                                        source_app=source_app,
+                                    )
+                                    if settle_outcome is _DispatchOutcome.CANCELLED:
+                                        return await self._cancel_summary(
+                                            ws, goal, step - 1, token, receipts
+                                        )
+                                    if settle_outcome is _DispatchOutcome.BLOCKED:
+                                        return self._fail(
+                                            goal, step - 1, active_rev, settle_err, receipts
+                                        )
+                                    step1_bound_target = (target_id, target_owner)
+                                    force_reobserve = True
+                                    continue
                             if frame_err is not None:
                                 return self._fail(goal, step - 1, active_rev, frame_err, receipts)
+                            if step1_bound_target is not None:
+                                bound_id, bound_owner = step1_bound_target
+                                pre_owner = cand.pre_window_owner or cand.pre_window_app
+                                post_owner = cand.window_owner or cand.window_app
+                                if (
+                                    cand.pre_window_id != bound_id
+                                    or pre_owner != bound_owner
+                                    or cand.window_id != bound_id
+                                    or post_owner != bound_owner
+                                ):
+                                    return self._fail(
+                                        goal,
+                                        step - 1,
+                                        active_rev,
+                                        "blocked: foreground window changed during screenshot capture",
+                                        receipts,
+                                    )
                             if reobserve_identity is not None:
                                 pre_id = (
                                     cand.pre_window_id,
@@ -988,6 +1237,7 @@ class MySkyController:
                             if cand.window_stable:
                                 frame = cand
                                 break
+                            attempt += 1
                         force_reobserve = False
                         reobserve_identity = None
                         if frame is None:
@@ -1182,6 +1432,7 @@ class MySkyController:
                                 live_title,
                                 token,
                                 expected_window=live_fg if is_mutating else None,
+                                allow_focus_handoff_settle=(verdict.reason == "user_confirmed"),
                             )
                             if outcome is _DispatchOutcome.CANCELLED:
                                 return await self._cancel_summary(

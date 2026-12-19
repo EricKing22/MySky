@@ -1760,7 +1760,7 @@ async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error
             "subprocess",
             SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
         ),
-        patch.dict(sys.modules, {"AppKit": fake_appkit}),
+        patch.dict(sys.modules, {"Quartz": None, "AppKit": fake_appkit}),
     ):
         with pytest.raises(UnicodeEncodeError):
             rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text=chr(0xD800)))
@@ -3308,7 +3308,8 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
                 return SimpleNamespace(returncode=0, stdout=b"")
             if argv[0] == "pbpaste":
                 return SimpleNamespace(returncode=0, stdout=cb_data)
-            pastes.append(cb_data)
+            if any('keystroke "v"' in a for a in argv):
+                pastes.append(cb_data)
             return SimpleNamespace(returncode=0, stdout=b"")
 
         class _MacStagedRt(LocalDesktopRuntime):
@@ -3557,9 +3558,10 @@ async def test_macos_click_cursor_settle_takeover_and_pasteboard_restore_issue4(
                 return SimpleNamespace(returncode=0, stdout=b"")
             if argv[0] == "pbpaste":
                 return SimpleNamespace(returncode=0, stdout=pb.plain_bytes())
-            pasted.append(pb.plain_bytes())
-            if case == "external_after_paste":
-                pb.set_plain(b"external-user-copy")
+            if any('keystroke "v"' in a for a in argv):
+                pasted.append(pb.plain_bytes())
+                if case == "external_after_paste":
+                    pb.set_plain(b"external-user-copy")
             return SimpleNamespace(returncode=0, stdout=b"")
 
         fake_appkit = SimpleNamespace(
@@ -3891,3 +3893,488 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
     ):
         rt_fb.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="staged"))
     assert pb_board == [{"public.utf8-plain-text": b"external", "public.rtf": b"RichNew"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "step1_settle",
+        "step1_protected",
+        "step1_electron_over_protected",
+        "step1_cancel",
+        "step1_empty_unreadable",
+        "step1_timeout",
+        "step1_switch_app",
+        "step1_switch_same_app_window",
+        "step1_after_settle_switch",
+        "step1_mid_read_switch",
+        "step1_empty_during_settle",
+        "step1_source_app_switch",
+        "confirm_settle",
+        "confirm_wrong_app",
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+        "confirm_move_39px_ok",
+    ],
+)
+async def test_issue9_macos_hud_focus_handoff_settle_and_fail_closed(mode: str) -> None:
+    """Issue #9: transient macOS Electron->target focus handoff settles cleanly at Step 1 and confirm."""
+    import time
+
+    from mysky.runtime.base import WindowInfo
+
+    chrome_fg = WindowInfo(
+        title="Chrome Tab",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:42:101",
+        readable=True,
+    )
+    chrome_other_win = WindowInfo(
+        title="Chrome Other",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:42:999",
+        readable=True,
+    )
+    electron_handoff = WindowInfo(
+        title="Chrome Tab",
+        app_name="Electron",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:42:101",
+    )
+    other_source_handoff = WindowInfo(
+        title="Chrome Tab",
+        app_name="Terminal",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:42:101",
+    )
+    electron_over_protected = WindowInfo(
+        title="Vault",
+        app_name="Electron",
+        owner_name="1Password",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:99:201",
+    )
+    mid_read_switch = WindowInfo(
+        title="",
+        app_name="Terminal",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+    )
+    protected_fg = WindowInfo(
+        title="1Password Vault",
+        app_name="1Password",
+        owner_name="1Password",
+        window_id="cgwin:99:201",
+        readable=True,
+    )
+    other_app_fg = WindowInfo(
+        title="Terminal",
+        app_name="Terminal",
+        owner_name="Terminal",
+        window_id="cgwin:77:301",
+        readable=True,
+    )
+
+    state = {
+        "fg_calls": 0,
+        "ptr_calls": 0,
+        "post_ptr_calls": 0,
+        "confirmed": False,
+        "confirm_t0": 0.0,
+    }
+    t0 = time.monotonic()
+    ctrl_box: list[MySkyController] = []
+    confirm_modes = {
+        "confirm_settle",
+        "confirm_wrong_app",
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+        "confirm_move_39px_ok",
+    }
+
+    class _HandoffVirtualRuntime(VirtualDesktopRuntime):
+        def pointer_position(self) -> tuple[int, int]:
+            state["ptr_calls"] += 1
+            base = super().pointer_position() or (100, 80)
+            if not state["confirmed"] or self.buttons[0].clicked_count > 0:
+                return base
+            dt = time.monotonic() - state["confirm_t0"]
+            if mode == "confirm_takeover_return_40px":
+                dx = 40 if dt < 0.05 else 12
+                return (base[0] + dx, base[1])
+            if mode == "confirm_takeover_mid_settle_return":
+                dx = 45 if 0.03 <= dt < 0.08 else 10
+                return (base[0] + dx, base[1])
+            if mode == "confirm_poll_drift_75_125":
+                post_idx = state["post_ptr_calls"]
+                state["post_ptr_calls"] += 1
+                dx = -25 if post_idx == 3 else (25 if post_idx == 4 else 0)
+                return (base[0] + dx, base[1])
+            if mode == "confirm_move_39px_ok":
+                dx = 39 if dt < 0.05 else 12
+                return (base[0] + dx, base[1])
+            return base
+
+        def foreground_window(self) -> WindowInfo:
+            state["fg_calls"] += 1
+            if mode == "step1_empty_unreadable":
+                return WindowInfo(readable=False)
+            if mode == "step1_mid_read_switch":
+                return mid_read_switch if state["fg_calls"] <= 2 else other_app_fg
+            if mode == "step1_electron_over_protected":
+                return electron_over_protected
+            if mode == "step1_timeout":
+                return electron_handoff
+            if mode == "step1_settle":
+                return chrome_fg if (time.monotonic() - t0) >= 0.08 else electron_handoff
+            if mode == "step1_switch_app":
+                return other_app_fg if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_switch_same_app_window":
+                return chrome_other_win if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_source_app_switch":
+                return other_source_handoff if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_after_settle_switch":
+                if state["fg_calls"] <= 2:
+                    return electron_handoff
+                if state["fg_calls"] == 3:
+                    return chrome_fg
+                return other_app_fg
+            if mode == "step1_empty_during_settle":
+                return WindowInfo(readable=False) if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_protected":
+                return protected_fg if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_cancel":
+                if state["fg_calls"] >= 3 and ctrl_box:
+                    ctrl_box[0].cancel()
+                return electron_handoff
+            if mode in confirm_modes:
+                if not state["confirmed"]:
+                    return chrome_fg
+                settle_window = (
+                    0.15
+                    if mode in {"confirm_takeover_mid_settle_return", "confirm_poll_drift_75_125"}
+                    else 0.08
+                )
+                if (time.monotonic() - state["confirm_t0"]) < settle_window:
+                    return electron_handoff
+                return other_app_fg if mode == "confirm_wrong_app" else chrome_fg
+            return chrome_fg
+
+    rt = _HandoffVirtualRuntime()
+    if mode in confirm_modes:
+        actions = [
+            DesktopAction(
+                kind=ActionKind.CLICK,
+                target=NormCoord(500, 500),
+                risk="destructive",
+                reason="Delete item",
+            ),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        cfg = AppSettings(safety=SafetySettings(mode="supervised"))
+    else:
+        actions = [
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+
+    def _on_confirm(_act: DesktopAction, _why: str) -> bool:
+        state["confirmed"] = True
+        state["confirm_t0"] = time.monotonic()
+        return True
+
+    ctrl = MySkyController(rt, cfg, confirm_callback=_on_confirm)
+    ctrl_box.append(ctrl)
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        t_run = time.monotonic()
+        res = await asyncio.wait_for(
+            ctrl.run_goal(f"handoff-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+            timeout=5.0,
+        )
+        elapsed = time.monotonic() - t_run
+    finally:
+        server.should_exit = True
+        await task
+
+    if mode in {"step1_settle", "confirm_settle", "confirm_move_39px_ok"}:
+        assert res.completed is True, res
+        assert rt.buttons[0].clicked_count == 1
+    elif mode in {
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+    }:
+        assert res.completed is False
+        assert "takeover" in res.reason.lower() or "pointer moved" in res.reason.lower()
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {"step1_protected", "step1_electron_over_protected"}:
+        assert res.completed is False and "protected foreground window" in res.reason
+        if mode == "step1_electron_over_protected":
+            assert elapsed < 0.45, f"protected overlay waited {elapsed:.2f}s"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode == "step1_cancel":
+        assert res.completed is False and res.reason == "cancelled"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {"step1_empty_unreadable", "step1_mid_read_switch", "step1_empty_during_settle"}:
+        assert res.completed is False and "unable to verify foreground window" in res.reason
+        assert elapsed < 0.45, f"unreadable foreground took {elapsed:.2f}s"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode == "step1_timeout":
+        assert res.completed is False and "unable to verify foreground window" in res.reason
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {
+        "step1_switch_app",
+        "step1_switch_same_app_window",
+        "step1_source_app_switch",
+        "step1_after_settle_switch",
+        "confirm_wrong_app",
+    }:
+        assert res.completed is False and "foreground window changed" in res.reason
+        assert rt.buttons[0].clicked_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "clean",
+        "cancel_after_select",
+        "protected_after_select",
+        "cancel_after_delete",
+        "protected_after_delete",
+        "osascript_fallback",
+        "osascript_cancel_mid",
+        "osascript_switch_mid",
+        "osascript_protected_mid",
+        "osascript_clipboard_mid",
+    ],
+)
+async def test_issue10_macos_quartz_replace_settle_backspace_ordering_and_rechecks(
+    mode: str,
+) -> None:
+    """Issue #10: macOS replace=True settles Cmd+A, explicitly posts Backspace(51), and rechecks."""
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    sample_text = "中文替换测试OK"
+
+    if mode.startswith("osascript_"):
+        osa_events: list[tuple[float, list[str]]] = []
+        pb_cc = 5
+        pb_data = b"original-user-clip"
+        fg_win = {"title": "Editor", "app": "Editor", "wid": "cgwin:42:501"}
+        fb_ctrl_box: list[MySkyController] = []
+
+        def _fake_run(argv: list[str], **kw: Any) -> Any:
+            nonlocal pb_cc, pb_data
+            if argv[0] == "pbcopy":
+                pb_data = bytes(kw.get("input", b""))
+                pb_cc += 1
+                return SimpleNamespace(returncode=0, stdout=b"")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=pb_data)
+            if argv[0] == "osascript":
+                osa_events.append((time.monotonic(), list(argv)))
+                script_text = " ".join(argv)
+                if 'keystroke "a"' in script_text:
+                    if mode == "osascript_cancel_mid" and fb_ctrl_box:
+                        fb_ctrl_box[0].cancel()
+                    elif mode == "osascript_switch_mid":
+                        fg_win["wid"] = "cgwin:42:702"
+                    elif mode == "osascript_protected_mid":
+                        fg_win["title"] = "1Password"
+                        fg_win["app"] = "1Password"
+                    elif mode == "osascript_clipboard_mid":
+                        pb_data = b"external-copy"
+                        pb_cc += 1
+            return SimpleNamespace(returncode=0, stdout=b"")
+
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_cc)
+            )
+        )
+        screen_fb = VirtualDesktopRuntime()
+
+        class _OsaFallbackDesktop(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen_fb.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(
+                    title=fg_win["title"],
+                    app_name=fg_win["app"],
+                    owner_name=fg_win["app"],
+                    window_id=fg_win["wid"],
+                    readable=True,
+                )
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return screen_fb.pointer_position()
+
+        rt_fb = _OsaFallbackDesktop()
+        rt_fb.system = "darwin"
+        cfg_fb = AppSettings(safety=SafetySettings(mode="autonomous"))
+        ctrl_fb = MySkyController(rt_fb, cfg_fb)
+        fb_ctrl_box.append(ctrl_fb)
+        actions_fb = [
+            DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        s_fb, t_fb, p_fb = await _run_with_server(
+            create_gateway_app(cfg_fb, planner=ScriptedPlanner(actions_fb))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+                patch.object(
+                    desktop_mod,
+                    "subprocess",
+                    SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
+                ),
+            ):
+                res_fb = await asyncio.wait_for(
+                    ctrl_fb.run_goal(
+                        f"osa-{mode}",
+                        gateway_url=f"ws://127.0.0.1:{p_fb}/ws/session",
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            s_fb.should_exit = True
+            await t_fb
+
+        a_calls = [(t, a) for t, a in osa_events if any('keystroke "a"' in x for x in a)]
+        v_calls = [(t, a) for t, a in osa_events if any('keystroke "v"' in x for x in a)]
+        assert len(a_calls) == 1
+        assert all("delay" not in " ".join(a) for _, a in osa_events)
+        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
+        if mode == "osascript_fallback":
+            assert res_fb.completed is True, res_fb
+            assert len(v_calls) == 1
+            assert v_calls[0][0] - a_calls[0][0] >= 0.035
+        else:
+            assert res_fb.completed is False, res_fb
+            assert v_calls == [], f"must abort before Cmd+V in {mode}: {v_calls}"
+            if mode == "osascript_clipboard_mid":
+                assert pb_data == b"external-copy"
+        return
+
+    screen = VirtualDesktopRuntime()
+    events: list[tuple[float, dict[str, Any]]] = []
+    fg_state = {"title": "Chrome Input", "app": "Google Chrome"}
+    ctrl_box: list[MySkyController] = []
+
+    class _QuartzReplaceDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title=fg_state["title"],
+                app_name=fg_state["app"],
+                owner_name=fg_state["app"],
+                window_id="cgwin:42:101",
+                readable=True,
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    def _post(_tap: int, ev: dict[str, Any]) -> None:
+        snap = dict(ev)
+        events.append((time.monotonic(), snap))
+        if not snap["down"]:
+            if snap["kc"] == 0 and snap["flags"] == 0x100000 and "text" not in snap:
+                if mode == "cancel_after_select" and ctrl_box:
+                    ctrl_box[0].cancel()
+                elif mode == "protected_after_select":
+                    fg_state["title"] = "1Password"
+                    fg_state["app"] = "1Password"
+            elif snap["kc"] == 51 and "text" not in snap:
+                if mode == "cancel_after_delete" and ctrl_box:
+                    ctrl_box[0].cancel()
+                elif mode == "protected_after_delete":
+                    fg_state["title"] = "1Password"
+                    fg_state["app"] = "1Password"
+
+    fake_quartz = SimpleNamespace(
+        kCGHIDEventTap=0,
+        kCGEventFlagMaskCommand=0x100000,
+        CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down, "flags": 0x100000},
+        CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+        CGEventKeyboardSetUnicodeString=lambda ev, n, text: ev.update({"text": text, "u16_len": n}),
+        CGEventPost=_post,
+    )
+
+    rt = _QuartzReplaceDesktop()
+    rt.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    ctrl = MySkyController(rt, cfg)
+    ctrl_box.append(ctrl)
+    actions = [
+        DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True),
+        DesktopAction(kind=ActionKind.DONE),
+    ]
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
+            res = await asyncio.wait_for(
+                ctrl.run_goal(f"replace-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=5.0,
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    select_evs = [
+        (t, e) for t, e in events if e["kc"] == 0 and e["flags"] == 0x100000 and "text" not in e
+    ]
+    delete_evs = [(t, e) for t, e in events if e["kc"] == 51 and "text" not in e]
+    char_evs = [(t, e) for t, e in events if "text" in e]
+
+    assert len(select_evs) == 2
+    if mode == "clean":
+        assert res.completed is True, res
+        assert len(delete_evs) == 2
+        assert all(e["flags"] == 0 for _, e in delete_evs)
+        assert delete_evs[0][0] - select_evs[-1][0] >= 0.035
+        assert char_evs[0][0] - delete_evs[-1][0] >= 0.015
+        downs = [e for _, e in char_evs if e["down"]]
+        assert "".join(e["text"] for e in downs) == sample_text
+        assert all(e["flags"] == 0 for _, e in char_evs)
+    elif mode in {"cancel_after_select", "protected_after_select"}:
+        assert res.completed is False
+        assert delete_evs == [], f"must abort before Backspace: {delete_evs}"
+        assert char_evs == [], f"must abort before typing: {char_evs}"
+    elif mode in {"cancel_after_delete", "protected_after_delete"}:
+        assert res.completed is False
+        assert len(delete_evs) == 2
+        assert char_evs == [], f"must abort before typing character 0: {char_evs}"

@@ -143,6 +143,34 @@ export function humanizeNoticeText(raw: string): string {
   if (protectedMatch) {
     return `前台窗口「${protectedMatch[1] || protectedMatch[2] || "受保护应用"}」受保护，已暂停操作。`;
   }
+  if (/^blocked:\s*protected foreground window\b/i.test(text)) {
+    return "当前前台窗口受保护，已暂停操作。";
+  }
+  if (/^blocked:\s*unable to verify foreground window\b/i.test(text)) {
+    return "无法确认当前前台窗口，请先切回目标应用后重试。";
+  }
+  if (/^blocked:\s*foreground window identity unavailable\b/i.test(text)) {
+    return "无法获取前台窗口标识，已暂停本次操作。";
+  }
+  if (/^blocked:\s*foreground title changed\b/i.test(text)) {
+    return "前台窗口标题发生变化，已重新确认界面。";
+  }
+  if (/^blocked:\s*foreground window changed\b/i.test(text)) {
+    return "检测到前台窗口已切换，已暂停本次操作。";
+  }
+  const ptrMoveMatch = text.match(/^blocked:\s*pointer moved\s+(\d+)\s*px\b/i);
+  if (ptrMoveMatch) {
+    return `检测到鼠标移动（${ptrMoveMatch[1]}px），已自动暂停并交还控制权。`;
+  }
+  if (/^blocked:\s*stale pre-dispatch desktop sample\b/i.test(text)) {
+    return "桌面状态采样超时，已暂停本次操作，请重试。";
+  }
+  if (/^blocked:\s*clipboard\b/i.test(text)) {
+    return "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。";
+  }
+  if (/^blocked:\s*(?:display bounds query failed|action preparation failed|macOS\b)/i.test(text)) {
+    return "桌面执行前检查失败，请确认目标窗口和权限后重试。";
+  }
   const riskyKeyMatch = text.match(/^risky hotkey\s+(.+)$/i);
   if (riskyKeyMatch) return `检测到高风险快捷键（${riskyKeyMatch[1].trim()}），需要确认后执行。`;
   if (/^model-flagged destructive\b/i.test(text)) {

@@ -62,6 +62,7 @@ class WindowInfo:
     window_id: str = ""
     readable: bool = True
     owner_name: str = ""
+    handoff_target_id: str = ""
 
 
 def compute_frame_digest(image: Image.Image) -> str:
@@ -280,6 +281,8 @@ class DesktopRuntime(ABC):
             pre_window_app=win_before.app_name,
             pre_window_owner=win_before.owner_name,
             pre_window_id=win_before.window_id,
+            pre_handoff_target_id=win_before.handoff_target_id,
+            handoff_target_id=win_after.handoff_target_id,
         )
 
     def capture_if_changed(
@@ -316,4 +319,6 @@ class DesktopRuntime(ABC):
             pre_window_app=win_before.app_name,
             pre_window_owner=win_before.owner_name,
             pre_window_id=win_before.window_id,
+            pre_handoff_target_id=win_before.handoff_target_id,
+            handoff_target_id=win_after.handoff_target_id,
         )

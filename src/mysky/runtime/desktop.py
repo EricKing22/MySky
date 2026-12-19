@@ -135,6 +135,10 @@ class LocalDesktopRuntime(DesktopRuntime):
 
     _MAX_CLIPBOARD_RESTORE_BYTES = 16 * 1024 * 1024
     _CLIPBOARD_PASTE_SETTLE_S = 0.12
+    _MACOS_REPLACE_SELECT_SETTLE_S = 0.045
+    _MACOS_REPLACE_DELETE_SETTLE_S = 0.025
+    _MACOS_VK_ANSI_A = 0
+    _MACOS_VK_DELETE = 51
 
     def __init__(self, monitor_index: int = 1) -> None:
         self.monitor_index = max(1, monitor_index)
@@ -308,10 +312,17 @@ class LocalDesktopRuntime(DesktopRuntime):
         except Exception:
             return False
 
+    def _sleep_dispatch_settle(self, duration_s: float, *, poll_s: float = 0.01) -> bool:
+        """Sleep up to `duration_s` in cancel-aware slices; returns False immediately if cancelled."""
+        deadline = time.monotonic() + max(0.0, duration_s)
+        while time.monotonic() < deadline:
+            if self._is_dispatch_cancelled():
+                return False
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+        return not self._is_dispatch_cancelled()
+
     def _wait_clipboard_paste_settle(self) -> None:
-        deadline = time.monotonic() + self._CLIPBOARD_PASTE_SETTLE_S
-        while time.monotonic() < deadline and not self._is_dispatch_cancelled():
-            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+        self._sleep_dispatch_settle(self._CLIPBOARD_PASTE_SETTLE_S, poll_s=0.02)
 
     def _write_clipboard(
         self, text: str, *, hold_lease: bool = False
@@ -597,12 +608,22 @@ class LocalDesktopRuntime(DesktopRuntime):
                 owner_name = str(win.get("kCGWindowOwnerName") or "").strip()
                 title = str(win.get("kCGWindowName") or "").strip()
                 if owner_pid != pid or win_num is None:
+                    handoff_wid = (
+                        f"cgwin:{owner_pid}:{win_num}"
+                        if owner_pid is not None
+                        and owner_pid != pid
+                        and win_num is not None
+                        and owner_name
+                        and owner_name != app_name
+                        else ""
+                    )
                     return WindowInfo(
                         title=title,
                         app_name=app_name,
                         owner_name=owner_name,
                         window_id="",
                         readable=False,
+                        handoff_target_id=handoff_wid,
                     )
                 return WindowInfo(
                     title=title,
@@ -929,7 +950,24 @@ class LocalDesktopRuntime(DesktopRuntime):
         raise RuntimeError(f"Unhandled Linux action: {action.kind.value}")
 
     @staticmethod
-    def _macos_move_cursor(quartz: Any, pt: tuple[float, float]) -> None:
+    def _macos_warp_cursor(
+        quartz: Any, pt: tuple[float, float], *, label: str = "macOS cursor"
+    ) -> None:
+        warp = getattr(quartz, "CGWarpMouseCursorPosition", None)
+        if callable(warp):
+            rc = warp(pt)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                raise DispatchAborted("blocked", f"blocked: {label} warp failed (CGError={rc})")
+            assoc = getattr(quartz, "CGAssociateMouseAndMouseCursorPosition", None)
+            if callable(assoc):
+                arc = assoc(True)
+                if isinstance(arc, int) and not isinstance(arc, bool) and arc != 0:
+                    raise DispatchAborted(
+                        "blocked", f"blocked: {label} associate failed (CGError={arc})"
+                    )
+
+    @classmethod
+    def _macos_move_cursor(cls, quartz: Any, pt: tuple[float, float]) -> None:
         """Synchronize macOS WindowServer cursor location and emit MouseMoved for Cocoa tracking."""
         move_ev_type = getattr(quartz, "kCGEventMouseMoved", None)
         if move_ev_type is not None:
@@ -940,20 +978,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 quartz.kCGMouseButtonLeft,
             )
             quartz.CGEventPost(quartz.kCGHIDEventTap, mv)
-        warp = getattr(quartz, "CGWarpMouseCursorPosition", None)
-        if callable(warp):
-            rc = warp(pt)
-            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
-                raise DispatchAborted(
-                    "blocked", f"blocked: macOS cursor warp failed (CGError={rc})"
-                )
-            assoc = getattr(quartz, "CGAssociateMouseAndMouseCursorPosition", None)
-            if callable(assoc):
-                arc = assoc(True)
-                if isinstance(arc, int) and not isinstance(arc, bool) and arc != 0:
-                    raise DispatchAborted(
-                        "blocked", f"blocked: macOS cursor associate failed (CGError={arc})"
-                    )
+        cls._macos_warp_cursor(quartz, pt, label="macOS cursor")
 
     def _dispatch_macos(self, action: DesktopAction) -> str:
         import Quartz
@@ -1016,21 +1041,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
             try:
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
-                warp = getattr(Quartz, "CGWarpMouseCursorPosition", None)
-                if callable(warp):
-                    rc = warp((float(ex), float(ey)))
-                    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
-                        raise DispatchAborted(
-                            "blocked", f"blocked: macOS drag cursor warp failed (CGError={rc})"
-                        )
-                    assoc = getattr(Quartz, "CGAssociateMouseAndMouseCursorPosition", None)
-                    if callable(assoc):
-                        arc = assoc(True)
-                        if isinstance(arc, int) and not isinstance(arc, bool) and arc != 0:
-                            raise DispatchAborted(
-                                "blocked",
-                                f"blocked: macOS drag cursor associate failed (CGError={arc})",
-                            )
+                self._macos_warp_cursor(Quartz, (float(ex), float(ey)), label="macOS drag cursor")
             finally:
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
             return f"macos drag ({sx},{sy})->({ex},{ey})"
@@ -1059,12 +1070,23 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if self._is_dispatch_cancelled():
                     raise DispatchAborted("cancelled", "cancelled")
                 if action.replace:
-                    sel_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+                    sel_down = Quartz.CGEventCreateKeyboardEvent(None, self._MACOS_VK_ANSI_A, True)
                     Quartz.CGEventSetFlags(sel_down, Quartz.kCGEventFlagMaskCommand)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, sel_down)
-                    sel_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+                    sel_up = Quartz.CGEventCreateKeyboardEvent(None, self._MACOS_VK_ANSI_A, False)
                     Quartz.CGEventSetFlags(sel_up, Quartz.kCGEventFlagMaskCommand)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, sel_up)
+                    if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
+                        raise DispatchAborted("cancelled", "cancelled")
+                    self._recheck_before_input(None)
+                    del_down = Quartz.CGEventCreateKeyboardEvent(None, self._MACOS_VK_DELETE, True)
+                    Quartz.CGEventSetFlags(del_down, 0)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, del_down)
+                    del_up = Quartz.CGEventCreateKeyboardEvent(None, self._MACOS_VK_DELETE, False)
+                    Quartz.CGEventSetFlags(del_up, 0)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, del_up)
+                    if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
+                        raise DispatchAborted("cancelled", "cancelled")
                     self._recheck_before_input(None)
                 for idx, ch in enumerate(action.text):
                     if idx > 0:
@@ -1101,22 +1123,31 @@ class LocalDesktopRuntime(DesktopRuntime):
                             "osascript",
                             "-e",
                             'tell application "System Events" to keystroke "a" using command down',
-                            "-e",
-                            'tell application "System Events" to keystroke "v" using command down',
                         ],
                         check=True,
                         timeout=5,
                     )
-                else:
-                    subprocess.run(
-                        [
-                            "osascript",
-                            "-e",
-                            'tell application "System Events" to keystroke "v" using command down',
-                        ],
-                        check=True,
-                        timeout=5,
-                    )
+                    if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
+                        raise DispatchAborted("cancelled", "cancelled")
+                    self._recheck_before_input(None)
+                    if prep.get("clipboard_prepared"):
+                        self.verify_action_prep_fast(prep)
+                    else:
+                        if self._is_dispatch_cancelled():
+                            raise DispatchAborted("cancelled", "cancelled")
+                        if self._macos_pasteboard_change_count() != direct_pb_count:
+                            raise DispatchAborted(
+                                "blocked", "blocked: clipboard changed before paste"
+                            )
+                subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to keystroke "v" using command down',
+                    ],
+                    check=True,
+                    timeout=5,
+                )
                 if prep.get("clipboard_prepared"):
                     prep["_clipboard_pasted"] = True
                 else:

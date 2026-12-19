@@ -490,6 +490,10 @@ export class MySkyHudClient {
     }
   }
 
+  isConnected(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
   startGoal(goal: string, clientReqId?: string): boolean {
     const clean = goal.trim();
     if (!clean) return false;

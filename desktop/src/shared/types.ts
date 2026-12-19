@@ -100,7 +100,7 @@ export interface MySkyDesktopBridge {
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
-  releaseFocus: (opts?: { force?: boolean; ifCollapsed?: boolean; epoch?: number }) => void;
+  releaseFocus: (opts?: { ifCollapsed?: boolean; epoch?: number }) => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
   onToggleRecording: (cb: () => void) => () => void;

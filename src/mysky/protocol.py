@@ -504,3 +504,5 @@ class FrameRecord:
     pre_window_app: str = ""
     pre_window_owner: str = ""
     pre_window_id: str = ""
+    pre_handoff_target_id: str = ""
+    handoff_target_id: str = ""

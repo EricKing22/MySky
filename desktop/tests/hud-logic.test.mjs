@@ -63,6 +63,38 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     humanizeNoticeText("type_text (replace 5 chars): 'hello'"),
     "替换输入（5 字符）：'hello'",
   );
+  assert.equal(
+    humanizeNoticeText("blocked: unable to verify foreground window"),
+    "无法确认当前前台窗口，请先切回目标应用后重试。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: protected foreground window"),
+    "当前前台窗口受保护，已暂停操作。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: foreground window changed during pre-dispatch check"),
+    "检测到前台窗口已切换，已暂停本次操作。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: pointer moved 45px during pre-dispatch check"),
+    "检测到鼠标移动（45px），已自动暂停并交还控制权。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: stale pre-dispatch desktop sample (280ms)"),
+    "桌面状态采样超时，已暂停本次操作，请重试。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: clipboard changed before paste"),
+    "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: clipboard modified by overlapping task"),
+    "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: clipboard ownership unverified"),
+    "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。",
+  );
 });
 
 test("UI auth helpers use headers and Sec-WebSocket-Protocol tickets without query tokens", () => {
@@ -273,11 +305,11 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   handlers["hud:focus"](ev, { epoch: 2 });
   trace.length = 0;
   // Stale epoch or ifCollapsed while expanded must not clobber active HUD focus.
-  handlers["hud:release-focus"](ev, { force: true, epoch: 1 });
+  handlers["hud:release-focus"](ev, { epoch: 1 });
   handlers["hud:release-focus"](ev, { ifCollapsed: true, epoch: 2 });
   assert.deepEqual(trace, []);
-  // Immediate force release with current/newer epoch yields macOS app focus cleanly.
-  handlers["hud:release-focus"](ev, { force: true, epoch: 3 });
+  // Immediate release with current/newer epoch yields macOS app focus cleanly.
+  handlers["hud:release-focus"](ev, { epoch: 3 });
   assert.deepEqual(trace, [
     ["hud.blur"],
     ["hud.setFocusable", false],

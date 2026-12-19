@@ -335,7 +335,7 @@ export function HudApp() {
       expandedRef.current = false;
       setExpanded(false);
       if (releaseDelayMs <= 0) {
-        window.myskyDesktop?.releaseFocus({ force: true, epoch });
+        window.myskyDesktop?.releaseFocus({ epoch });
       } else {
         releaseFocusTimerRef.current = window.setTimeout(() => {
           releaseFocusTimerRef.current = null;
@@ -609,14 +609,27 @@ export function HudApp() {
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
       if (isManualText) clearToast();
+      if (!clientRef.current.isConnected()) {
+        expandHud();
+        setDispatchError("连接已断开，指令未发送。");
+        return;
+      }
+      // Yield macOS HUD focus synchronously before starting the task so Step 1 sees the
+      // underlying target application instead of our floating Electron window.
+      if (isManualText || expandedRef.current) {
+        collapseHud(0);
+      }
       const reqId = isManualText
         ? `${clientInstanceIdRef.current}-${++nextReqSeqRef.current}`
         : undefined;
       const sent = clientRef.current.startGoal(text, reqId);
       if (!sent) {
-        expandHud();
+        expandHud({ focus: true });
         setDispatchError("连接已断开，指令未发送。");
         return;
+      }
+      if (isManualText) {
+        setInput("");
       }
       if (isManualText && reqId) {
         const baseRunId =
@@ -624,8 +637,6 @@ export function HudApp() {
           (typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : 0);
         pendingStartRef.current = { reqId, baseRunId };
         setHasPendingStart(true);
-        setInput("");
-        collapseHud();
       }
     },
     [clearToast, collapseHud, expandHud, stopSpeech],
