@@ -17,14 +17,22 @@ const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
 const RENDERER_DIST = path.join(DESKTOP_ROOT, "dist");
 const PRELOAD_ENTRY = path.join(__dirname, "preload.cjs");
-const DATA_DIR = path.join(PROJECT_ROOT, ".electron-data");
+const ENV_DATA_DIR = String(process.env.MYSKY_ELECTRON_DATA || "").trim();
+const DATA_DIR = ENV_DATA_DIR
+  ? path.resolve(ENV_DATA_DIR)
+  : path.join(PROJECT_ROOT, ".electron-data");
 
 const MARGIN_EDGE = 20;
 const CAPSULE_W = 148;
 const CAPSULE_H = 52;
 const UI_TOKEN_HEADER = "x-mysky-ui-token";
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch (err) {
+  const detail = err instanceof Error ? err.message : String(err);
+  throw new Error(`Failed to prepare Electron data directory '${DATA_DIR}': ${detail}`);
+}
 app.setPath("userData", DATA_DIR);
 app.setPath("sessionData", DATA_DIR);
 
@@ -38,6 +46,8 @@ const shell = {
   runtimeKind: "desktop",
   pinned: true,
   expanded: false,
+  stoleAppFocus: false,
+  clientFocusEpoch: 0,
   anchorRight: 0,
   anchorBottom: 0,
   shuttingDown: false,
@@ -432,6 +442,33 @@ function registerEmergencyShortcut() {
   }
 }
 
+function releaseHudFocus() {
+  if (!shell.hud || shell.hud.isDestroyed()) return;
+  const wasFocused = Boolean(
+    shell.stoleAppFocus ||
+      (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()),
+  );
+  if (typeof shell.hud.blur === "function") shell.hud.blur();
+  if (!shell.expanded) {
+    if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(false);
+    if (process.platform === "darwin" && wasFocused) {
+      shell.stoleAppFocus = false;
+      const settingsVisible = Boolean(
+        shell.settings &&
+          !shell.settings.isDestroyed() &&
+          typeof shell.settings.isVisible === "function" &&
+          shell.settings.isVisible(),
+      );
+      if (!settingsVisible && typeof app.hide === "function") {
+        app.hide();
+        if (typeof shell.hud.showInactive === "function") {
+          shell.hud.showInactive();
+        }
+      }
+    }
+  }
+}
+
 function registerIpcEndpoints() {
   ipcMain.handle("shell:get-config", (event) => {
     if (!isAnyShellWindow(event)) {
@@ -457,8 +494,7 @@ function registerIpcEndpoints() {
     }
     placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
     if (!shell.expanded) {
-      shell.hud.blur();
-      shell.hud.setFocusable(false);
+      releaseHudFocus();
     }
     event.returnValue = true;
   });
@@ -484,19 +520,40 @@ function registerIpcEndpoints() {
     shell.anchorBottom = nextY + bounds.height;
   });
 
-  ipcMain.on("hud:focus", (event) => {
+  ipcMain.on("hud:focus", (event, opts) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
+    if (opts && typeof opts === "object" && typeof opts.epoch === "number") {
+      shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, opts.epoch);
+    }
+    shell.expanded = true;
     shell.hud.setFocusable(true);
+    if (process.platform === "darwin" && typeof app.focus === "function") {
+      app.focus({ steal: true });
+      shell.stoleAppFocus = true;
+    }
     shell.hud.show();
     shell.hud.focus();
+    if (shell.hud.webContents && typeof shell.hud.webContents.focus === "function") {
+      shell.hud.webContents.focus();
+    }
   });
 
-  ipcMain.on("hud:release-focus", (event) => {
+  ipcMain.on("hud:release-focus", (event, opts) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
-    shell.hud.blur();
-    if (!shell.expanded) {
-      shell.hud.setFocusable(false);
+    const isStaleEpoch = Boolean(
+      opts &&
+        typeof opts === "object" &&
+        typeof opts.epoch === "number" &&
+        opts.epoch < (shell.clientFocusEpoch || 0),
+    );
+    const blockedByExpanded = Boolean(
+      opts && typeof opts === "object" && opts.ifCollapsed && shell.expanded,
+    );
+    if (isStaleEpoch || blockedByExpanded) {
+      return;
     }
+    shell.expanded = false;
+    releaseHudFocus();
   });
 
   ipcMain.on("hud:show-menu", (event, state) => {

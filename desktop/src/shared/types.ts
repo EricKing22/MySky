@@ -18,6 +18,9 @@ export interface HudStatus {
   gateway_url: string;
   work_mode: WorkMode;
   confirmation: ConfirmRequest | null;
+  run_id?: number;
+  status_seq?: number;
+  client_req_id?: string | null;
 }
 
 export interface UiSettings {
@@ -97,8 +100,8 @@ export interface MySkyDesktopBridge {
   setHudLayout: (layout: HudLayout) => boolean;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
-  focusHud: () => void;
-  releaseFocus: () => void;
+  focusHud: (opts?: { epoch?: number }) => void;
+  releaseFocus: (opts?: { force?: boolean; ifCollapsed?: boolean; epoch?: number }) => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
   onToggleRecording: (cb: () => void) => () => void;

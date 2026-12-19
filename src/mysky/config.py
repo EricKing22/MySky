@@ -45,7 +45,10 @@ def parse_gateway_url(raw_url: str) -> tuple[bool, str, int, str]:
     cleaned = (raw_url or "").strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         raise ValueError("Gateway URL must be a non-empty URL without whitespace or control chars")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError("Gateway URL is malformed") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme not in {"ws", "wss", "http", "https"}:
         raise ValueError(f"Unsupported gateway URL scheme: {scheme!r}")

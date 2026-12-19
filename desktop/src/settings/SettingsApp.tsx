@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { buildUiAuthHeaders, resolveBrowserDaemonConfig } from "../shared/client";
+import { humanizeProbeError } from "../shared/copy";
 import type {
   GatewayProbeResult,
   SafetyMode,
@@ -378,14 +379,20 @@ function SettingsEditor({
           gateway_auth_token: explicitToken,
         }),
       });
-      const result = (await res.json()) as GatewayProbeResult;
-      if (!res.ok || !result.ok) throw new Error(result.error || "连接失败，请检查服务状态。");
+      const result = (await res.json()) as GatewayProbeResult & { detail?: string };
+      if (!res.ok || !result.ok) {
+        const rawErr = result.error || result.detail || `HTTP ${res.status}`;
+        throw new Error(humanizeProbeError(rawErr));
+      }
       setProbeMsg({
         ok: true,
         text: `连接正常 · ${result.latency_ms ?? 0} ms${result.model ? ` · ${result.model}` : ""}`,
       });
     } catch (err) {
-      setProbeMsg({ ok: false, text: err instanceof Error ? err.message : "连接失败。" });
+      setProbeMsg({
+        ok: false,
+        text: humanizeProbeError(err instanceof Error ? err.message : "连接失败。"),
+      });
     } finally {
       setBusy(null);
     }

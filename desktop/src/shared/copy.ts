@@ -187,3 +187,57 @@ export function humanizeNoticeText(raw: string): string {
   if (/^wait\b/i.test(text)) return "等待界面稳定";
   return text;
 }
+
+/**
+ * Translate backend gateway-probe error strings into concise Chinese UI messages.
+ */
+export function humanizeProbeError(raw: string): string {
+  const text = (raw || "").trim();
+  if (!text) return "连接失败，请检查服务状态。";
+  if (/^gateway connection refused or unreachable$/i.test(text)) {
+    return "无法连接到网关服务，请确认网关已启动且地址正确。";
+  }
+  if (/^gateway probe timed out$/i.test(text)) {
+    return "网关探测超时，请检查服务状态或网络连接。";
+  }
+  if (/^invalid_health_payload$/i.test(text)) {
+    return "网关健康检查响应格式无效，请确认地址指向 MySky 网关。";
+  }
+  if (/^failed to fetch$/i.test(text) || /networkerror/i.test(text)) {
+    return "无法连接本地控制服务或网关，请检查服务是否已启动。";
+  }
+  if (/^unsupported gateway url scheme\b/i.test(text)) {
+    return "网关地址协议不受支持，仅支持 ws://、wss://、http:// 或 https://。";
+  }
+  if (/^gateway url must include a hostname$/i.test(text)) {
+    return "网关地址缺少主机名，请填写完整地址。";
+  }
+  if (/^gateway url (?:contains an invalid port|port out of range)$/i.test(text)) {
+    return "网关地址端口号无效（范围 1–65535）。";
+  }
+  if (/^gateway url must be a non-empty url/i.test(text)) {
+    return "网关地址不能为空，且不能包含空格或控制字符。";
+  }
+  if (/^gateway url is malformed$/i.test(text) || /^invalid ipv6 url$/i.test(text)) {
+    return "网关地址格式无效，请检查协议、IPv6 方括号及端口写法。";
+  }
+  if (/^gateway url (?:query )?must not contain/i.test(text)) {
+    return "网关地址中不允许包含账号密码或凭据参数，请在下方令牌栏单独填写。";
+  }
+  if (/^gateway_url is required when supplying gateway_auth_token$/i.test(text)) {
+    return "填写鉴权令牌时必须同时提供网关地址。";
+  }
+  const httpErr = text.match(/^gateway HTTP error \(([^)]+)\)$/i);
+  if (httpErr) {
+    return `网关请求异常（${httpErr[1].trim()}），请检查服务配置。`;
+  }
+  const httpStatus = text.match(/^(?:gateway returned\s+)?HTTP\s+(\d+)$/i);
+  if (httpStatus) {
+    return `网关返回 HTTP ${httpStatus[1]}，请检查地址与鉴权配置。`;
+  }
+  const probeFailed = text.match(/^probe failed \(([^)]+)\)$/i);
+  if (probeFailed) {
+    return `连接探测失败（${probeFailed[1].trim()}），请检查网关地址。`;
+  }
+  return text;
+}
