@@ -1760,7 +1760,7 @@ async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error
             "subprocess",
             SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
         ),
-        patch.dict(sys.modules, {"AppKit": fake_appkit}),
+        patch.dict(sys.modules, {"Quartz": None, "AppKit": fake_appkit}),
     ):
         with pytest.raises(UnicodeEncodeError):
             rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text=chr(0xD800)))
@@ -3308,7 +3308,8 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
                 return SimpleNamespace(returncode=0, stdout=b"")
             if argv[0] == "pbpaste":
                 return SimpleNamespace(returncode=0, stdout=cb_data)
-            pastes.append(cb_data)
+            if any('keystroke "v"' in a for a in argv):
+                pastes.append(cb_data)
             return SimpleNamespace(returncode=0, stdout=b"")
 
         class _MacStagedRt(LocalDesktopRuntime):
@@ -3557,9 +3558,10 @@ async def test_macos_click_cursor_settle_takeover_and_pasteboard_restore_issue4(
                 return SimpleNamespace(returncode=0, stdout=b"")
             if argv[0] == "pbpaste":
                 return SimpleNamespace(returncode=0, stdout=pb.plain_bytes())
-            pasted.append(pb.plain_bytes())
-            if case == "external_after_paste":
-                pb.set_plain(b"external-user-copy")
+            if any('keystroke "v"' in a for a in argv):
+                pasted.append(pb.plain_bytes())
+                if case == "external_after_paste":
+                    pb.set_plain(b"external-user-copy")
             return SimpleNamespace(returncode=0, stdout=b"")
 
         fake_appkit = SimpleNamespace(
@@ -4144,3 +4146,235 @@ async def test_issue9_macos_hud_focus_handoff_settle_and_fail_closed(mode: str) 
     }:
         assert res.completed is False and "foreground window changed" in res.reason
         assert rt.buttons[0].clicked_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "clean",
+        "cancel_after_select",
+        "protected_after_select",
+        "cancel_after_delete",
+        "protected_after_delete",
+        "osascript_fallback",
+        "osascript_cancel_mid",
+        "osascript_switch_mid",
+        "osascript_protected_mid",
+        "osascript_clipboard_mid",
+    ],
+)
+async def test_issue10_macos_quartz_replace_settle_backspace_ordering_and_rechecks(
+    mode: str,
+) -> None:
+    """Issue #10: macOS replace=True settles Cmd+A, explicitly posts Backspace(51), and rechecks."""
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    sample_text = "中文替换测试OK"
+
+    if mode.startswith("osascript_"):
+        osa_events: list[tuple[float, list[str]]] = []
+        pb_cc = 5
+        pb_data = b"original-user-clip"
+        fg_win = {"title": "Editor", "app": "Editor", "wid": "cgwin:42:501"}
+        fb_ctrl_box: list[MySkyController] = []
+
+        def _fake_run(argv: list[str], **kw: Any) -> Any:
+            nonlocal pb_cc, pb_data
+            if argv[0] == "pbcopy":
+                pb_data = bytes(kw.get("input", b""))
+                pb_cc += 1
+                return SimpleNamespace(returncode=0, stdout=b"")
+            if argv[0] == "pbpaste":
+                return SimpleNamespace(returncode=0, stdout=pb_data)
+            if argv[0] == "osascript":
+                osa_events.append((time.monotonic(), list(argv)))
+                script_text = " ".join(argv)
+                if 'keystroke "a"' in script_text:
+                    if mode == "osascript_cancel_mid" and fb_ctrl_box:
+                        fb_ctrl_box[0].cancel()
+                    elif mode == "osascript_switch_mid":
+                        fg_win["wid"] = "cgwin:42:702"
+                    elif mode == "osascript_protected_mid":
+                        fg_win["title"] = "1Password"
+                        fg_win["app"] = "1Password"
+                    elif mode == "osascript_clipboard_mid":
+                        pb_data = b"external-copy"
+                        pb_cc += 1
+            return SimpleNamespace(returncode=0, stdout=b"")
+
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_cc)
+            )
+        )
+        screen_fb = VirtualDesktopRuntime()
+
+        class _OsaFallbackDesktop(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen_fb.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(
+                    title=fg_win["title"],
+                    app_name=fg_win["app"],
+                    owner_name=fg_win["app"],
+                    window_id=fg_win["wid"],
+                    readable=True,
+                )
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return screen_fb.pointer_position()
+
+        rt_fb = _OsaFallbackDesktop()
+        rt_fb.system = "darwin"
+        cfg_fb = AppSettings(safety=SafetySettings(mode="autonomous"))
+        ctrl_fb = MySkyController(rt_fb, cfg_fb)
+        fb_ctrl_box.append(ctrl_fb)
+        actions_fb = [
+            DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        s_fb, t_fb, p_fb = await _run_with_server(
+            create_gateway_app(cfg_fb, planner=ScriptedPlanner(actions_fb))
+        )
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+                patch.object(
+                    desktop_mod,
+                    "subprocess",
+                    SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
+                ),
+            ):
+                res_fb = await asyncio.wait_for(
+                    ctrl_fb.run_goal(
+                        f"osa-{mode}",
+                        gateway_url=f"ws://127.0.0.1:{p_fb}/ws/session",
+                    ),
+                    timeout=5.0,
+                )
+        finally:
+            s_fb.should_exit = True
+            await t_fb
+
+        a_calls = [(t, a) for t, a in osa_events if any('keystroke "a"' in x for x in a)]
+        v_calls = [(t, a) for t, a in osa_events if any('keystroke "v"' in x for x in a)]
+        assert len(a_calls) == 1
+        assert all("delay" not in " ".join(a) for _, a in osa_events)
+        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
+        if mode == "osascript_fallback":
+            assert res_fb.completed is True, res_fb
+            assert len(v_calls) == 1
+            assert v_calls[0][0] - a_calls[0][0] >= 0.035
+        else:
+            assert res_fb.completed is False, res_fb
+            assert v_calls == [], f"must abort before Cmd+V in {mode}: {v_calls}"
+            if mode == "osascript_clipboard_mid":
+                assert pb_data == b"external-copy"
+        return
+
+    screen = VirtualDesktopRuntime()
+    events: list[tuple[float, dict[str, Any]]] = []
+    fg_state = {"title": "Chrome Input", "app": "Google Chrome"}
+    ctrl_box: list[MySkyController] = []
+
+    class _QuartzReplaceDesktop(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title=fg_state["title"],
+                app_name=fg_state["app"],
+                owner_name=fg_state["app"],
+                window_id="cgwin:42:101",
+                readable=True,
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return screen.pointer_position()
+
+    def _post(_tap: int, ev: dict[str, Any]) -> None:
+        snap = dict(ev)
+        events.append((time.monotonic(), snap))
+        if not snap["down"]:
+            if snap["kc"] == 0 and snap["flags"] == 0x100000 and "text" not in snap:
+                if mode == "cancel_after_select" and ctrl_box:
+                    ctrl_box[0].cancel()
+                elif mode == "protected_after_select":
+                    fg_state["title"] = "1Password"
+                    fg_state["app"] = "1Password"
+            elif snap["kc"] == 51 and "text" not in snap:
+                if mode == "cancel_after_delete" and ctrl_box:
+                    ctrl_box[0].cancel()
+                elif mode == "protected_after_delete":
+                    fg_state["title"] = "1Password"
+                    fg_state["app"] = "1Password"
+
+    fake_quartz = SimpleNamespace(
+        kCGHIDEventTap=0,
+        kCGEventFlagMaskCommand=0x100000,
+        CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down, "flags": 0x100000},
+        CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+        CGEventKeyboardSetUnicodeString=lambda ev, n, text: ev.update({"text": text, "u16_len": n}),
+        CGEventPost=_post,
+    )
+
+    rt = _QuartzReplaceDesktop()
+    rt.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    ctrl = MySkyController(rt, cfg)
+    ctrl_box.append(ctrl)
+    actions = [
+        DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True),
+        DesktopAction(kind=ActionKind.DONE),
+    ]
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
+            res = await asyncio.wait_for(
+                ctrl.run_goal(f"replace-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=5.0,
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    select_evs = [
+        (t, e) for t, e in events if e["kc"] == 0 and e["flags"] == 0x100000 and "text" not in e
+    ]
+    delete_evs = [(t, e) for t, e in events if e["kc"] == 51 and "text" not in e]
+    char_evs = [(t, e) for t, e in events if "text" in e]
+
+    assert len(select_evs) == 2
+    if mode == "clean":
+        assert res.completed is True, res
+        assert len(delete_evs) == 2
+        assert all(e["flags"] == 0 for _, e in delete_evs)
+        assert delete_evs[0][0] - select_evs[-1][0] >= 0.035
+        assert char_evs[0][0] - delete_evs[-1][0] >= 0.015
+        downs = [e for _, e in char_evs if e["down"]]
+        assert "".join(e["text"] for e in downs) == sample_text
+        assert all(e["flags"] == 0 for _, e in char_evs)
+    elif mode in {"cancel_after_select", "protected_after_select"}:
+        assert res.completed is False
+        assert delete_evs == [], f"must abort before Backspace: {delete_evs}"
+        assert char_evs == [], f"must abort before typing: {char_evs}"
+    elif mode in {"cancel_after_delete", "protected_after_delete"}:
+        assert res.completed is False
+        assert len(delete_evs) == 2
+        assert char_evs == [], f"must abort before typing character 0: {char_evs}"

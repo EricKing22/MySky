@@ -273,10 +273,10 @@ def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     assert rec_mac.ok and "replace" in rec_mac.detail
     assert mac_cmds[0] == ["pbcopy"]
     assert mac_cmds[1] == ["pbpaste"]
-    assert len(mac_cmds) == 3
+    assert len(mac_cmds) == 4
     assert 'keystroke "a" using command down' in " ".join(mac_cmds[2])
-    assert 'keystroke "v" using command down' in " ".join(mac_cmds[2])
-    assert "key code 51" not in " ".join(mac_cmds[2])
+    assert 'keystroke "v" using command down' in " ".join(mac_cmds[3])
+    assert "key code 51" not in " ".join(mac_cmds[2] + mac_cmds[3])
 
     # 4. Clipboard failure on macOS (or missing AppKit/Quartz Unicode) executes ZERO selection/paste commands.
     fail_cmds: list[list[str]] = []
