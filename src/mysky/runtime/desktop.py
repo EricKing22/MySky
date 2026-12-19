@@ -597,12 +597,22 @@ class LocalDesktopRuntime(DesktopRuntime):
                 owner_name = str(win.get("kCGWindowOwnerName") or "").strip()
                 title = str(win.get("kCGWindowName") or "").strip()
                 if owner_pid != pid or win_num is None:
+                    handoff_wid = (
+                        f"cgwin:{owner_pid}:{win_num}"
+                        if owner_pid is not None
+                        and owner_pid != pid
+                        and win_num is not None
+                        and owner_name
+                        and owner_name != app_name
+                        else ""
+                    )
                     return WindowInfo(
                         title=title,
                         app_name=app_name,
                         owner_name=owner_name,
                         window_id="",
                         readable=False,
+                        handoff_target_id=handoff_wid,
                     )
                 return WindowInfo(
                     title=title,

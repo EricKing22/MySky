@@ -3891,3 +3891,256 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
     ):
         rt_fb.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="staged"))
     assert pb_board == [{"public.utf8-plain-text": b"external", "public.rtf": b"RichNew"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "step1_settle",
+        "step1_protected",
+        "step1_electron_over_protected",
+        "step1_cancel",
+        "step1_empty_unreadable",
+        "step1_timeout",
+        "step1_switch_app",
+        "step1_switch_same_app_window",
+        "step1_after_settle_switch",
+        "step1_mid_read_switch",
+        "step1_empty_during_settle",
+        "step1_source_app_switch",
+        "confirm_settle",
+        "confirm_wrong_app",
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+        "confirm_move_39px_ok",
+    ],
+)
+async def test_issue9_macos_hud_focus_handoff_settle_and_fail_closed(mode: str) -> None:
+    """Issue #9: transient macOS Electron->target focus handoff settles cleanly at Step 1 and confirm."""
+    import time
+
+    from mysky.runtime.base import WindowInfo
+
+    chrome_fg = WindowInfo(
+        title="Chrome Tab",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:42:101",
+        readable=True,
+    )
+    chrome_other_win = WindowInfo(
+        title="Chrome Other",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:42:999",
+        readable=True,
+    )
+    electron_handoff = WindowInfo(
+        title="Chrome Tab",
+        app_name="Electron",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:42:101",
+    )
+    other_source_handoff = WindowInfo(
+        title="Chrome Tab",
+        app_name="Terminal",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:42:101",
+    )
+    electron_over_protected = WindowInfo(
+        title="Vault",
+        app_name="Electron",
+        owner_name="1Password",
+        window_id="",
+        readable=False,
+        handoff_target_id="cgwin:99:201",
+    )
+    mid_read_switch = WindowInfo(
+        title="",
+        app_name="Terminal",
+        owner_name="Google Chrome",
+        window_id="",
+        readable=False,
+    )
+    protected_fg = WindowInfo(
+        title="1Password Vault",
+        app_name="1Password",
+        owner_name="1Password",
+        window_id="cgwin:99:201",
+        readable=True,
+    )
+    other_app_fg = WindowInfo(
+        title="Terminal",
+        app_name="Terminal",
+        owner_name="Terminal",
+        window_id="cgwin:77:301",
+        readable=True,
+    )
+
+    state = {
+        "fg_calls": 0,
+        "ptr_calls": 0,
+        "post_ptr_calls": 0,
+        "confirmed": False,
+        "confirm_t0": 0.0,
+    }
+    t0 = time.monotonic()
+    ctrl_box: list[MySkyController] = []
+    confirm_modes = {
+        "confirm_settle",
+        "confirm_wrong_app",
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+        "confirm_move_39px_ok",
+    }
+
+    class _HandoffVirtualRuntime(VirtualDesktopRuntime):
+        def pointer_position(self) -> tuple[int, int]:
+            state["ptr_calls"] += 1
+            base = super().pointer_position() or (100, 80)
+            if not state["confirmed"] or self.buttons[0].clicked_count > 0:
+                return base
+            dt = time.monotonic() - state["confirm_t0"]
+            if mode == "confirm_takeover_return_40px":
+                dx = 40 if dt < 0.05 else 12
+                return (base[0] + dx, base[1])
+            if mode == "confirm_takeover_mid_settle_return":
+                dx = 45 if 0.03 <= dt < 0.08 else 10
+                return (base[0] + dx, base[1])
+            if mode == "confirm_poll_drift_75_125":
+                post_idx = state["post_ptr_calls"]
+                state["post_ptr_calls"] += 1
+                dx = -25 if post_idx == 3 else (25 if post_idx == 4 else 0)
+                return (base[0] + dx, base[1])
+            if mode == "confirm_move_39px_ok":
+                dx = 39 if dt < 0.05 else 12
+                return (base[0] + dx, base[1])
+            return base
+
+        def foreground_window(self) -> WindowInfo:
+            state["fg_calls"] += 1
+            if mode == "step1_empty_unreadable":
+                return WindowInfo(readable=False)
+            if mode == "step1_mid_read_switch":
+                return mid_read_switch if state["fg_calls"] <= 2 else other_app_fg
+            if mode == "step1_electron_over_protected":
+                return electron_over_protected
+            if mode == "step1_timeout":
+                return electron_handoff
+            if mode == "step1_settle":
+                return chrome_fg if (time.monotonic() - t0) >= 0.08 else electron_handoff
+            if mode == "step1_switch_app":
+                return other_app_fg if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_switch_same_app_window":
+                return chrome_other_win if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_source_app_switch":
+                return other_source_handoff if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_after_settle_switch":
+                if state["fg_calls"] <= 2:
+                    return electron_handoff
+                if state["fg_calls"] == 3:
+                    return chrome_fg
+                return other_app_fg
+            if mode == "step1_empty_during_settle":
+                return WindowInfo(readable=False) if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_protected":
+                return protected_fg if state["fg_calls"] >= 3 else electron_handoff
+            if mode == "step1_cancel":
+                if state["fg_calls"] >= 3 and ctrl_box:
+                    ctrl_box[0].cancel()
+                return electron_handoff
+            if mode in confirm_modes:
+                if not state["confirmed"]:
+                    return chrome_fg
+                settle_window = (
+                    0.15
+                    if mode in {"confirm_takeover_mid_settle_return", "confirm_poll_drift_75_125"}
+                    else 0.08
+                )
+                if (time.monotonic() - state["confirm_t0"]) < settle_window:
+                    return electron_handoff
+                return other_app_fg if mode == "confirm_wrong_app" else chrome_fg
+            return chrome_fg
+
+    rt = _HandoffVirtualRuntime()
+    if mode in confirm_modes:
+        actions = [
+            DesktopAction(
+                kind=ActionKind.CLICK,
+                target=NormCoord(500, 500),
+                risk="destructive",
+                reason="Delete item",
+            ),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        cfg = AppSettings(safety=SafetySettings(mode="supervised"))
+    else:
+        actions = [
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+            DesktopAction(kind=ActionKind.DONE),
+        ]
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+
+    def _on_confirm(_act: DesktopAction, _why: str) -> bool:
+        state["confirmed"] = True
+        state["confirm_t0"] = time.monotonic()
+        return True
+
+    ctrl = MySkyController(rt, cfg, confirm_callback=_on_confirm)
+    ctrl_box.append(ctrl)
+    server, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        t_run = time.monotonic()
+        res = await asyncio.wait_for(
+            ctrl.run_goal(f"handoff-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+            timeout=5.0,
+        )
+        elapsed = time.monotonic() - t_run
+    finally:
+        server.should_exit = True
+        await task
+
+    if mode in {"step1_settle", "confirm_settle", "confirm_move_39px_ok"}:
+        assert res.completed is True, res
+        assert rt.buttons[0].clicked_count == 1
+    elif mode in {
+        "confirm_takeover_return_40px",
+        "confirm_takeover_mid_settle_return",
+        "confirm_poll_drift_75_125",
+    }:
+        assert res.completed is False
+        assert "takeover" in res.reason.lower() or "pointer moved" in res.reason.lower()
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {"step1_protected", "step1_electron_over_protected"}:
+        assert res.completed is False and "protected foreground window" in res.reason
+        if mode == "step1_electron_over_protected":
+            assert elapsed < 0.45, f"protected overlay waited {elapsed:.2f}s"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode == "step1_cancel":
+        assert res.completed is False and res.reason == "cancelled"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {"step1_empty_unreadable", "step1_mid_read_switch", "step1_empty_during_settle"}:
+        assert res.completed is False and "unable to verify foreground window" in res.reason
+        assert elapsed < 0.45, f"unreadable foreground took {elapsed:.2f}s"
+        assert rt.buttons[0].clicked_count == 0
+    elif mode == "step1_timeout":
+        assert res.completed is False and "unable to verify foreground window" in res.reason
+        assert rt.buttons[0].clicked_count == 0
+    elif mode in {
+        "step1_switch_app",
+        "step1_switch_same_app_window",
+        "step1_source_app_switch",
+        "step1_after_settle_switch",
+        "confirm_wrong_app",
+    }:
+        assert res.completed is False and "foreground window changed" in res.reason
+        assert rt.buttons[0].clicked_count == 0
