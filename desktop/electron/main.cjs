@@ -560,6 +560,7 @@ function registerIpcEndpoints() {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     const recordingNow = Boolean(state && state.recording);
     const activeNow = Boolean(state && state.active);
+    const duplexMode = state && state.duplexMode === "dual" ? "dual" : "single";
 
     const items = [];
     if (activeNow) {
@@ -573,6 +574,15 @@ function registerIpcEndpoints() {
       items.push({ type: "separator" });
     }
     items.push(
+      {
+        label: duplexMode === "single" ? "✓ 单模型（AURA 默认）" : "单模型（AURA 默认）",
+        click: () => shell.hud?.webContents.send("hud:set-duplex-mode", "single"),
+      },
+      {
+        label: duplexMode === "dual" ? "✓ 双脑协作模式" : "双脑协作模式",
+        click: () => shell.hud?.webContents.send("hud:set-duplex-mode", "dual"),
+      },
+      { type: "separator" },
       {
         label: shell.pinned ? "✓ 置顶悬浮" : "置顶悬浮",
         click: () => applyPinState(!shell.pinned),

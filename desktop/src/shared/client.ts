@@ -1,4 +1,4 @@
-import type { ConfirmRequest, HudStatus, NoticeItem, UiSettings } from "./types";
+import type { ConfirmRequest, DuplexMode, HudStatus, NoticeItem, UiSettings } from "./types";
 
 export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
 export const WS_SUBPROTOCOL = "mysky.ui.v1";
@@ -523,6 +523,10 @@ export class MySkyHudClient {
 
   setRecording(enabled: boolean): boolean {
     return this.sendJson({ type: "recording.set", enabled: Boolean(enabled) });
+  }
+
+  setDuplexMode(mode: DuplexMode): boolean {
+    return this.sendJson({ type: "duplex_mode.set", mode });
   }
 
   openAudioStream(callbacks: AudioStreamCallbacks): AudioStreamHandle {

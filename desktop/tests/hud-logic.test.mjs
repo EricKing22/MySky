@@ -155,6 +155,16 @@ test("humanizeProbeError localizes backend probe failure strings into Chinese", 
     humanizeNoticeText("drag (100, 120) -> (420, 480)"),
     "拖动 (100, 120) → (420, 480)",
   );
+  assert.equal(
+    humanizeNoticeText("gateway_error: dual_mode_unsupported"),
+    "当前网关未开启双脑模式，请切回单模型（AURA）或检查网关双脑配置。",
+  );
+  assert.equal(
+    humanizeNoticeText(
+      "gateway_error: invalid goal.ack: error: Duplex mode 'dual' is not available on this gateway (supported: single)",
+    ),
+    "当前网关未开启双脑模式，请切回单模型（AURA）或检查网关双脑配置。",
+  );
 });
 
 test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRON_DATA", async () => {
@@ -192,6 +202,17 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
     screen: { getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }) },
     dialog: { showErrorBox() {} },
     globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate(items) {
+        trace.push(["menu.build", items.map((it) => it.label || it.type)]);
+        return {
+          popup() {
+            const dualItem = items.find((it) => typeof it.label === "string" && it.label.includes("双脑"));
+            if (dualItem && typeof dualItem.click === "function") dualItem.click();
+          },
+        };
+      },
+    },
     ipcMain: {
       handle(k, fn) {
         handlers[k] = fn;
@@ -205,7 +226,9 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
         hudWin = this;
         this.webContents = {
           mainFrame: {},
-          send() {},
+          send(ch, payload) {
+            trace.push(["wc.send", ch, payload]);
+          },
           focus() {
             trace.push(["wc.focus"]);
           },
@@ -316,4 +339,13 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
     ["app.hide"],
     ["hud.showInactive"],
   ]);
+  // HUD menu displays single-model AURA (default) vs dual-brain toggle and sends mode IPC.
+  trace.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
+  const built = trace.find((item) => item[0] === "menu.build");
+  assert.ok(built && built[1].includes("✓ 单模型（AURA 默认）"));
+  assert.ok(built && built[1].includes("双脑协作模式"));
+  assert.ok(
+    trace.some((item) => item[0] === "wc.send" && item[1] === "hud:set-duplex-mode" && item[2] === "dual"),
+  );
 });

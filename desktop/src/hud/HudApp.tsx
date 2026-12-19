@@ -7,7 +7,13 @@ import {
   type AudioStreamHandle,
 } from "../shared/client";
 import { humanizeNoticeText, isEmergencyStopUtterance, isIdleVoiceNoise } from "../shared/copy";
-import type { ConfirmRequest, HudStatus, NoticeItem, UiSettings } from "../shared/types";
+import type {
+  ConfirmRequest,
+  DuplexMode,
+  HudStatus,
+  NoticeItem,
+  UiSettings,
+} from "../shared/types";
 
 const MAX_UTTERANCE_CHUNKS = 8;
 const MAX_UTTERANCE_CHARS = 1200;
@@ -216,6 +222,7 @@ export function HudApp() {
   const micStartingRef = useRef(micStarting);
   const ttsSpeakingRef = useRef(ttsSpeaking);
   const pendingRecChangeRef = useRef<boolean | null>(null);
+  const pendingDuplexModeRef = useRef<DuplexMode | null>(null);
   const lastLayoutRef = useRef<{ expanded: boolean; width: number; height: number } | null>(null);
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0 });
   const toastTimerRef = useRef<number | null>(null);
@@ -1125,6 +1132,7 @@ export function HudApp() {
             setConnected(ok);
             if (!ok) {
               lastStatusVersionRef.current = null;
+              pendingDuplexModeRef.current = null;
               clearPendingStart();
               clearPendingConfirmTimer();
               repliedConfirmRef.current = null;
@@ -1177,6 +1185,16 @@ export function HudApp() {
               const confirmed = next.record_session;
               pendingRecChangeRef.current = null;
               showToast(confirmed ? "已开启本地轨迹录制" : "已停止录制", 1800, { tone: "info" });
+            }
+            if (
+              pendingDuplexModeRef.current !== null &&
+              next.duplex_mode === pendingDuplexModeRef.current
+            ) {
+              const confirmedMode = next.duplex_mode;
+              pendingDuplexModeRef.current = null;
+              const label = confirmedMode === "dual" ? "双脑协作模式" : "单模型 (AURA)";
+              const suffix = statusRef.current?.active ? "（下次任务生效）" : "";
+              showToast(`已切换为${label}${suffix}`, 2200, { tone: "info" });
             }
             settingsRef.current = next;
             setSettings(next);
@@ -1258,6 +1276,17 @@ export function HudApp() {
         showToast("未连接到本地服务，录制状态未修改", 2200, { tone: "error" });
       }
     });
+    const offDuplexMode = window.myskyDesktop?.onSetDuplexMode((mode) => {
+      if (mode !== "single" && mode !== "dual") return;
+      const current = settingsRef.current?.duplex_mode || statusRef.current?.duplex_mode || "single";
+      if (current === mode) return;
+      pendingDuplexModeRef.current = mode;
+      const sent = clientRef.current?.setDuplexMode(mode);
+      if (!sent) {
+        pendingDuplexModeRef.current = null;
+        showToast("未连接到本地服务，推理模式未修改", 2200, { tone: "error" });
+      }
+    });
     const offStop = window.myskyDesktop?.onEmergencyStop((reason) => {
       stopAll(reason || "global_hotkey");
       showToast("已紧急停止", 2000, { tone: "warn" });
@@ -1266,6 +1295,7 @@ export function HudApp() {
     return () => {
       mounted = false;
       offRec?.();
+      offDuplexMode?.();
       offStop?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (recognizedTimerRef.current !== null) window.clearTimeout(recognizedTimerRef.current);
@@ -1331,11 +1361,28 @@ export function HudApp() {
     return () => window.removeEventListener("keydown", handleKey);
   }, [collapseHud, confirmReq, replyConfirm, stopAll]);
 
+  const currentDuplexMode: DuplexMode = settings?.duplex_mode || status?.duplex_mode || "single";
+
+  const switchDuplexMode = useCallback(
+    (nextMode: DuplexMode) => {
+      const cur = settingsRef.current?.duplex_mode || statusRef.current?.duplex_mode || "single";
+      if (cur === nextMode) return;
+      pendingDuplexModeRef.current = nextMode;
+      const sent = clientRef.current?.setDuplexMode(nextMode);
+      if (!sent) {
+        pendingDuplexModeRef.current = null;
+        showToast("未连接到本地服务，推理模式未修改", 2200, { tone: "error" });
+      }
+    },
+    [showToast],
+  );
+
   const openMenu = (e?: React.MouseEvent) => {
     e?.preventDefault();
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
+      duplexMode: currentDuplexMode,
     });
   };
 
@@ -1520,6 +1567,19 @@ export function HudApp() {
             onPointerUp={(e) => onDragEnd(e)}
           >
             <span className={`ms-dot ${mood}`} />
+            <button
+              type="button"
+              className={`ms-mode-chip ${currentDuplexMode === "dual" ? "dual" : "single"}`}
+              onClick={() => switchDuplexMode(currentDuplexMode === "dual" ? "single" : "dual")}
+              disabled={!connected}
+              title={
+                currentDuplexMode === "dual"
+                  ? "当前：双脑协作模式（点击切换单模型 AURA）"
+                  : "当前：单模型 AURA 默认（点击切换双脑模式）"
+              }
+            >
+              {currentDuplexMode === "dual" ? "双脑" : "单模"}
+            </button>
             <form
               className="ms-form"
               onSubmit={(e) => {
