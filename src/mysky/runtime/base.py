@@ -154,9 +154,9 @@ class DesktopRuntime(ABC):
         return (ox, oy, width, height)
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Perform non-input preparation (e.g. OS scroll preference, clipboard staging) BEFORE
-        the final live safety & cancellation check so no blocking subprocess runs between
-        verification and the first OS input event.
+        """Perform non-input preparation (e.g. clipboard staging) BEFORE the final live
+        safety & cancellation check so no blocking subprocess runs between verification
+        and the first OS input event.
         """
         _ = action
         return None
@@ -215,11 +215,13 @@ class DesktopRuntime(ABC):
         try:
             yield
         finally:
-            if had_prev and prev is not None:
-                mapping[key] = prev
-            else:
-                mapping.pop(key, None)
-            self.release_action_prep(prep)
+            try:
+                self.release_action_prep(prep)
+            finally:
+                if had_prev and prev is not None:
+                    mapping[key] = prev
+                else:
+                    mapping.pop(key, None)
 
     def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""

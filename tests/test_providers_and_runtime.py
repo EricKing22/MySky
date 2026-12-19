@@ -179,35 +179,32 @@ async def test_openai_compat_planner_bounded_schema_retry_recovers_out_of_range_
             await bad_client.aclose()
 
 
-def test_local_desktop_macos_natural_scroll_normalization_and_type_replace(
+def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. macOS Natural Scrolling ON inverts wheel ticks so canonical delta_y < 0 scrolls DOWN.
-    q_nat = MagicMock()
-    rt_nat = LocalDesktopRuntime(macos_natural_scroll=True)
-    rt_nat.system = "darwin"
+    # 1. Synthetic CoreGraphics scroll wheel events bypass physical HID Natural Scrolling:
+    # canonical delta_y < 0 MUST pass negative wheel1 directly (no double-inversion).
+    q_scroll = MagicMock()
+    rt_scroll = LocalDesktopRuntime()
+    rt_scroll.system = "darwin"
     act_scroll = DesktopAction.from_dict({"action": "scroll", "delta_x": 2, "delta_y": -5})
-    with patch.dict(sys.modules, {"Quartz": q_nat}):
-        rec = rt_nat.dispatch(act_scroll, "s1")
+    with patch.dict(sys.modules, {"Quartz": q_scroll}):
+        rec = rt_scroll.dispatch(act_scroll, "s1")
     assert rec.ok is True
-    assert q_nat.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (5, -2)
+    assert q_scroll.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (-5, 2)
 
-    # 2. Auto-detect reads `defaults read -g com.apple.swipescrolldirection` on real macOS.
-    q_auto = MagicMock()
-    rt_auto = LocalDesktopRuntime()
-    rt_auto.system = "darwin"
-    monkeypatch.setattr(
-        "mysky.runtime.desktop.shutil.which",
-        lambda name: "/usr/bin/defaults" if name == "defaults" else None,
-    )
-    monkeypatch.setattr(
-        "mysky.runtime.desktop.subprocess.run",
-        lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": "1\n"})(),
-    )
-    with patch.dict(sys.modules, {"Quartz": q_auto}):
-        rec_auto = rt_auto.dispatch(act_scroll, "s2")
-    assert rec_auto.ok is True
-    assert q_auto.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (5, -2)
+    # 2. macOS click synchronizes cursor position via MouseMoved + CGWarpMouseCursorPosition
+    # and re-associates physical mouse input so WindowServer cursor stays current without lag.
+    q_click = MagicMock()
+    rt_click = LocalDesktopRuntime()
+    rt_click.system = "darwin"
+    rt_click.screen_bounds = lambda: (0, 0, 1280, 720)  # type: ignore[method-assign]
+    act_click = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+    with patch.dict(sys.modules, {"Quartz": q_click}):
+        rec_click = rt_click.dispatch(act_click, "c1")
+    assert rec_click.ok is True
+    q_click.CGWarpMouseCursorPosition.assert_called_once_with((640.0, 360.0))
+    q_click.CGAssociateMouseAndMouseCursorPosition.assert_called_once_with(True)
 
     # 3. `type_text` with `replace=True` uses direct atomic xdotool on Linux and verified AppKit on macOS.
     linux_cmds: list[list[str]] = []
@@ -240,14 +237,16 @@ def test_local_desktop_macos_natural_scroll_normalization_and_type_replace(
 
     mac_cmds: list[list[str]] = []
     mac_clip = b""
-    rt_mac = LocalDesktopRuntime(macos_natural_scroll=False)
+    mac_pb_count = 8
+    rt_mac = LocalDesktopRuntime()
     rt_mac.system = "darwin"
 
     def _mac_run(cmd: list[str], **kw: Any) -> Any:
-        nonlocal mac_clip
+        nonlocal mac_clip, mac_pb_count
         mac_cmds.append(cmd)
         if cmd[0] == "pbcopy":
             mac_clip = bytes(kw.get("input", b""))
+            mac_pb_count += 1
             return type("P", (), {"returncode": 0, "stdout": b""})()
         if cmd[0] == "pbpaste":
             return type("P", (), {"returncode": 0, "stdout": mac_clip})()
@@ -262,7 +261,7 @@ def test_local_desktop_macos_natural_scroll_normalization_and_type_replace(
                 (),
                 {
                     "generalPasteboard": staticmethod(
-                        lambda: type("P", (), {"changeCount": lambda self: 9})()
+                        lambda: type("P", (), {"changeCount": lambda self: mac_pb_count})()
                     )
                 },
             )
@@ -288,7 +287,7 @@ def test_local_desktop_macos_natural_scroll_normalization_and_type_replace(
             raise FileNotFoundError("pbcopy unavailable")
         return type("P", (), {"returncode": 0, "stdout": b""})()
 
-    rt_fail = LocalDesktopRuntime(macos_natural_scroll=False)
+    rt_fail = LocalDesktopRuntime()
     rt_fail.system = "darwin"
     monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fail_clip)
     with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": fake_appkit}):
@@ -323,6 +322,16 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
     focus_title = "Editor"
 
     class _TraceRt(LocalDesktopRuntime):
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            nonlocal focus_title
+            trace.append("bounds")
+            if kind is ActionKind.SCROLL:
+                if mode == "cancel":
+                    ctrl.cancel()
+                else:
+                    focus_title = "1Password"
+            return (0, 0, 1280, 720)
+
         def foreground_window(self) -> WindowInfo:
             trace.append("focus")
             return WindowInfo(title=focus_title)
@@ -337,21 +346,23 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
     ctrl._active_token = tok
 
     clip_buf = b""
+    pb_gen = 10
 
     def _fake_run(cmd: list[str], **kw: Any) -> Any:
-        nonlocal focus_title, clip_buf
+        nonlocal focus_title, clip_buf, pb_gen
         if cmd[0] == "pbpaste":
             trace.append("readback")
             return type("P", (), {"returncode": 0, "stdout": clip_buf})()
-        if cmd[0] in {"defaults", "pbcopy"}:
+        if cmd[0] == "pbcopy":
             trace.append(cmd[0])
-            if cmd[0] == "pbcopy" and "input" in kw:
+            if "input" in kw:
                 clip_buf = bytes(kw["input"])
+            pb_gen += 1
             if mode == "cancel":
                 ctrl.cancel()
             else:
                 focus_title = "1Password"
-            return type("P", (), {"returncode": 0, "stdout": "1\n"})()
+            return type("P", (), {"returncode": 0, "stdout": ""})()
         trace.append(f"INPUT:{cmd[0]}")
         return type("P", (), {"returncode": 0, "stdout": ""})()
 
@@ -364,7 +375,7 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
                 (),
                 {
                     "generalPasteboard": staticmethod(
-                        lambda: type("P", (), {"changeCount": lambda self: 11})()
+                        lambda: type("P", (), {"changeCount": lambda self: pb_gen})()
                     )
                 },
             )
@@ -373,7 +384,7 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
     q_mock = MagicMock()
     q_mock.CGEventPost.side_effect = lambda *_a: trace.append("INPUT:wheel")
     act = (
-        DesktopAction(kind=ActionKind.SCROLL, delta_y=-2)
+        DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=-2)
         if kind is ActionKind.SCROLL
         else DesktopAction(kind=ActionKind.TYPE_TEXT, text="new", replace=True)
     )

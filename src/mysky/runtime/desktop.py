@@ -92,11 +92,18 @@ def doctor_checks() -> dict[str, Any]:
             warnings.append("xdotool missing; foreground window protection and X11 input will fail")
     elif system == "darwin":
         checks["quartz_installed"] = _has_module("Quartz")
+        checks["appkit_installed"] = _has_module("AppKit")
         checks["pbcopy"] = bool(shutil.which("pbcopy"))
         checks["open_cli"] = bool(shutil.which("open"))
         if not checks["quartz_installed"]:
             warnings.append(
-                "Quartz (pyobjc-framework-Quartz) missing; macOS pointer dispatch unavailable"
+                "Quartz (pyobjc-framework-Quartz) missing; macOS pointer dispatch unavailable; "
+                "install via `pip install 'mysky[desktop]'`"
+            )
+        if not checks["appkit_installed"]:
+            warnings.append(
+                "AppKit (pyobjc-framework-Cocoa) missing; macOS clipboard/window verification "
+                "requires `pip install 'mysky[desktop]'`"
             )
     checks["warnings"] = warnings
     return checks
@@ -126,45 +133,12 @@ def _parse_positive_int(value: Any) -> int | None:
 class LocalDesktopRuntime(DesktopRuntime):
     """Real OS desktop runtime with clean platform dispatch for macOS and Linux X11."""
 
-    def __init__(self, monitor_index: int = 1, *, macos_natural_scroll: bool | None = None) -> None:
+    _MAX_CLIPBOARD_RESTORE_BYTES = 16 * 1024 * 1024
+    _CLIPBOARD_PASTE_SETTLE_S = 0.12
+
+    def __init__(self, monitor_index: int = 1) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
-        self._macos_natural_scroll_override = macos_natural_scroll
-        self._macos_natural_scroll_cache: bool | None = None
-
-    def _is_macos_natural_scroll(self) -> bool:
-        """Detect macOS Natural Scrolling (`com.apple.swipescrolldirection`) so canonical
-        `delta_y < 0` always scrolls DOWN and `delta_y > 0` always scrolls UP.
-        """
-        if self._macos_natural_scroll_override is not None:
-            return self._macos_natural_scroll_override
-        env_raw = os.environ.get("MYSKY_MACOS_NATURAL_SCROLL", "").strip().lower()
-        if env_raw in {"1", "true", "yes", "on"}:
-            return True
-        if env_raw in {"0", "false", "no", "off"}:
-            return False
-        if self._macos_natural_scroll_cache is not None:
-            return self._macos_natural_scroll_cache
-        if self.system != "darwin" or not shutil.which("defaults"):
-            return False
-        try:
-            proc = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.swipescrolldirection"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2,
-            )
-            if proc.returncode == 0:
-                val = proc.stdout.strip().lower()
-                detected = val not in {"0", "false", "no"}
-            else:
-                # Key absent on macOS means factory default (Natural Scrolling enabled).
-                detected = True
-        except Exception:
-            detected = True
-        self._macos_natural_scroll_cache = detected
-        return detected
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""
@@ -180,6 +154,7 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _supports_quartz_unicode(quartz: Any, *, require_command_flag: bool = False) -> bool:
         ok = (
             callable(getattr(quartz, "CGEventCreateKeyboardEvent", None))
+            and callable(getattr(quartz, "CGEventSetFlags", None))
             and callable(getattr(quartz, "CGEventKeyboardSetUnicodeString", None))
             and callable(getattr(quartz, "CGEventPost", None))
             and isinstance(getattr(quartz, "kCGHIDEventTap", None), int)
@@ -187,29 +162,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         if not ok:
             return False
         if require_command_flag:
-            return bool(
-                callable(getattr(quartz, "CGEventSetFlags", None))
-                and isinstance(getattr(quartz, "kCGEventFlagMaskCommand", None), int)
-            )
+            return isinstance(getattr(quartz, "kCGEventFlagMaskCommand", None), int)
         return True
-
-    @staticmethod
-    def _chunk_utf16(text: str, max_units: int = 16) -> list[str]:
-        chunks: list[str] = []
-        buf: list[str] = []
-        units = 0
-        for ch in text:
-            ch_units = len(ch.encode("utf-16-le")) // 2
-            if buf and units + ch_units > max_units:
-                chunks.append("".join(buf))
-                buf = [ch]
-                units = ch_units
-            else:
-                buf.append(ch)
-                units += ch_units
-        if buf:
-            chunks.append("".join(buf))
-        return chunks
 
     @staticmethod
     def _macos_pasteboard_change_count() -> int | None:
@@ -254,7 +208,114 @@ class LocalDesktopRuntime(DesktopRuntime):
             if _CLIPBOARD_WRITE_INFLIGHT == 0 and _CLIPBOARD_LEASE_HOLDER is None:
                 _CLIPBOARD_IDLE.set()
 
-    def _write_clipboard(self, text: str, *, hold_lease: bool = False) -> tuple[int, bytes, int]:
+    @classmethod
+    def _snapshot_macos_pasteboard(
+        cls,
+    ) -> tuple[bool, list[list[tuple[str, bytes]]] | None, int | None]:
+        """Capture a bounded lossless multi-type NSPasteboard snapshot before staging paste text.
+
+        Returns `(supported, snapshot, change_count)`. When `pasteboardItems` is present on AppKit
+        (`supported=True`), any unavailable type, >16 MiB payload, or mid-snapshot `changeCount`
+        mutation aborts cleanly (`snapshot=None`) so existing clipboard data is never clobbered.
+        """
+        try:
+            import AppKit
+
+            pb = AppKit.NSPasteboard.generalPasteboard()
+            pasteboard_items = getattr(pb, "pasteboardItems", None)
+            if not callable(pasteboard_items):
+                return False, None, None
+            cc_before = int(pb.changeCount())
+            items = pasteboard_items() or ()
+            snapshot: list[list[tuple[str, bytes]]] = []
+            total_bytes = 0
+            for item in items:
+                types_fn = getattr(item, "types", None)
+                data_fn = getattr(item, "dataForType_", None)
+                if not callable(types_fn) or not callable(data_fn):
+                    return True, None, cc_before
+                entry: list[tuple[str, bytes]] = []
+                for uti in types_fn() or ():
+                    raw_obj = data_fn(uti)
+                    if raw_obj is None:
+                        return True, None, cc_before
+                    raw = bytes(raw_obj)
+                    total_bytes += len(raw)
+                    if total_bytes > cls._MAX_CLIPBOARD_RESTORE_BYTES:
+                        return True, None, cc_before
+                    entry.append((str(uti), raw))
+                if entry:
+                    snapshot.append(entry)
+            cc_after = int(pb.changeCount())
+            if cc_after != cc_before:
+                return True, None, cc_after
+            return True, snapshot, cc_before
+        except Exception:
+            return True, None, None
+
+    @staticmethod
+    def _restore_macos_pasteboard(
+        snapshot: list[list[tuple[str, bytes]]] | None,
+        *,
+        expected_change_count: int | None,
+    ) -> bool:
+        """Restore original NSPasteboard items strictly iff ownership changeCount still matches."""
+        if snapshot is None or expected_change_count is None:
+            return False
+        try:
+            import AppKit
+
+            pb = AppKit.NSPasteboard.generalPasteboard()
+            if int(pb.changeCount()) != expected_change_count:
+                return False
+            clear_fn = getattr(pb, "clearContents", None)
+            if not callable(clear_fn):
+                return False
+            if not snapshot:
+                new_cc = clear_fn()
+                return not (isinstance(new_cc, int) and new_cc != expected_change_count + 1)
+            item_cls = getattr(AppKit, "NSPasteboardItem", None)
+            write_fn = getattr(pb, "writeObjects_", None)
+            if item_cls is None or not callable(write_fn):
+                return False
+            ns_data_cls = getattr(AppKit, "NSData", None)
+            if ns_data_cls is None:
+                try:
+                    import Foundation
+
+                    ns_data_cls = getattr(Foundation, "NSData", None)
+                except Exception:
+                    ns_data_cls = None
+            data_factory = (
+                getattr(ns_data_cls, "dataWithBytes_length_", None)
+                if ns_data_cls is not None
+                else None
+            )
+            restored_items: list[Any] = []
+            for entry in snapshot:
+                pb_item = item_cls.alloc().init()
+                for uti, raw in entry:
+                    payload = data_factory(raw, len(raw)) if callable(data_factory) else raw
+                    if pb_item.setData_forType_(payload, uti) is False:
+                        return False
+                restored_items.append(pb_item)
+            if int(pb.changeCount()) != expected_change_count:
+                return False
+            new_cc = clear_fn()
+            if isinstance(new_cc, int) and new_cc != expected_change_count + 1:
+                return False
+            return bool(write_fn(restored_items))
+        except Exception:
+            return False
+
+    def _wait_clipboard_paste_settle(self) -> None:
+        deadline = time.monotonic() + self._CLIPBOARD_PASTE_SETTLE_S
+        while time.monotonic() < deadline and not self._is_dispatch_cancelled():
+            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+    def _write_clipboard(
+        self, text: str, *, hold_lease: bool = False
+    ) -> tuple[int, bytes, int, list[list[tuple[str, bytes]]] | None]:
         """Stage UTF-8 text into the macOS clipboard with OS-verified AppKit changeCount."""
         global _CLIPBOARD_WRITE_INFLIGHT, _CLIPBOARD_LEASE_HOLDER, _CLIPBOARD_SEQ
         global _CLIPBOARD_LAST_DIGEST
@@ -288,21 +349,51 @@ class LocalDesktopRuntime(DesktopRuntime):
 
         succeeded = False
         pb_count: int | None = None
+        snapshot: list[list[tuple[str, bytes]]] | None = None
+        cc_before: int | None = None
+        pbcopy_completed = False
         try:
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            snap_supported, snapshot, snap_cc = self._snapshot_macos_pasteboard()
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if snap_supported and snapshot is None:
+                raise DispatchAborted(
+                    "blocked", "blocked: macOS clipboard could not be safely snapshotted"
+                )
+            cc_before = snap_cc if snap_cc is not None else self._macos_pasteboard_change_count()
+            if cc_before is None:
+                raise RuntimeError(
+                    "macOS clipboard ownership cannot be verified without AppKit changeCount"
+                )
             subprocess.run(["pbcopy"], input=encoded, env=self._pb_env(), check=True, timeout=5)
+            pbcopy_completed = True
             c1 = self._macos_pasteboard_change_count()
             if c1 is None:
                 raise RuntimeError(
                     "macOS clipboard ownership cannot be verified without AppKit changeCount"
                 )
-            # Bind macOS changeCount strictly to verified clipboard content so an external
-            # write between pbcopy and changeCount() can never be adopted as our baseline.
+            # Require exact +1 changeCount ownership increment so an external copy of the same
+            # plain text with different rich types between pbcopy and changeCount() is rejected.
+            if c1 != cc_before + 1:
+                raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
             raw_check = self._read_clipboard_bytes()
             c2 = self._macos_pasteboard_change_count()
             if hashlib.sha256(raw_check).digest() != digest or c2 != c1:
-                raise RuntimeError("clipboard changed before baseline verification")
+                raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
             pb_count = c1
             succeeded = True
+        except Exception:
+            # Roll back ONLY when pbcopy returned 0 (positive proof our write occurred); never
+            # overwrite a concurrent external copy when pbcopy failed or timed out ambiguously.
+            if pbcopy_completed and snapshot is not None and cc_before is not None:
+                expected_post_copy = cc_before + 1
+                if self._macos_pasteboard_change_count() == expected_post_copy:
+                    self._restore_macos_pasteboard(
+                        snapshot, expected_change_count=expected_post_copy
+                    )
+            raise
         finally:
             with _CLIPBOARD_LOCK:
                 _CLIPBOARD_WRITE_INFLIGHT = max(0, _CLIPBOARD_WRITE_INFLIGHT - 1)
@@ -312,7 +403,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if _CLIPBOARD_WRITE_INFLIGHT == 0 and _CLIPBOARD_LEASE_HOLDER is None:
                     _CLIPBOARD_IDLE.set()
         assert pb_count is not None
-        return lease_id, digest, pb_count
+        return lease_id, digest, pb_count, snapshot
 
     def _assert_clipboard_owned(self, expected_seq: int, expected_digest: bytes) -> None:
         with _CLIPBOARD_LOCK:
@@ -350,22 +441,14 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._assert_clipboard_owned(expected_seq, expected_digest)
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Stage blocking OS queries and verified text input BEFORE final live safety checks."""
-        if action.kind is ActionKind.SCROLL and self.system == "darwin":
-            return {"macos_natural_scroll": self._is_macos_natural_scroll()}
+        """Stage verified text input BEFORE final live safety checks."""
         if action.kind is ActionKind.TYPE_TEXT:
             self._validate_type_text(action.text)
             if self.system == "linux":
                 return None
             if self.system == "darwin":
-                if self._macos_pasteboard_change_count() is not None:
-                    seq, digest, pb_count = self._write_clipboard(action.text, hold_lease=True)
-                    return {
-                        "clipboard_prepared": True,
-                        "clipboard_seq": seq,
-                        "clipboard_digest": digest,
-                        "pb_change_count": pb_count,
-                    }
+                # Prefer direct Quartz Unicode events when available so macOS text input never
+                # mutates or risks racing the user's general pasteboard.
                 try:
                     import Quartz
 
@@ -373,16 +456,31 @@ class LocalDesktopRuntime(DesktopRuntime):
                         return {"direct_quartz_type": True}
                 except Exception:
                     pass
-                raise RuntimeError(
-                    "macOS text input requires AppKit clipboard verification or Quartz Unicode events"
+                seq, digest, pb_count, snapshot = self._write_clipboard(
+                    action.text, hold_lease=True
                 )
+                return {
+                    "clipboard_prepared": True,
+                    "clipboard_seq": seq,
+                    "clipboard_digest": digest,
+                    "pb_change_count": pb_count,
+                    "clipboard_snapshot": snapshot,
+                }
         return None
 
     def release_action_prep(self, prep: dict[str, Any] | None) -> None:
         if prep is not None and prep.get("clipboard_prepared"):
             seq = prep.get("clipboard_seq")
-            if isinstance(seq, int):
-                self._release_clipboard_lease(seq)
+            try:
+                snapshot = prep.get("clipboard_snapshot")
+                pb_count = prep.get("pb_change_count")
+                if snapshot is not None and isinstance(pb_count, int):
+                    if prep.get("_clipboard_pasted"):
+                        self._wait_clipboard_paste_settle()
+                    self._restore_macos_pasteboard(snapshot, expected_change_count=pb_count)
+            finally:
+                if isinstance(seq, int):
+                    self._release_clipboard_lease(seq)
 
     def _select_mss_monitor(self, sct: Any) -> dict[str, int]:
         idx = min(self.monitor_index, len(sct.monitors) - 1)
@@ -830,6 +928,33 @@ class LocalDesktopRuntime(DesktopRuntime):
             return f"x11 open {action.text}"
         raise RuntimeError(f"Unhandled Linux action: {action.kind.value}")
 
+    @staticmethod
+    def _macos_move_cursor(quartz: Any, pt: tuple[float, float]) -> None:
+        """Synchronize macOS WindowServer cursor location and emit MouseMoved for Cocoa tracking."""
+        move_ev_type = getattr(quartz, "kCGEventMouseMoved", None)
+        if move_ev_type is not None:
+            mv = quartz.CGEventCreateMouseEvent(
+                None,
+                move_ev_type,
+                pt,
+                quartz.kCGMouseButtonLeft,
+            )
+            quartz.CGEventPost(quartz.kCGHIDEventTap, mv)
+        warp = getattr(quartz, "CGWarpMouseCursorPosition", None)
+        if callable(warp):
+            rc = warp(pt)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                raise DispatchAborted(
+                    "blocked", f"blocked: macOS cursor warp failed (CGError={rc})"
+                )
+            assoc = getattr(quartz, "CGAssociateMouseAndMouseCursorPosition", None)
+            if callable(assoc):
+                arc = assoc(True)
+                if isinstance(arc, int) and not isinstance(arc, bool) and arc != 0:
+                    raise DispatchAborted(
+                        "blocked", f"blocked: macOS cursor associate failed (CGError={arc})"
+                    )
+
     def _dispatch_macos(self, action: DesktopAction) -> str:
         import Quartz
 
@@ -842,12 +967,9 @@ class LocalDesktopRuntime(DesktopRuntime):
             assert action.target is not None
             px, py = self._to_screen(action.target)
             pt = (float(px), float(py))
-            if action.kind is ActionKind.MOVE:
-                ev = Quartz.CGEventCreateMouseEvent(
-                    None, Quartz.kCGEventMouseMoved, pt, Quartz.kCGMouseButtonLeft
-                )
-                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-            elif action.kind is ActionKind.RIGHT_CLICK:
+            self._macos_move_cursor(Quartz, pt)
+            if action.kind is ActionKind.RIGHT_CLICK:
+                self._recheck_before_input((px, py))
                 self._cg_click(
                     Quartz,
                     pt,
@@ -856,7 +978,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                     Quartz.kCGMouseButtonRight,
                     1,
                 )
-            else:
+            elif action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK}:
+                self._recheck_before_input((px, py))
                 clicks = 2 if action.kind is ActionKind.DOUBLE_CLICK else 1
                 self._cg_click(
                     Quartz,
@@ -865,6 +988,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     Quartz.kCGEventLeftMouseUp,
                     Quartz.kCGMouseButtonLeft,
                     clicks,
+                    recheck=lambda: self._recheck_before_input((px, py)),
                 )
             return f"macos {action.kind.value} ({px}, {py})"
         if action.kind is ActionKind.DRAG:
@@ -872,6 +996,8 @@ class LocalDesktopRuntime(DesktopRuntime):
             bounds = self._effective_screen_bounds()
             sx, sy = self._to_screen(action.target, bounds)
             ex, ey = self._to_screen(action.end_target, bounds)
+            self._macos_move_cursor(Quartz, (float(sx), float(sy)))
+            self._recheck_before_input((sx, sy))
             down = Quartz.CGEventCreateMouseEvent(
                 None,
                 Quartz.kCGEventLeftMouseDown,
@@ -888,32 +1014,37 @@ class LocalDesktopRuntime(DesktopRuntime):
                 None, Quartz.kCGEventLeftMouseUp, (float(ex), float(ey)), Quartz.kCGMouseButtonLeft
             )
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+            try:
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
+                warp = getattr(Quartz, "CGWarpMouseCursorPosition", None)
+                if callable(warp):
+                    rc = warp((float(ex), float(ey)))
+                    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                        raise DispatchAborted(
+                            "blocked", f"blocked: macOS drag cursor warp failed (CGError={rc})"
+                        )
+                    assoc = getattr(Quartz, "CGAssociateMouseAndMouseCursorPosition", None)
+                    if callable(assoc):
+                        arc = assoc(True)
+                        if isinstance(arc, int) and not isinstance(arc, bool) and arc != 0:
+                            raise DispatchAborted(
+                                "blocked",
+                                f"blocked: macOS drag cursor associate failed (CGError={arc})",
+                            )
+            finally:
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
             return f"macos drag ({sx},{sy})->({ex},{ey})"
         if action.kind is ActionKind.SCROLL:
             if action.target is not None:
                 px, py = self._to_screen(action.target)
-                mv = Quartz.CGEventCreateMouseEvent(
-                    None,
-                    Quartz.kCGEventMouseMoved,
-                    (float(px), float(py)),
-                    Quartz.kCGMouseButtonLeft,
-                )
-                Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
+                self._macos_move_cursor(Quartz, (float(px), float(py)))
+                self._recheck_before_input((px, py))
             dx = clamp_scroll(action.delta_x)
             dy = clamp_scroll(action.delta_y)
-            prep = self._get_pinned_prep() or {}
-            natural = (
-                bool(prep["macos_natural_scroll"])
-                if "macos_natural_scroll" in prep
-                else self._is_macos_natural_scroll()
-            )
-            # Cancel macOS Natural Scrolling inversion so canonical delta_y < 0 always scrolls DOWN.
-            wheel_y = -dy if natural else dy
-            wheel_x = -dx if natural else dx
+            # Synthetic CoreGraphics wheel events bypass physical HID Natural Scrolling inversion:
+            # negative wheel1 always scrolls DOWN and positive wheel1 always scrolls UP.
             ev = Quartz.CGEventCreateScrollWheelEvent(
-                None, Quartz.kCGScrollEventUnitLine, 2, wheel_y, wheel_x
+                None, Quartz.kCGScrollEventUnitLine, 2, dy, dx
             )
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             return f"macos scroll dx={dx} dy={dy}"
@@ -922,7 +1053,6 @@ class LocalDesktopRuntime(DesktopRuntime):
             prep = self._get_pinned_prep() or {}
             use_direct_quartz = bool(prep.get("direct_quartz_type")) or (
                 not prep.get("clipboard_prepared")
-                and self._macos_pasteboard_change_count() is None
                 and self._supports_quartz_unicode(Quartz, require_command_flag=action.replace)
             )
             if use_direct_quartz:
@@ -936,29 +1066,34 @@ class LocalDesktopRuntime(DesktopRuntime):
                     Quartz.CGEventSetFlags(sel_up, Quartz.kCGEventFlagMaskCommand)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, sel_up)
                     self._recheck_before_input(None)
-                for idx, chunk in enumerate(self._chunk_utf16(action.text)):
+                for idx, ch in enumerate(action.text):
                     if idx > 0:
                         self._recheck_before_input(None)
-                    u16_len = len(chunk.encode("utf-16-le")) // 2
+                    u16_len = len(ch.encode("utf-16-le")) // 2
                     ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
-                    Quartz.CGEventKeyboardSetUnicodeString(ev_down, u16_len, chunk)
+                    Quartz.CGEventSetFlags(ev_down, 0)
+                    Quartz.CGEventKeyboardSetUnicodeString(ev_down, u16_len, ch)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
                     ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
-                    Quartz.CGEventKeyboardSetUnicodeString(ev_up, u16_len, chunk)
+                    Quartz.CGEventSetFlags(ev_up, 0)
+                    Quartz.CGEventKeyboardSetUnicodeString(ev_up, u16_len, ch)
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
                 verb = "replace" if action.replace else "type"
                 return f"macos {verb} {len(action.text)} chars"
             direct_lease: int | None = None
+            direct_pb_count: int | None = None
+            direct_snapshot: list[list[tuple[str, bytes]]] | None = None
+            direct_pasted = False
             try:
                 if prep.get("clipboard_prepared"):
                     self.verify_action_prep_fast(prep)
                 else:
-                    direct_lease, _digest, pb_count = self._write_clipboard(
+                    direct_lease, _digest, direct_pb_count, direct_snapshot = self._write_clipboard(
                         action.text, hold_lease=True
                     )
                     if self._is_dispatch_cancelled():
                         raise DispatchAborted("cancelled", "cancelled")
-                    if self._macos_pasteboard_change_count() != pb_count:
+                    if self._macos_pasteboard_change_count() != direct_pb_count:
                         raise DispatchAborted("blocked", "blocked: clipboard changed before paste")
                 if action.replace:
                     subprocess.run(
@@ -982,8 +1117,21 @@ class LocalDesktopRuntime(DesktopRuntime):
                         check=True,
                         timeout=5,
                     )
+                if prep.get("clipboard_prepared"):
+                    prep["_clipboard_pasted"] = True
+                else:
+                    direct_pasted = True
             finally:
-                self._release_clipboard_lease(direct_lease)
+                if direct_lease is not None:
+                    try:
+                        if direct_snapshot is not None and direct_pb_count is not None:
+                            if direct_pasted:
+                                self._wait_clipboard_paste_settle()
+                            self._restore_macos_pasteboard(
+                                direct_snapshot, expected_change_count=direct_pb_count
+                            )
+                    finally:
+                        self._release_clipboard_lease(direct_lease)
             verb = "replace" if action.replace else "paste"
             return f"macos {verb} {len(action.text)} chars"
         if action.kind is ActionKind.OPEN_APP:
@@ -999,9 +1147,18 @@ class LocalDesktopRuntime(DesktopRuntime):
 
     @staticmethod
     def _cg_click(
-        quartz: Any, pt: tuple[float, float], down_ev: Any, up_ev: Any, button: Any, clicks: int
+        quartz: Any,
+        pt: tuple[float, float],
+        down_ev: Any,
+        up_ev: Any,
+        button: Any,
+        clicks: int,
+        *,
+        recheck: Any | None = None,
     ) -> None:
         for idx in range(1, clicks + 1):
+            if idx > 1 and callable(recheck):
+                recheck()
             ev_down = quartz.CGEventCreateMouseEvent(None, down_ev, pt, button)
             ev_up = quartz.CGEventCreateMouseEvent(None, up_ev, pt, button)
             quartz.CGEventSetIntegerValueField(ev_down, quartz.kCGMouseEventClickState, idx)

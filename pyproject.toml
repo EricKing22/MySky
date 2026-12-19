@@ -25,6 +25,8 @@ dependencies = [
 [project.optional-dependencies]
 desktop = [
   "mss>=9.0.1",
+  "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+  "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
 ]
 dev = [
   "mypy>=1.11.0",
