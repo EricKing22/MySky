@@ -103,6 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gateway-url", default=None)
     run.add_argument("--mode", choices=["supervised", "guide", "autonomous"], default=None)
     run.add_argument(
+        "--duplex-mode",
+        choices=["single", "dual"],
+        default=None,
+        help="Requested full-duplex mode when targeting a duplex gateway (default: single)",
+    )
+    run.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
     )
 
@@ -135,6 +141,7 @@ async def _run_demo() -> int:
     settings = replace(
         settings,
         model=replace(settings.model, provider="mock"),
+        duplex=replace(settings.duplex, mode="single"),
         safety=replace(settings.safety, mode="autonomous"),
     )
     app = create_gateway_app(settings)
@@ -261,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         safety = replace(settings.safety, mode=args.mode or settings.safety.mode)
+        dpx = replace(settings.duplex, mode=args.duplex_mode or settings.duplex.mode)
         gw_cfg = settings.gateway
         if (
             args.gateway_url
@@ -268,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             and not same_gateway_origin(args.gateway_url, settings.gateway_url)
         ):
             gw_cfg = replace(gw_cfg, auth_token="")
-        cfg = replace(settings, gateway=gw_cfg, safety=safety)
+        cfg = replace(settings, gateway=gw_cfg, safety=safety, duplex=dpx)
         runtime = VirtualDesktopRuntime() if args.virtual else LocalDesktopRuntime()
         ctrl = MySkyController(runtime, cfg, confirm_callback=_cli_confirm)
         summary = asyncio.run(ctrl.run_goal(args.goal, gateway_url=args.gateway_url))

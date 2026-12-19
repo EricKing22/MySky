@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 import websockets
@@ -13,19 +15,33 @@ from fastapi.testclient import TestClient
 
 from mysky.client import MySkyController
 from mysky.config import AppSettings, ModelSettings, SafetySettings
-from mysky.duplex import DuplexSettings, RealtimeDuplexPlanner, UtteranceCache, is_silent_output
+from mysky.duplex import (
+    DuplexSettings,
+    RealtimeDuplexPlanner,
+    UtteranceCache,
+    is_silent_output,
+    strip_duplex_control_tags,
+)
 from mysky.duplex.bench import run_duplex_bench
 from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind
-from mysky.providers import ScriptedPlanner, TurnContext
+from mysky.providers import PlannerError, ScriptedPlanner, TurnContext
 from mysky.runtime import VirtualDesktopRuntime
 
 
 def test_silent_token_detection_and_utterance_cache_lifecycle() -> None:
     assert is_silent_output("") is True
     assert is_silent_output("<|silent|>") is True
+    assert is_silent_output("<|respond|><|silent|>") is True
+    assert is_silent_output("<|respond|>") is True
     assert is_silent_output("  <|LISTEN|> ") is True
     assert is_silent_output('{"action":"click","x":1,"y":1}') is False
+    assert strip_duplex_control_tags('<|respond|>{"action":"click","x":1,"y":1}') == (
+        '{"action":"click","x":1,"y":1}'
+    )
+    assert strip_duplex_control_tags('{"action":"click","x":1,"y":1}<|silent|>') == (
+        '{"action":"click","x":1,"y":1}<|silent|>'
+    )
 
     cache = UtteranceCache(max_entries=4)
     cache.put("s1", 1, "utt-1", "Click CONFIRM")
@@ -60,16 +76,23 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
     async def handler(ws: Any) -> None:
         turn_msgs: list[dict[str, Any]] = []
         captured_turns.append(turn_msgs)
-        # Emit session.created upon connect; client must skip it and wait for session.updated.
+        # Emit session.created and an unsolicited audio-enabled session.updated;
+        # aura_silent must skip both and wait for explicit text-only session.updated.
         await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
+        await ws.send(
+            json.dumps({"type": "session.updated", "session": {"modalities": ["text", "audio"]}})
+        )
         async for raw in ws:
             msg = json.loads(raw)
             turn_msgs.append(msg)
             mtype = msg.get("type")
             if mtype == "session.update":
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "response.create":
-                if any(m.get("type") == "input_audio_buffer.append" for m in turn_msgs):
+            elif mtype == "input_audio_buffer.commit" and msg.get("create_response") is True:
+                append_msg = next(
+                    m for m in turn_msgs if m.get("type") == "input_audio_buffer.append"
+                )
+                if append_msg.get("is_speech") is True:
                     await ws.send(
                         json.dumps(
                             {
@@ -81,7 +104,14 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
                     reply = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
                 else:
                     reply = json.dumps({"action": "done", "reason": "Reused cached ASR text"})
-                await ws.send(json.dumps({"type": "response.text.delta", "delta": reply}))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": f"<|respond|>{reply}",
+                        }
+                    )
+                )
                 await ws.send(
                     json.dumps({"type": "response.done", "response": {"status": "completed"}})
                 )
@@ -99,8 +129,9 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
         planner = RealtimeDuplexPlanner(cfg)
         rt = VirtualDesktopRuntime()
         frame1 = rt.capture_frame(1)
+        speech_pcm = b"\x01\x02" * 160
 
-        # Step 1: uploads audio once and caches decoded ASR text
+        # Step 1: uploads speech PCM16 + latest frame once and caches decoded ASR text
         r1 = await planner.plan(
             TurnContext(
                 session_id="sess-1",
@@ -109,13 +140,13 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
                 goal="voice turn",
                 frame=frame1,
                 utterance_id="utt-42",
-                audio_pcm16=b"\x01\x02" * 160,
+                audio_pcm16=speech_pcm,
             )
         )
         assert r1.action.kind is ActionKind.CLICK
         assert len(planner.utterance_cache) == 1
 
-        # Step 2: same utterance_id reuses cached ASR text and skips audio re-upload
+        # Step 2: same utterance_id reuses cached ASR text and sends 120ms silent pad (is_speech=False)
         r2 = await planner.plan(
             TurnContext(
                 session_id="sess-1",
@@ -124,28 +155,43 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
                 goal="voice turn",
                 frame=rt.capture_frame(2),
                 utterance_id="utt-42",
-                audio_pcm16=b"\x01\x02" * 160,
+                audio_pcm16=speech_pcm,
             )
         )
         assert r2.action.kind is ActionKind.DONE
 
-        # Verify wire payloads strictly adhere to aura_silent contract
+        # Verify wire payloads strictly adhere to AURA_2 aura_silent contract
         assert len(captured_turns) == 2
         turn1_types = [m["type"] for m in captured_turns[0]]
         turn2_types = [m["type"] for m in captured_turns[1]]
-        assert "input_audio_buffer.append" in turn1_types
-        assert "input_audio_buffer.append" not in turn2_types
+        assert turn1_types == [
+            "session.update",
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit",
+        ]
+        assert turn2_types == turn1_types
 
-        turn1_resp = next(m for m in captured_turns[0] if m["type"] == "response.create")[
-            "response"
-        ]
-        turn2_resp = next(m for m in captured_turns[1] if m["type"] == "response.create")[
-            "response"
-        ]
-        assert turn1_resp["modalities"] == ["text"]
-        assert turn1_resp["aura_force_respond"] is True
-        assert turn1_resp["temperature"] == 0.0
-        assert "Click the green CONFIRM button" in turn2_resp["aura_user_text"]
+        turn1_sess = captured_turns[0][0]["session"]
+        turn2_sess = captured_turns[1][0]["session"]
+        assert turn1_sess["modalities"] == ["text"]
+        eb1 = turn1_sess["extra_body"]
+        eb2 = turn2_sess["extra_body"]
+        assert eb1["auto_response"] is True
+        assert eb1["disable_tts"] is True
+        assert eb1["aura_force_respond"] is True
+        assert eb1["aura_temperature"] == 0.0
+        assert eb1["aura_system_prompt"] == turn1_sess["instructions"]
+        assert "Click the green CONFIRM button" in eb2["aura_user_text"]
+
+        app1 = captured_turns[0][1]
+        app2 = captured_turns[1][1]
+        assert app1["is_speech"] is True
+        assert app1["format"] == "pcm16"
+        assert app1["sample_rate_hz"] == 16000
+        assert isinstance(app1["video_frames"], list) and len(app1["video_frames"]) == 1
+        assert app2["is_speech"] is False
+        assert len(base64.b64decode(app2["audio"])) == 3840
+        assert captured_turns[0][2]["create_response"] is True
 
         # Revision reset invalidates the cached utterance immediately
         planner.on_revision_reset("sess-1", revision=2)
@@ -211,6 +257,14 @@ async def test_offline_duplex_bench_single_and_dual_profiles() -> None:
     assert single_aura["step1_action"] == "click"
     assert single_aura["step2_action"] == "done"
 
+    dual_aura = await run_duplex_bench(profile="aura_silent", mode="dual")
+    assert dual_aura["silent_gate_noop"] is True
+    assert dual_aura["confirm_clicks"] == 1
+    assert dual_aura["audio_uploads"] == 1
+    assert dual_aura["utterance_cache_entries"] == 1
+    assert dual_aura["step1_action"] == "click"
+    assert dual_aura["step2_action"] == "done"
+
     dual_tdm = await run_duplex_bench(profile="minicpm_tdm", mode="dual")
     assert dual_tdm["silent_gate_noop"] is True
     assert dual_tdm["confirm_clicks"] == 1
@@ -221,17 +275,44 @@ async def test_offline_duplex_bench_single_and_dual_profiles() -> None:
 
 
 def test_gateway_healthz_reports_duplex_metadata() -> None:
-    cfg = AppSettings(
-        model=ModelSettings(provider="duplex"),
-        duplex=DuplexSettings(profile="aura_silent", mode="dual", model="duplex-omni"),
+    # Default single mode with a configured grounding model supports both single and dual.
+    cfg_both = AppSettings(
+        model=ModelSettings(
+            provider="duplex",
+            base_url="http://127.0.0.1:8000/v1",
+            model="precision-grounder",
+        ),
+        duplex=DuplexSettings(profile="aura_silent", mode="single", model="duplex-omni"),
     )
-    app = create_gateway_app(cfg)
-    with TestClient(app) as client:
+    with TestClient(create_gateway_app(cfg_both)) as client:
         data = client.get("/healthz").json()
         assert data["ok"] is True
         assert data["provider"] == "duplex"
         assert data["duplex_profile"] == "aura_silent"
+        assert data["duplex_mode"] == "single"
+        assert data["duplex_modes"] == ["single", "dual"]
+        assert data["grounding_model"] == "precision-grounder"
+
+    # Single mode without a real grounding model advertises only ["single"].
+    cfg_single_only = AppSettings(
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(profile="aura_silent", mode="single", model="duplex-omni"),
+    )
+    with TestClient(create_gateway_app(cfg_single_only)) as client:
+        data = client.get("/healthz").json()
+        assert data["duplex_mode"] == "single"
+        assert data["duplex_modes"] == ["single"]
+        assert "grounding_model" not in data
+
+    # Explicit dual default keeps dual grounding enabled.
+    cfg_dual = AppSettings(
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(profile="aura_silent", mode="dual", model="duplex-omni"),
+    )
+    with TestClient(create_gateway_app(cfg_dual)) as client:
+        data = client.get("/healthz").json()
         assert data["duplex_mode"] == "dual"
+        assert data["duplex_modes"] == ["single", "dual"]
 
 
 @pytest.mark.asyncio
@@ -245,6 +326,7 @@ def test_gateway_healthz_reports_duplex_metadata() -> None:
         {"type": "response.done", "response": {"status": ""}},
         {"type": "response.done", "response": {"status": False}},
         {"type": "response.done", "response": {}},
+        {"type": "response.done", "response": None},
         {"type": "response.done"},
     ],
 )
@@ -259,11 +341,11 @@ async def test_non_completed_response_status_blocks_click_with_clean_close(
             mtype = msg.get("type")
             if mtype == "session.update":
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "response.create":
+            elif mtype == "input_audio_buffer.commit":
                 await ws.send(
                     json.dumps(
                         {
-                            "type": "response.text.delta",
+                            "type": "response.output_audio_transcript.delta",
                             "delta": json.dumps(
                                 {"action": "click", "x": 500, "y": 500, "label": "CONFIRM"}
                             ),
@@ -317,8 +399,12 @@ def test_utterance_cache_purged_on_same_revision_cancel_and_disconnect() -> None
         with client.websocket_connect("/ws/session") as ws:
             welcome = ws.receive_json()
             sid = welcome["session_id"]
+            assert welcome["duplex_mode"] == "single"
+            assert welcome["duplex_modes"] == ["single"]
             ws.send_json({"type": "goal.set", "goal": "Open app", "revision": 1})
-            assert ws.receive_json()["type"] == "goal.ack"
+            ack = ws.receive_json()
+            assert ack["type"] == "goal.ack"
+            assert ack["duplex_mode"] == "single"
             planner.utterance_cache.put(sid, 1, "utt-1", "synthetic-old")
             assert planner.utterance_cache.get(sid, 1, "utt-1") == "synthetic-old"
 
@@ -337,8 +423,6 @@ def test_utterance_cache_purged_on_same_revision_cancel_and_disconnect() -> None
 
 @pytest.mark.asyncio
 async def test_response_id_mismatch_is_rejected_while_matching_id_succeeds() -> None:
-    from mysky.providers import PlannerError
-
     cases: list[tuple[dict[str, Any], bool]] = [
         ({"type": "response.done", "response": {"status": "completed", "id": "resp-A"}}, True),
         (
@@ -373,12 +457,14 @@ async def test_response_id_mismatch_is_rejected_while_matching_id_succeeds() -> 
                 msg = json.loads(raw)
                 mtype = msg.get("type")
                 if mtype == "session.update":
-                    await ws.send(json.dumps({"type": "session.updated"}))
-                elif mtype == "response.create":
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif mtype == "input_audio_buffer.commit":
                     await ws.send(
                         json.dumps(
                             {
-                                "type": "response.output_text.delta",
+                                "type": "response.output_audio_transcript.delta",
                                 "response_id": "resp-A",
                                 "delta": '{"action":"click","x":500,"y":500}',
                             }
@@ -423,11 +509,14 @@ async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_witho
                 msg = json.loads(raw)
                 t = msg.get("type")
                 if t == "session.update":
-                    await ws.send(json.dumps({"type": "session.updated"}))
+                    eb = msg.get("session", {}).get("extra_body", {})
+                    info["user_text"] = eb.get("aura_user_text", "")
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
                 elif t == "input_audio_buffer.append":
-                    info["audio"] = True
-                elif t == "response.create":
-                    info["user_text"] = msg.get("response", {}).get("aura_user_text", "")
+                    info["audio"] = bool(msg.get("is_speech"))
+                elif t == "input_audio_buffer.commit":
                     if len(turns) == 1:
                         if send_asr:
                             await ws.send(
@@ -444,7 +533,11 @@ async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_witho
                         delta = '{"action":"click","x":2020,"y":0}'
                     else:
                         delta = '{"action":"click","x":500,"y":500}'
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
+                    await ws.send(
+                        json.dumps(
+                            {"type": "response.output_audio_transcript.delta", "delta": delta}
+                        )
+                    )
                     await ws.send(
                         json.dumps({"type": "response.done", "response": {"status": "completed"}})
                     )
@@ -483,3 +576,580 @@ async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_witho
         else:
             assert seen_turns[1]["audio"] is True
             assert seen_turns[2]["audio"] is True
+
+
+@pytest.mark.asyncio
+async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partial_listen() -> None:
+    frame = VirtualDesktopRuntime().capture_frame(1)
+
+    fail_sequences: list[tuple[str, list[dict[str, Any]], str]] = [
+        (
+            "audio_leak",
+            [{"type": "response.output_audio.delta", "delta": "AAAA"}],
+            "unexpected audio",
+        ),
+        (
+            "non_string_delta",
+            [
+                {"type": "response.output_audio_transcript.delta", "delta": 123},
+                {"type": "response.done", "response": {"status": "completed"}},
+            ],
+            "missing string 'delta'",
+        ),
+        (
+            "non_string_transcript",
+            [
+                {"type": "conversation.item.input_audio_transcription.completed", "transcript": 42},
+                {"type": "response.done", "response": {"status": "completed"}},
+            ],
+            "non-string transcript",
+        ),
+        (
+            "partial_then_listen",
+            [
+                {"type": "response.output_audio_transcript.delta", "delta": '{"action":"click"'},
+                {"type": "response.listen"},
+            ],
+            "returned to listen after partial text",
+        ),
+        (
+            "trailing_silent_tag_not_stripped",
+            [
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "delta": '{"action":"click","x":500,"y":500}<|silent|>',
+                },
+                {"type": "response.done", "response": {"status": "completed"}},
+            ],
+            "invalid action JSON",
+        ),
+    ]
+
+    for label, events, match_err in fail_sequences:
+        close_codes: list[int | None] = []
+
+        async def _handler(
+            ws: Any,
+            evts: list[dict[str, Any]] = events,
+            codes: list[int | None] = close_codes,
+        ) -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif msg.get("type") == "input_audio_buffer.commit":
+                    for item in evts:
+                        await ws.send(json.dumps(item))
+            code = getattr(ws, "close_code", None)
+            if code is None and getattr(ws, "protocol", None) is not None:
+                code = ws.protocol.close_code
+            codes.append(code)
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+            bport = backend.sockets[0].getsockname()[1]
+            planner = RealtimeDuplexPlanner(
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    max_parse_retries=0,
+                )
+            )
+            with pytest.raises(PlannerError, match=match_err):
+                await planner.plan(TurnContext(f"s-{label}", 1, 1, "Click CONFIRM", frame))
+            await planner.close()
+        assert close_codes == [1000], f"{label} did not close cleanly with 1000"
+
+    # Clean response.listen and explicit null transcript succeed without error or cache pollution.
+    async def _listen_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif msg.get("type") == "input_audio_buffer.commit":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "transcript": None,
+                        }
+                    )
+                )
+                await ws.send(json.dumps({"type": "response.listen"}))
+
+    async with websockets.serve(_listen_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        res = await planner.plan(
+            TurnContext("s-listen", 1, 1, "Watch screen", frame, utterance_id="utt-null")
+        )
+        assert res.action.kind is ActionKind.NOOP
+        assert res.action.reason == "duplex_silent_gate"
+        assert len(planner.utterance_cache) == 0
+        await planner.close()
+
+    # Reject session.updated that never acknowledges text-only modalities on aura_silent.
+    async def _audio_mod_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "session.update":
+                await ws.send(
+                    json.dumps(
+                        {"type": "session.updated", "session": {"modalities": ["text", "audio"]}}
+                    )
+                )
+
+    async with websockets.serve(_audio_mod_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                turn_timeout_s=0.3,
+            )
+        )
+        with pytest.raises(PlannerError, match=r"timed out|session\.updated"):
+            await planner.plan(TurnContext("s-mod", 1, 1, "Click CONFIRM", frame))
+        await planner.close()
+
+
+@pytest.mark.asyncio
+async def test_single_gateway_dynamic_switching_between_single_aura_and_dual_brain() -> None:
+    seen_prompts: list[str] = []
+
+    async def _aura_handler(ws: Any) -> None:
+        is_dual = False
+        user_text = ""
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                eb = msg["session"]["extra_body"]
+                prompt = str(eb["aura_system_prompt"])
+                seen_prompts.append(prompt)
+                is_dual = "watcher" in prompt.lower()
+                user_text = str(eb["aura_user_text"])
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                if is_dual:
+                    delta = "<|respond|>Click CONFIRM button now"
+                elif "Step: 1" in user_text:
+                    delta = '<|respond|>{"action":"click","x":500,"y":500,"label":"CONFIRM"}'
+                else:
+                    delta = '<|respond|>{"action":"done","reason":"Single AURA done"}'
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_aura_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        grounder = ScriptedPlanner()
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="AURA_2",
+            profile="aura_silent",
+            mode="single",
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg, grounding_planner=grounder)
+        gw_cfg = AppSettings(
+            model=ModelSettings(provider="duplex", model="mock-scripted"),
+            duplex=duplex_cfg,
+            safety=SafetySettings(mode="autonomous"),
+        )
+        app = create_gateway_app(gw_cfg, planner=planner)
+
+        # Verify stateless /v1/plan supports both single and dual on the same gateway.
+        rt_http = VirtualDesktopRuntime()
+        frame_http = rt_http.capture_frame(1)
+        http_body = {
+            "goal": "Click CONFIRM",
+            "image_b64": base64.b64encode(frame_http.jpeg_bytes).decode("ascii"),
+            "width": frame_http.width,
+            "height": frame_http.height,
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            r_single = await client.post("/v1/plan", json={**http_body, "duplex_mode": "single"})
+            assert r_single.status_code == 200
+            assert r_single.json()["model"] == "AURA_2"
+            assert len(grounder.seen_turns) == 0
+
+            r_dual = await client.post("/v1/plan", json={**http_body, "duplex_mode": "dual"})
+            assert r_dual.status_code == 200
+            assert r_dual.json()["model"] == "AURA_2+mock-scripted"
+            assert len(grounder.seen_turns) == 1
+
+            r_bad = await client.post("/v1/plan", json={**http_body, "duplex_mode": "triple"})
+            assert r_bad.status_code == 400
+
+        # Verify live /ws/session controller switching single -> dual -> single on the same gateway.
+        grounder.seen_turns.clear()
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        try:
+            gport = server.servers[0].sockets[0].getsockname()[1]
+            gw_url = f"ws://127.0.0.1:{gport}/ws/session"
+
+            # 1) Default single mode (AURA directly) -> grounder NOT called.
+            rt1 = VirtualDesktopRuntime()
+            ctrl_single = MySkyController(rt1, gw_cfg)
+            s1 = await ctrl_single.run_goal("Click CONFIRM", gateway_url=gw_url)
+            assert s1.completed is True
+            assert s1.reason == "Single AURA done"
+            assert rt1.buttons[0].clicked_count == 1
+            assert len(grounder.seen_turns) == 0
+
+            # 2) Client switches to dual mode -> grounder called for both steps.
+            rt2 = VirtualDesktopRuntime()
+            dual_client_cfg = AppSettings(
+                duplex=DuplexSettings(mode="dual"),
+                safety=SafetySettings(mode="autonomous"),
+            )
+            ctrl_dual = MySkyController(rt2, dual_client_cfg)
+            s2 = await ctrl_dual.run_goal("Click CONFIRM", gateway_url=gw_url)
+            assert s2.completed is True
+            assert s2.reason == "Target confirmed"
+            assert rt2.buttons[0].clicked_count == 1
+            assert len(grounder.seen_turns) == 2
+
+            # 3) Client switches back to single mode -> grounder NOT called again.
+            rt3 = VirtualDesktopRuntime()
+            s3 = await MySkyController(rt3, gw_cfg).run_goal("Click CONFIRM", gateway_url=gw_url)
+            assert s3.completed is True
+            assert s3.reason == "Single AURA done"
+            assert rt3.buttons[0].clicked_count == 1
+            assert len(grounder.seen_turns) == 2
+        finally:
+            server.should_exit = True
+            await task
+
+
+@pytest.mark.asyncio
+async def test_dual_mode_fails_closed_when_gateway_unsupported() -> None:
+    # 1) Single-only duplex gateway rejects dual requests on /v1/plan and /ws/session.
+    single_only_cfg = AppSettings(
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(mode="single", model="AURA_2"),
+        safety=SafetySettings(mode="autonomous"),
+    )
+    app_single = create_gateway_app(single_only_cfg)
+    rt_http = VirtualDesktopRuntime()
+    f_http = rt_http.capture_frame(1)
+    with TestClient(app_single) as client:
+        resp = client.post(
+            "/v1/plan",
+            json={
+                "goal": "Click CONFIRM",
+                "image_b64": base64.b64encode(f_http.jpeg_bytes).decode("ascii"),
+                "duplex_mode": "dual",
+            },
+        )
+        assert resp.status_code == 400
+        assert "not available" in resp.json()["detail"]
+
+    # 2) Non-duplex mock gateway works with default single and fails closed on dual.
+    mock_cfg = AppSettings(
+        model=ModelSettings(provider="mock"),
+        safety=SafetySettings(mode="autonomous"),
+    )
+    app_mock = create_gateway_app(mock_cfg)
+    server = uvicorn.Server(uvicorn.Config(app_mock, host="127.0.0.1", port=0, log_level="error"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    try:
+        gport = server.servers[0].sockets[0].getsockname()[1]
+        gw_url = f"ws://127.0.0.1:{gport}/ws/session"
+
+        rt_ok = VirtualDesktopRuntime()
+        ok_summary = await MySkyController(
+            rt_ok,
+            AppSettings(
+                duplex=DuplexSettings(mode="single"), safety=SafetySettings(mode="autonomous")
+            ),
+        ).run_goal("Click CONFIRM", gateway_url=gw_url)
+        assert ok_summary.completed is True
+        assert rt_ok.buttons[0].clicked_count == 1
+
+        rt_fail = VirtualDesktopRuntime()
+        fail_summary = await MySkyController(
+            rt_fail,
+            AppSettings(
+                duplex=DuplexSettings(mode="dual"), safety=SafetySettings(mode="autonomous")
+            ),
+        ).run_goal("Click CONFIRM", gateway_url=gw_url)
+        assert fail_summary.completed is False
+        assert "dual_mode_unsupported" in fail_summary.reason
+        assert rt_fail.buttons[0].clicked_count == 0
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_decode() -> None:
+    frame = VirtualDesktopRuntime().capture_frame(1)
+    click_json = '{"action":"click","x":500,"y":500}'
+    tagged_click = f"<|respond|>{click_json}"
+
+    # 1) Explicit null / non-string / contradicting text-done events must fail closed.
+    done_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+        (
+            "output_audio_transcript_done_null",
+            [
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "t1",
+                    "delta": tagged_click,
+                },
+                {
+                    "type": "response.output_audio_transcript.done",
+                    "response_id": "t1",
+                    "transcript": None,
+                },
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "non-string 'transcript'",
+        ),
+        (
+            "transcript_done_text_cannot_mask_null_transcript",
+            [
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "t1",
+                    "delta": tagged_click,
+                },
+                {
+                    "type": "response.output_audio_transcript.done",
+                    "response_id": "t1",
+                    "text": tagged_click,
+                    "transcript": None,
+                },
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "non-string 'transcript'",
+        ),
+        (
+            "legacy_audio_transcript_done_null",
+            [
+                {
+                    "type": "response.audio_transcript.delta",
+                    "response_id": "t1",
+                    "delta": tagged_click,
+                },
+                {
+                    "type": "response.audio_transcript.done",
+                    "response_id": "t1",
+                    "transcript": None,
+                },
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "non-string 'transcript'",
+        ),
+        (
+            "text_done_null",
+            [
+                {"type": "response.text.delta", "response_id": "t1", "delta": click_json},
+                {"type": "response.text.done", "response_id": "t1", "text": None},
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "non-string 'text'",
+        ),
+        (
+            "done_contradicts_deltas_silent",
+            [
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "t1",
+                    "delta": tagged_click,
+                },
+                {
+                    "type": "response.output_audio_transcript.done",
+                    "response_id": "t1",
+                    "transcript": "<|silent|>",
+                },
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "contradicted streamed deltas",
+        ),
+        (
+            "done_contradicts_deltas_risk_flag",
+            [
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "t1",
+                    "delta": tagged_click,
+                },
+                {
+                    "type": "response.output_audio_transcript.done",
+                    "response_id": "t1",
+                    "transcript": '<|respond|>{"action":"click","x":500,"y":500,"risk":"destructive"}',
+                },
+                {"type": "response.done", "response": {"id": "t1", "status": "completed"}},
+            ],
+            "contradicted streamed deltas",
+        ),
+    ]
+
+    for label, evts, match_err in done_cases:
+        close_codes: list[int | None] = []
+
+        async def _done_handler(
+            ws: Any,
+            seq: list[dict[str, Any]] = evts,
+            codes: list[int | None] = close_codes,
+        ) -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif msg.get("type") == "input_audio_buffer.commit":
+                    for item in seq:
+                        await ws.send(json.dumps(item))
+            code = getattr(ws, "close_code", None)
+            if code is None and getattr(ws, "protocol", None) is not None:
+                code = ws.protocol.close_code
+            codes.append(code)
+
+        async with websockets.serve(_done_handler, "127.0.0.1", 0) as backend:
+            bport = backend.sockets[0].getsockname()[1]
+            planner = RealtimeDuplexPlanner(
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    max_parse_retries=0,
+                )
+            )
+            with pytest.raises(PlannerError, match=match_err):
+                await planner.plan(TurnContext(f"s-{label}", 1, 1, "Click CONFIRM", frame))
+            await planner.close()
+        assert close_codes == [1000], label
+
+    # 2) Premature audio/text output before session.updated fails BEFORE uploading any frame.
+    handshake_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+        (
+            "audio_before_session_ack",
+            [
+                {"type": "session.created"},
+                {"type": "response.output_audio.delta", "delta": "AAAA"},
+                {"type": "session.updated", "session": {"modalities": ["text"]}},
+            ],
+            "unexpected audio",
+        ),
+        (
+            "bad_delta_before_session_ack",
+            [
+                {"type": "session.created"},
+                {"type": "response.output_audio_transcript.delta", "delta": 3},
+                {"type": "session.updated", "session": {"modalities": ["text"]}},
+            ],
+            "missing string 'delta'",
+        ),
+        (
+            "duplicate_text_modality_rejected",
+            [
+                {"type": "session.created"},
+                {"type": "session.updated", "session": {"modalities": ["text", "text"]}},
+            ],
+            r"timed out|session\.updated",
+        ),
+    ]
+
+    for label, pre_evts, match_err in handshake_cases:
+        seen_client_types: list[str] = []
+        close_codes = []
+
+        async def _hs_handler(
+            ws: Any,
+            seq: list[dict[str, Any]] = pre_evts,
+            seen: list[str] = seen_client_types,
+            codes: list[int | None] = close_codes,
+        ) -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                seen.append(str(msg.get("type")))
+                if msg.get("type") == "session.update":
+                    for item in seq:
+                        await ws.send(json.dumps(item))
+            code = getattr(ws, "close_code", None)
+            if code is None and getattr(ws, "protocol", None) is not None:
+                code = ws.protocol.close_code
+            codes.append(code)
+
+        async with websockets.serve(_hs_handler, "127.0.0.1", 0) as backend:
+            bport = backend.sockets[0].getsockname()[1]
+            planner = RealtimeDuplexPlanner(
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    max_parse_retries=0,
+                    turn_timeout_s=0.25,
+                )
+            )
+            with pytest.raises(PlannerError, match=match_err):
+                await planner.plan(TurnContext(f"s-{label}", 1, 1, "Click CONFIRM", frame))
+            await planner.close()
+        assert seen_client_types == ["session.update"], label
+        assert close_codes == [1000], label
+
+    # 3) Strict UTF-8 binary event decode and duplicate JSON key rejection.
+    raw_cases: list[tuple[str, bytes | str, str]] = [
+        (
+            "invalid_utf8_bytes",
+            b'{"type":"response.done","response":{"status":"compl\xffeted"}}',
+            "invalid UTF-8",
+        ),
+        (
+            "duplicate_status_key",
+            '{"type":"response.done","response":{"status":"failed","status":"completed"}}',
+            "malformed JSON",
+        ),
+    ]
+
+    for label, raw_event, match_err in raw_cases:
+
+        async def _raw_handler(ws: Any, payload: bytes | str = raw_event) -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif msg.get("type") == "input_audio_buffer.commit":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": tagged_click,
+                            }
+                        )
+                    )
+                    await ws.send(payload)
+
+        async with websockets.serve(_raw_handler, "127.0.0.1", 0) as backend:
+            bport = backend.sockets[0].getsockname()[1]
+            planner = RealtimeDuplexPlanner(
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    max_parse_retries=0,
+                )
+            )
+            with pytest.raises(PlannerError, match=match_err):
+                await planner.plan(TurnContext(f"s-{label}", 1, 1, "Click CONFIRM", frame))
+            await planner.close()
+
+
+@pytest.mark.asyncio
+async def test_demo_ignores_env_dual_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mysky.cli import _run_demo
+
+    monkeypatch.setenv("MYSKY_DUPLEX_MODE", "dual")
+    rc = await _run_demo()
+    assert rc == 0

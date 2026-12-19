@@ -1130,9 +1130,30 @@ class MySkyController:
                             f"Gateway welcome handshake invalid 'session_id': {exc}"
                         ) from exc
 
-                    await ws.send(
-                        json.dumps({"type": "goal.set", "goal": goal, "revision": active_rev})
+                    raw_modes = welcome.get("duplex_modes")
+                    advertised_modes = (
+                        [str(m) for m in raw_modes if isinstance(m, str)]
+                        if isinstance(raw_modes, list)
+                        else []
                     )
+                    desired_mode = self.settings.duplex.mode
+                    goal_payload: dict[str, Any] = {
+                        "type": "goal.set",
+                        "goal": goal,
+                        "revision": active_rev,
+                    }
+                    if advertised_modes:
+                        goal_payload["duplex_mode"] = desired_mode
+                    elif desired_mode == "dual":
+                        return self._fail(
+                            goal,
+                            0,
+                            active_rev,
+                            "gateway_error: dual_mode_unsupported",
+                            receipts,
+                        )
+
+                    await ws.send(json.dumps(goal_payload))
                     goal_ack = await self._recv_or_cancel(ws, token)
                     if goal_ack is None:
                         return await self._cancel_summary(ws, goal, 0, token, receipts)

@@ -17,35 +17,51 @@ from .realtime_adapter import RealtimeDuplexPlanner
 
 
 def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
-    """Create an in-process mock `/v1/realtime?duplex=1` endpoint that records audio upload counts."""
+    """Create an in-process mock `/v1/realtime?duplex=1` server supporting `aura_silent` & `minicpm_tdm`."""
 
     async def _handler(ws: Any) -> None:
         # Emit an unsolicited session.created to verify handshake resilience.
         await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
 
-        saw_audio = False
+        saw_speech = False
         is_dual = False
+        is_aura = False
+        aura_user_text = ""
         last_item_text = ""
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
                 session_cfg = msg.get("session") or {}
-                instructions = str(session_cfg.get("instructions") or "")
+                extra_body = session_cfg.get("extra_body")
+                if isinstance(extra_body, dict) and "aura_system_prompt" in extra_body:
+                    is_aura = True
+                    instructions = str(extra_body.get("aura_system_prompt") or "")
+                    aura_user_text = str(extra_body.get("aura_user_text") or "")
+                else:
+                    instructions = str(session_cfg.get("instructions") or "")
                 is_dual = "watcher" in instructions.lower()
                 await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
             elif mtype == "input_audio_buffer.append":
-                saw_audio = True
-                stats["audio_uploads"] += 1
+                if is_aura:
+                    if msg.get("is_speech") is True:
+                        saw_speech = True
+                        stats["audio_uploads"] += 1
+                else:
+                    saw_speech = True
+                    stats["audio_uploads"] += 1
             elif mtype == "conversation.item.create":
                 item = msg.get("item") or {}
                 parts = item.get("content") or []
                 if parts and isinstance(parts[0], dict):
                     last_item_text = str(parts[0].get("text") or "")
-            elif mtype == "response.create":
-                resp = msg.get("response") or {}
-                user_text = str(resp.get("aura_user_text") or last_item_text)
-                if saw_audio:
+            elif (
+                mtype == "input_audio_buffer.commit"
+                and is_aura
+                and msg.get("create_response") is True
+            ) or mtype == "response.create":
+                user_text = aura_user_text if is_aura else last_item_text
+                if saw_speech:
                     await ws.send(
                         json.dumps(
                             {
@@ -55,6 +71,9 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                         )
                     )
                 if "SILENT_CHECK" in user_text:
+                    if is_aura:
+                        await ws.send(json.dumps({"type": "response.listen"}))
+                        continue
                     delta = "<|silent|>"
                 elif is_dual:
                     delta = "Click CONFIRM button"
@@ -62,7 +81,17 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                     delta = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
                 else:
                     delta = json.dumps({"action": "done", "reason": "Confirmed via duplex"})
-                await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
+                if is_aura:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": f"<|respond|>{delta}",
+                            }
+                        )
+                    )
+                else:
+                    await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
                 await ws.send(
                     json.dumps({"type": "response.done", "response": {"status": "completed"}})
                 )
@@ -91,13 +120,15 @@ async def run_duplex_bench(
 
         t0 = time.perf_counter()
         frame1 = runtime.capture_frame(1)
+        # Non-zero synthetic PCM16 utterance clip (RMS > 0.002) for realistic speech detection.
+        synthetic_speech = b"\x00\x04" * 320
 
         # Turn 0: cognitive silent gate check
         silent_res = await planner.plan(
             TurnContext(session_id="bench", revision=1, step=0, goal="SILENT_CHECK", frame=frame1)
         )
 
-        # Turn 1: initial spoken utterance (uploads synthetic silent PCM16 once)
+        # Turn 1: initial spoken utterance (uploads synthetic PCM16 once)
         step1_res = await planner.plan(
             TurnContext(
                 session_id="bench",
@@ -106,7 +137,7 @@ async def run_duplex_bench(
                 goal="Click CONFIRM button",
                 frame=frame1,
                 utterance_id="utt-1",
-                audio_pcm16=b"\x00\x00" * 320,
+                audio_pcm16=synthetic_speech,
             )
         )
         runtime.dispatch(step1_res.action, "bench-1")
@@ -121,7 +152,7 @@ async def run_duplex_bench(
                 goal="Click CONFIRM button",
                 frame=frame2,
                 utterance_id="utt-1",
-                audio_pcm16=b"\x00\x00" * 320,
+                audio_pcm16=synthetic_speech,
             )
         )
         total_ms = (time.perf_counter() - t0) * 1000.0

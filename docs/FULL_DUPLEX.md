@@ -8,17 +8,20 @@ This experimental branch extends `MySky`'s stable core with a generic **per-turn
 
 | Profile | Streaming Pattern | Cognitive Gate | Key Protocol Parameters |
 | :--- | :--- | :--- | :--- |
-| `aura_silent` | Multi-stage asynchronous backend (e.g., AURA-style servers) | Silent / listen token suppression or explicit opt-in force-respond | `modalities=["text"]` (silent CUA without TTS audio), single latest frame (`1f`), `temperature=0.0`, plus AURA/vLLM-Omni server extensions `aura_force_respond` & `aura_user_text` |
-| `minicpm_tdm` | Time-division multiplexed (TDM) frame/audio slices | Native `<|listen|>` / `<|silent|>` tokens mapped to `ActionKind.NOOP` | Standard `conversation.item.create` + `input_video_frame.append` + `input_audio_buffer.append` + `modalities=["text"]` |
+| `aura_silent` | Multi-stage asynchronous backend (AURA / `vLLM-Omni` Realtime) | Native `response.listen` / `response.model_listen`, `<|silent|>` tokens, or explicit opt-in force-respond | `session.update` sends `modalities=["text"]` and `session.extra_body` (`auto_response`, `aura_system_prompt`, `disable_tts=True`, `aura_force_respond`, `aura_user_text`, `aura_temperature`) and verifies returned `session.modalities == ["text"]`; frame + speech PCM16 (or 120 ms silent PCM16 pad) submitted via `input_audio_buffer.append` (`video_frames`, `is_speech`) + `input_audio_buffer.commit(create_response=True)`; streams `response.output_audio_transcript.delta` / `response.audio_transcript.delta` / `response.output_text.delta`, strips outer `<|respond|>` tags, and rejects unexpected `response.output_audio.delta` |
+| `minicpm_tdm` | Time-division multiplexed (TDM) frame/audio slices | Native `<|listen|>` / `<|silent|>` tokens mapped to `ActionKind.NOOP` | Standard `conversation.item.create` + `input_video_frame.append` + `input_audio_buffer.append` + `response.create` with `modalities=["text"]` |
 
 ## Response Status Safety
 
-On `response.done`, the adapter strictly requires an explicit `response.status == "completed"` string. Missing `response`, missing/null/empty/boolean `status`, or any non-`completed` status (`cancelled`, `failed`, `incomplete`) closes the WebSocket cleanly (`1000`), discards partial text, and raises `PlannerError`.
+On `response.done` / `response.completed`, the adapter strictly requires an explicit `response.status == "completed"` string. Missing `response`, missing/null/empty/boolean `status`, any non-`completed` status (`cancelled`, `failed`, `incomplete`), malformed non-string deltas, `response.listen` after partial text, or unexpected audio chunks (`response.output_audio.delta`) close the WebSocket cleanly (`1000`), discard partial text, and raise `PlannerError`.
 
-## Single vs Dual Execution Modes
+## Single vs Dual Execution Modes (Dynamic Client Switching)
 
-- **`single` mode**: The external Omni backend emits canonical `mysky.v1` JSON actions directly (`click`, `type_text`, `hotkey`, `done`, `noop`).
-- **`dual` mode**: The external Omni backend filters silent screens or extracts spoken intent; whenever a turn passes the silent gate, precision `0..1000` coordinate grounding is delegated to any configured `VisionPlanner`.
+A single `mysky gateway --provider duplex` instance supports dynamic per-goal/per-turn switching between **`single` (default)** and **`dual`** whenever a grounding vision model is configured (`MYSKY_MODEL_BASE_URL` + `MYSKY_MODEL_NAME`):
+
+- **`single` mode (default)**: The external Omni backend emits canonical `mysky.v1` JSON actions directly (`click`, `type_text`, `hotkey`, `done`, `noop`).
+- **`dual` mode**: The external Omni backend filters silent screens or extracts spoken/visual intent; whenever a turn passes the silent gate, precision `0..1000` coordinate grounding is delegated to the configured `VisionPlanner`.
+- **Capability discovery & selection**: `/healthz` and `/ws/session` `welcome` advertise `duplex_mode` (default) and `duplex_modes` (`["single"]` or `["single", "dual"]`). Clients select the mode via `goal.set` / `turn.request` / `POST /v1/plan` (`duplex_mode`), `mysky run --duplex-mode single|dual`, or the desktop HUD / Preferences switcher. Requesting `dual` on a gateway without a configured grounding backend fails closed with a clear error.
 
 ## Continuous-Mode Utterance ASR Caching
 

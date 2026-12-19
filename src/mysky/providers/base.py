@@ -25,6 +25,7 @@ class TurnContext:
     utterance_id: str = ""
     audio_pcm16: bytes | None = None
     platform_os: str = ""
+    duplex_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,14 @@ class VisionPlanner(ABC):
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         """Propose a single canonical `DesktopAction` for the given screen turn."""
         raise NotImplementedError
+
+    def supported_duplex_modes(self) -> tuple[str, ...]:
+        """Return dynamically selectable duplex modes supported by this planner (empty if N/A)."""
+        return ()
+
+    def default_duplex_mode(self) -> str:
+        """Return the default duplex mode when `supported_duplex_modes()` is non-empty."""
+        return ""
 
     def on_revision_reset(self, session_id: str, revision: int) -> None:
         """Hook invoked when a session starts a new goal or cancels an active one."""

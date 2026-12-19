@@ -14,10 +14,31 @@ SILENT_TOKENS: frozenset[str] = frozenset(
     }
 )
 
+_RESPOND_BOUNDARY_TAGS: tuple[str, ...] = ("<|respond|>", "</|respond|>")
+
+
+def strip_duplex_control_tags(text: str) -> str:
+    """Strip outer full-duplex response boundary tags (e.g. `<|respond|>`) without altering body."""
+    cleaned = (text or "").strip()
+    changed = True
+    while changed and cleaned:
+        changed = False
+        low = cleaned.lower()
+        for tag in _RESPOND_BOUNDARY_TAGS:
+            if low.startswith(tag):
+                cleaned = cleaned[len(tag) :].strip()
+                low = cleaned.lower()
+                changed = True
+            if low.endswith(tag):
+                cleaned = cleaned[: -len(tag)].strip()
+                low = cleaned.lower()
+                changed = True
+    return cleaned
+
 
 def is_silent_output(text: str) -> bool:
     """Return True when a duplex model intentionally suppresses output (cognitive gate)."""
-    normalized = text.strip().lower()
+    normalized = strip_duplex_control_tags(text).lower()
     if not normalized:
         return True
     return normalized in SILENT_TOKENS

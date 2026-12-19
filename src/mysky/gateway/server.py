@@ -25,7 +25,7 @@ from ..audio import (
     should_suppress_transcript,
 )
 from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
-from ..config import AppSettings
+from ..config import AppSettings, ModelSettings
 from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
@@ -55,6 +55,7 @@ class StatelessPlanRequest(BaseModel):
     platform_os: str = ""
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
+    duplex_mode: str | None = None
 
 
 @dataclass
@@ -63,6 +64,7 @@ class SessionState:
     goal: str = ""
     revision: int = 0
     step: int = 0
+    duplex_mode: str = ""
     latest_frame: FrameRecord | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
 
@@ -74,13 +76,47 @@ class GatewayAppState:
     asr: ASRBackend | None = None
 
 
+def _has_configured_grounding_model(model_cfg: ModelSettings) -> bool:
+    """Return True when a non-placeholder grounding vision backend is configured for dual mode."""
+    model_name = model_cfg.model.strip()
+    return bool(model_cfg.base_url.strip() and model_name and model_name != "your-vision-model")
+
+
 def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
     if settings.model.provider == "duplex":
-        grounder = OpenAICompatPlanner(settings.model) if settings.duplex.mode == "dual" else None
+        grounder = (
+            OpenAICompatPlanner(settings.model)
+            if settings.duplex.mode == "dual" or _has_configured_grounding_model(settings.model)
+            else None
+        )
         return RealtimeDuplexPlanner(settings.duplex, grounding_planner=grounder)
     return OpenAICompatPlanner(settings.model)
+
+
+def _parse_optional_duplex_mode(raw: Any, planner: VisionPlanner) -> str:
+    """Validate optional per-goal/per-turn `duplex_mode` against gateway planner capabilities."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise ProtocolError(f"Wire field 'duplex_mode' must be a string, got {raw!r}")
+    mode = raw.strip().lower()
+    if not mode:
+        return ""
+    if mode not in {"single", "dual"}:
+        raise ProtocolError(f"Wire field 'duplex_mode' must be 'single' or 'dual', got {raw!r}")
+    supported = planner.supported_duplex_modes()
+    if supported:
+        if mode not in supported:
+            raise ProtocolError(
+                f"Duplex mode {mode!r} is not available on this gateway "
+                f"(supported: {', '.join(supported)})"
+            )
+        return mode
+    if mode == "dual":
+        raise ProtocolError("Duplex mode 'dual' is not supported by this gateway")
+    return ""
 
 
 def _build_default_asr(settings: AppSettings) -> ASRBackend | None:
@@ -180,11 +216,17 @@ def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool, action_kind: 
 
 
 def _reset_session(
-    session: SessionState, *, revision: int, goal: str, planner: VisionPlanner
+    session: SessionState,
+    *,
+    revision: int,
+    goal: str,
+    planner: VisionPlanner,
+    duplex_mode: str = "",
 ) -> None:
     session.revision = revision
     session.goal = goal
     session.step = 0
+    session.duplex_mode = duplex_mode
     session.latest_frame = None
     session.history.clear()
     planner.on_revision_reset(session.session_id, session.revision)
@@ -258,9 +300,14 @@ def create_gateway_app(
             "max_fps": cfg.gateway.max_fps,
             "max_frame_width": cfg.gateway.max_frame_width,
         }
-        if cfg.model.provider == "duplex":
+        supported_modes = list(active_planner.supported_duplex_modes())
+        if cfg.model.provider == "duplex" or supported_modes:
             info["duplex_profile"] = cfg.duplex.profile
-            info["duplex_mode"] = cfg.duplex.mode
+            info["duplex_mode"] = active_planner.default_duplex_mode() or cfg.duplex.mode
+            info["duplex_modes"] = supported_modes or [cfg.duplex.mode]
+            grounder = getattr(active_planner, "grounding_planner", None)
+            if grounder is not None:
+                info["grounding_model"] = grounder.model_name
         return info
 
     @app.post("/v1/plan")
@@ -270,6 +317,10 @@ def create_gateway_app(
     ) -> dict[str, Any]:
         if not _check_bearer(cfg.gateway.auth_token, authorization):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        try:
+            req_duplex_mode = _parse_optional_duplex_mode(req.duplex_mode, active_planner)
+        except ProtocolError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             jpeg_bytes = base64.b64decode(req.image_b64, validate=True)
         except Exception as exc:
@@ -292,6 +343,7 @@ def create_gateway_app(
             frame=frame,
             history=tuple(req.history[-8:]),
             platform_os=req.platform_os[:32],
+            duplex_mode=req_duplex_mode,
         )
         try:
             result = await active_planner.plan(ctx)
@@ -365,16 +417,26 @@ def create_gateway_app(
                     }
                 )
                 return
+            req_mode = _parse_optional_duplex_mode(msg.get("duplex_mode"), active_planner)
             goal_text = str(msg.get("goal") or "").strip()
-            _reset_session(session, revision=req_rev, goal=goal_text, planner=active_planner)
-            await ws.send_json(
-                {
-                    "type": "goal.ack",
-                    "session_id": session.session_id,
-                    "revision": session.revision,
-                    "goal": session.goal,
-                }
+            _reset_session(
+                session,
+                revision=req_rev,
+                goal=goal_text,
+                planner=active_planner,
+                duplex_mode=req_mode,
             )
+            ack_payload: dict[str, Any] = {
+                "type": "goal.ack",
+                "session_id": session.session_id,
+                "revision": session.revision,
+                "goal": session.goal,
+            }
+            if active_planner.supported_duplex_modes():
+                ack_payload["duplex_mode"] = (
+                    session.duplex_mode or active_planner.default_duplex_mode()
+                )
+            await ws.send_json(ack_payload)
             return
 
         if mtype == "goal.cancel":
@@ -436,6 +498,10 @@ def create_gateway_app(
             if session.latest_frame is None:
                 await ws.send_json({"type": "error", "detail": "No frame received yet"})
                 return
+            turn_mode = (
+                _parse_optional_duplex_mode(msg.get("duplex_mode"), active_planner)
+                or session.duplex_mode
+            )
             audio_pcm16: bytes | None = None
             raw_audio = msg.get("audio_b64")
             if isinstance(raw_audio, str) and raw_audio:
@@ -456,6 +522,7 @@ def create_gateway_app(
                 utterance_id=str(msg.get("utterance_id") or ""),
                 audio_pcm16=audio_pcm16,
                 platform_os=str(msg.get("platform_os") or "")[:32],
+                duplex_mode=turn_mode,
             )
             try:
                 res = await active_planner.plan(ctx)
@@ -497,18 +564,24 @@ def create_gateway_app(
 
         await ws.accept()
         session = SessionState(session_id=f"sess-{secrets.token_hex(6)}")
-        await ws.send_json(
-            {
-                "type": "welcome",
-                "v": PROTOCOL_VERSION,
-                "session_id": session.session_id,
-                "model": active_planner.model_name,
-                "limits": {
-                    "max_fps": cfg.gateway.max_fps,
-                    "max_frame_width": cfg.gateway.max_frame_width,
-                },
-            }
-        )
+        welcome_payload: dict[str, Any] = {
+            "type": "welcome",
+            "v": PROTOCOL_VERSION,
+            "session_id": session.session_id,
+            "model": active_planner.model_name,
+            "limits": {
+                "max_fps": cfg.gateway.max_fps,
+                "max_frame_width": cfg.gateway.max_frame_width,
+            },
+        }
+        supported_modes = list(active_planner.supported_duplex_modes())
+        if cfg.model.provider == "duplex" or supported_modes:
+            welcome_payload["duplex_mode"] = active_planner.default_duplex_mode() or cfg.duplex.mode
+            welcome_payload["duplex_modes"] = supported_modes or [cfg.duplex.mode]
+            grounder = getattr(active_planner, "grounding_planner", None)
+            if grounder is not None:
+                welcome_payload["grounding_model"] = grounder.model_name
+        await ws.send_json(welcome_payload)
 
         try:
             while True:
