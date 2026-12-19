@@ -18,10 +18,16 @@ from .protocol import (
 RISKY_HOTKEY_COMBOS: frozenset[frozenset[str]] = frozenset(
     {
         frozenset({"cmd", "q"}),
+        frozenset({"ctrl", "q"}),
+        frozenset({"cmd", "w"}),
+        frozenset({"ctrl", "w"}),
         frozenset({"alt", "f4"}),
         frozenset({"cmd", "shift", "w"}),
+        frozenset({"ctrl", "shift", "w"}),
         frozenset({"ctrl", "alt", "delete"}),
         frozenset({"cmd", "backspace"}),
+        frozenset({"cmd", "shift", "backspace"}),
+        frozenset({"shift", "delete"}),
     }
 )
 
@@ -121,7 +127,8 @@ class SafetyGuard:
           2. Physical pointer displacement check (immediate yield on human takeover).
           3. Read-only Guide mode filter.
           4. Static-screen repeated-click loop breaker.
-          5. Destructive hotkey/text confirmation gate (bypassed only in `autonomous` mode).
+          5. Destructive action confirmation gate (model-annotated `risk='destructive'` plus
+             deterministic OS hotkey/shell floor; bypassed only in `autonomous` mode).
         """
         live_verdict = self.check_live_dispatch_invariants(
             window_title=window_title,
@@ -174,7 +181,7 @@ class SafetyGuard:
             canonical_keys = ()
 
         risk_reason = self._destructive_reason(action, canonical_keys)
-        if risk_reason and self.settings.require_confirm_for_destructive:
+        if risk_reason:
             if self.settings.mode == "autonomous":
                 return SafetyVerdict(allowed=True, reason="autonomous")
             if self.confirm_callback is not None:
@@ -197,6 +204,15 @@ class SafetyGuard:
     def _destructive_reason(
         self, action: DesktopAction, canonical_keys: tuple[str, ...] = ()
     ) -> str | None:
+        """Identify destructive actions via VLM semantic `risk` tags and deterministic OS floors.
+
+        Open-ended visual UI semantics (e.g. clicking 'OK' inside a delete confirmation modal or an
+        unlabeled red trash icon) are judged by the multimodal planner via `action.risk ==
+        'destructive'` rather than brittle keyword regexes; deterministic OS shortcuts and shell
+        footguns remain enforced locally as a defense-in-depth floor.
+        """
+        if action.kind not in READ_ONLY_ACTIONS and action.risk == "destructive":
+            return f"model-flagged destructive {action.kind.value}"
         if action.kind is ActionKind.HOTKEY:
             keys = canonical_keys or parse_canonical_hotkey(action.keys)
             combo = frozenset(keys)

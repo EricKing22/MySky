@@ -48,7 +48,6 @@ export interface UiSettingsPatch {
   voice_auto_send?: boolean;
   voice_tts?: boolean;
   safety_mode?: SafetyMode;
-  confirm_destructive?: boolean;
   takeover_guard?: boolean;
   record_session?: boolean;
   gateway_url?: string;

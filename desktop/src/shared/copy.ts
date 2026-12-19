@@ -145,6 +145,9 @@ export function humanizeNoticeText(raw: string): string {
   }
   const riskyKeyMatch = text.match(/^risky hotkey\s+(.+)$/i);
   if (riskyKeyMatch) return `检测到高风险快捷键（${riskyKeyMatch[1].trim()}），需要确认后执行。`;
+  if (/^model-flagged destructive\b/i.test(text)) {
+    return "模型判定该操作存在破坏性风险，需要确认后执行。";
+  }
   if (/^potentially destructive text\b/i.test(text)) return "检测到高风险命令输入，需要确认后执行。";
   if (/^user denied risky action:/i.test(text)) return "已拒绝执行高风险操作。";
   if (/^guide mode\b/i.test(text)) return "当前为仅标注指导模式，未执行物理操作。";
@@ -171,6 +174,10 @@ export function humanizeNoticeText(raw: string): string {
     const kind = coordAction[1].toLowerCase();
     const verb = kind === "double_click" ? "双击" : kind === "right_click" ? "右键点击" : "点击";
     return `${verb} (${coordAction[2]}, ${coordAction[3]})`;
+  }
+  const dragAction = text.match(/^drag\s*\((\d+,\s*\d+)\)\s*->\s*\((\d+,\s*\d+)\)$/i);
+  if (dragAction) {
+    return `拖动 (${dragAction[1]}) → (${dragAction[2]})`;
   }
   const structuredType = text.match(/^type_text\s*\((replace\s+)?(\d+)\s+chars\):\s*(.+)$/i);
   if (structuredType) {

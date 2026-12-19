@@ -115,6 +115,14 @@ test("humanizeProbeError localizes backend probe failure strings into Chinese", 
   );
   assert.match(humanizeProbeError("Gateway URL is malformed"), /格式无效/);
   assert.match(humanizeProbeError("Invalid IPv6 URL"), /格式无效/);
+  assert.equal(
+    humanizeNoticeText("model-flagged destructive click"),
+    "模型判定该操作存在破坏性风险，需要确认后执行。",
+  );
+  assert.equal(
+    humanizeNoticeText("drag (100, 120) -> (420, 480)"),
+    "拖动 (100, 120) → (420, 480)",
+  );
 });
 
 test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRON_DATA", async () => {

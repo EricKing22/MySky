@@ -49,3 +49,28 @@ def test_parse_action_payload_rejects_malformed_or_trailing() -> None:
         parse_action_payload('{"action": "done"} trailing junk')
     with pytest.raises(ProtocolError):
         DesktopAction.from_dict({"action": "open_app"})  # missing text
+
+
+def test_action_risk_field_roundtrip_and_strict_validation() -> None:
+    safe_act = parse_action_payload('{"action": "click", "x": 100, "y": 200, "label": "确定"}')
+    assert safe_act.risk == "safe"
+    assert "risk" not in safe_act.to_dict()
+
+    risky_act = parse_action_payload(
+        '{"action": "click", "x": 500, "y": 620, "label": "确定", "risk": "DESTRUCTIVE"}'
+    )
+    assert risky_act.risk == "destructive"
+    assert risky_act.to_dict()["risk"] == "destructive"
+
+    for bad in (None, "", " ", True, False, 1, "high"):
+        with pytest.raises(ProtocolError):
+            DesktopAction.from_dict({"action": "click", "x": 100, "y": 200, "risk": bad})
+
+    for dup_payload in (
+        '{"action": "click", "x": 100, "y": 200, "risk": "destructive", "risk": "safe"}',
+        '{"action": "click", "x": 100, "y": 200, "risk": "safe", "risk": "destructive"}',
+        '{"action": "click", "x": 100, "y": 200, "risk": false, "risk": "safe"}',
+        '{"action": "click", "x": 100, "y": 200, "risk": null, "risk": "safe"}',
+    ):
+        with pytest.raises(ProtocolError, match="Duplicate JSON key"):
+            parse_action_payload(dup_payload)

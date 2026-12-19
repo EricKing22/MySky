@@ -70,7 +70,6 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "voice_auto_send",
     "voice_tts",
     "safety_mode",
-    "confirm_destructive",
     "takeover_guard",
     "record_session",
     "max_fps",
@@ -294,6 +293,12 @@ class UiSettings(BaseModel):
         _, _, _, normalized = parse_gateway_url(value)
         return normalized
 
+    @field_validator("confirm_destructive")
+    @classmethod
+    def _enforce_confirm_destructive(cls, _value: bool) -> bool:
+        # Destructive confirmation is mandatory in supervised mode (autonomous skips confirmation).
+        return True
+
     @field_validator("protected_titles")
     @classmethod
     def _normalize_protected_titles(cls, value: list[str]) -> list[str]:
@@ -305,7 +310,7 @@ class UiSettings(BaseModel):
         token = cfg.gateway.auth_token.strip()
         return cls(
             safety_mode=cfg.safety.mode,
-            confirm_destructive=cfg.safety.require_confirm_for_destructive,
+            confirm_destructive=True,
             gateway_url=cfg.gateway_url,
             gateway_auth_token=token,
             auth_token_source="env" if token else "none",
@@ -368,7 +373,6 @@ class UiSettingsPatch(BaseModel):
     voice_auto_send: bool | None = None
     voice_tts: bool | None = None
     safety_mode: SafetyMode | None = None
-    confirm_destructive: bool | None = None
     takeover_guard: bool | None = None
     record_session: bool | None = None
     gateway_url: str | None = None
@@ -583,6 +587,15 @@ def _describe_action_concrete(action: DesktopAction) -> str:
         return f"type_text ({mode}{len(action.text)} chars): {preview!r}"
     if action.kind is ActionKind.OPEN_APP:
         return f"open_app {action.text[:80]!r}"
+    if (
+        action.kind is ActionKind.DRAG
+        and action.target is not None
+        and action.end_target is not None
+    ):
+        return (
+            f"drag ({action.target.x}, {action.target.y}) -> "
+            f"({action.end_target.x}, {action.end_target.y})"
+        )
     if action.target is not None:
         base = f"{action.kind.value} ({action.target.x}, {action.target.y})"
         return f"{base} — {action.label}" if action.label else base

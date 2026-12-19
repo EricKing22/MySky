@@ -599,6 +599,9 @@ def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
         val = raw.get(key)
         if val is not None and isinstance(val, str | int | bool):
             out[key] = val[:40] if isinstance(val, str) else val
+    risk_val = raw.get("risk")
+    if isinstance(risk_val, str) and risk_val in {"safe", "destructive"}:
+        out["risk"] = risk_val
     keys = raw.get("keys")
     if isinstance(keys, list):
         out["keys"] = [str(k)[:24] for k in keys[:6]]
