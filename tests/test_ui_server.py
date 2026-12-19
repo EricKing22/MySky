@@ -73,6 +73,8 @@ def test_gateway_url_derivation_and_validation() -> None:
         parse_gateway_url("wss://gpu.example.com/ws/session?api-key=abc")
     with pytest.raises(ValueError, match="Unsupported gateway URL scheme"):
         parse_gateway_url("file:///etc/passwd")
+    with pytest.raises(ValueError, match="Gateway URL is malformed"):
+        parse_gateway_url("ws://[")
 
 
 def test_empty_explicit_ui_token_rejected(tmp_path: pathlib.Path) -> None:
@@ -1016,3 +1018,41 @@ async def test_cli_override_disk_missing_url_delete_and_supersede_confirm_and_tr
     finally:
         gw_srv.should_exit = True
         await gw_task
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_monotonic_status_seq_and_scoped_cancel_req_id(
+    tmp_path: pathlib.Path,
+) -> None:
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "seq_scope")
+    hub = app.state.mysky_ui_hub
+    s0 = hub.status_dict()
+    assert s0["run_id"] == 0 and s0["status_seq"] == 0
+
+    started = await hub.start_goal("task A", client_req_id="hud-a-1")
+    assert started is True
+    s1 = hub.status_dict()
+    assert s1["active"] is True
+    assert s1["run_id"] > s0["run_id"]
+    assert s1["status_seq"] > s0["status_seq"]
+    assert s1["client_req_id"] == "hud-a-1"
+
+    # Scoped cancel for a different client_req_id must NOT stop task A.
+    stopped_other = await hub.stop_goal("esc_key", cancel_req_id="hud-b-1")
+    assert stopped_other is False
+    assert hub.status_dict()["active"] is True
+    assert hub.status_dict()["client_req_id"] == "hud-a-1"
+
+    # Pre-cancelled client_req_id is ignored if it later arrives.
+    assert await hub.start_goal("stale task B", client_req_id="hud-b-1") is False
+    assert hub.status_dict()["client_req_id"] == "hud-a-1"
+
+    # Scoped cancel for the matching client_req_id stops task A and bumps status_seq.
+    stopped_own = await hub.stop_goal("esc_key", cancel_req_id="hud-a-1")
+    assert stopped_own is True
+    s2 = hub.status_dict()
+    assert s2["active"] is False
+    assert s2["run_id"] > s1["run_id"]
+    assert s2["status_seq"] > s1["status_seq"]
+    assert s2["client_req_id"] is None
+    await hub.close()

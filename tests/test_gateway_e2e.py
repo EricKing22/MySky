@@ -329,3 +329,59 @@ async def test_controller_noop_without_succeeded_action_marks_incomplete() -> No
         finally:
             server.should_exit = True
             await task
+
+
+@pytest.mark.asyncio
+async def test_controller_e2e_gates_model_flagged_destructive_click_over_ws() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import ScriptedPlanner
+
+    cfg = replace(
+        AppSettings(),
+        safety=replace(
+            AppSettings().safety, mode="supervised", require_confirm_for_destructive=True
+        ),
+    )
+    risky_actions = [
+        DesktopAction(
+            kind=ActionKind.CLICK,
+            target=NormCoord(500, 500),
+            label="确定",
+            risk="destructive",
+        ),
+        DesktopAction(kind=ActionKind.DONE, reason="deleted"),
+    ]
+    app = create_gateway_app(cfg, planner=ScriptedPlanner(actions=risky_actions))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        # Denied -> 0 clicks executed, confirmation prompt seen.
+        rt_deny = VirtualDesktopRuntime()
+        seen_reasons: list[str] = []
+        ctrl_deny = MySkyController(
+            rt_deny,
+            cfg,
+            confirm_callback=lambda a, r: seen_reasons.append(r) or False,
+        )
+        res_deny = await ctrl_deny.run_goal(
+            "Delete all records", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert not res_deny.completed
+        assert rt_deny.buttons[0].clicked_count == 0
+        assert seen_reasons == ["model-flagged destructive click"]
+
+        # Approved -> executes click and finishes cleanly.
+        rt_ok = VirtualDesktopRuntime()
+        ctrl_ok = MySkyController(rt_ok, cfg, confirm_callback=lambda a, r: True)
+        res_ok = await ctrl_ok.run_goal(
+            "Delete all records", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert res_ok.completed is True
+        assert rt_ok.buttons[0].clicked_count == 1
+    finally:
+        server.should_exit = True
+        await task

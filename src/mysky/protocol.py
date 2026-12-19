@@ -7,7 +7,9 @@ import math
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal, cast
+
+ActionRisk = Literal["safe", "destructive"]
 
 PROTOCOL_VERSION = "mysky.v1"
 COORD_MIN = 0
@@ -249,6 +251,7 @@ class DesktopAction:
     label: str = ""
     reason: str = ""
     replace: bool = False
+    risk: ActionRisk = "safe"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"action": self.kind.value}
@@ -262,6 +265,8 @@ class DesktopAction:
             out["text"] = self.text
         if self.replace:
             out["replace"] = True
+        if self.risk == "destructive":
+            out["risk"] = "destructive"
         if self.keys:
             out["keys"] = list(self.keys)
         if self.delta_x:
@@ -347,6 +352,17 @@ class DesktopAction:
         if not isinstance(raw_replace, bool):
             raise ProtocolError(f"Field 'replace' must be a boolean, got {raw_replace!r}")
 
+        if "risk" not in data:
+            risk: ActionRisk = "safe"
+        else:
+            raw_risk = data["risk"]
+            if isinstance(raw_risk, str) and raw_risk.strip().lower() in {"safe", "destructive"}:
+                risk = cast(ActionRisk, raw_risk.strip().lower())
+            else:
+                raise ProtocolError(
+                    f"Field 'risk' must be 'safe' or 'destructive', got {raw_risk!r}"
+                )
+
         return cls(
             kind=kind,
             target=target,
@@ -359,6 +375,7 @@ class DesktopAction:
             label=str(data.get("label") or "").strip()[:120],
             reason=str(data.get("reason") or "").strip()[:300],
             replace=raw_replace,
+            risk=risk,
         )
 
 
@@ -384,7 +401,18 @@ def summarize_action(action: DesktopAction) -> dict[str, Any]:
         summary["delta_y"] = action.delta_y
     if action.label and action.kind is not ActionKind.TYPE_TEXT:
         summary["label"] = action.label[:60]
+    if action.risk == "destructive":
+        summary["risk"] = "destructive"
     return summary
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ProtocolError(f"Duplicate JSON key in model output: {key!r}")
+        obj[key] = value
+    return obj
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -396,7 +424,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         lines = text.splitlines()
         if len(lines) >= 3 and lines[-1].strip() == "```":
             text = "\n".join(lines[1:-1]).strip()
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=_reject_duplicate_json_keys)
     start = text.find("{")
     if start < 0:
         raise ProtocolError(f"No JSON object found in model output: {text[:120]!r}")

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { buildUiAuthHeaders, resolveBrowserDaemonConfig } from "../shared/client";
+import { humanizeProbeError } from "../shared/copy";
 import type {
   GatewayProbeResult,
   SafetyMode,
@@ -17,7 +18,6 @@ interface SettingsDraft {
   voice_auto_send: boolean;
   voice_tts: boolean;
   safety_mode: SafetyMode;
-  confirm_destructive: boolean;
   takeover_guard: boolean;
   record_session: boolean;
   gateway_url: string;
@@ -32,7 +32,6 @@ type DraftKey = keyof SettingsDraft;
 
 const SAFETY_KEYS: ReadonlySet<DraftKey> = new Set([
   "safety_mode",
-  "confirm_destructive",
   "takeover_guard",
   "protected_titles",
 ]);
@@ -67,7 +66,6 @@ function toDraft(s: UiSettings): SettingsDraft {
     voice_auto_send: s.voice_auto_send,
     voice_tts: s.voice_tts,
     safety_mode: s.safety_mode,
-    confirm_destructive: s.confirm_destructive,
     takeover_guard: s.takeover_guard,
     record_session: s.record_session,
     gateway_url: s.gateway_url,
@@ -151,7 +149,6 @@ function buildSparsePatch(
   if (dirtyKeys.has("voice_auto_send")) patch.voice_auto_send = draft.voice_auto_send;
   if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
   if (dirtyKeys.has("safety_mode")) patch.safety_mode = draft.safety_mode;
-  if (dirtyKeys.has("confirm_destructive")) patch.confirm_destructive = draft.confirm_destructive;
   if (dirtyKeys.has("takeover_guard")) patch.takeover_guard = draft.takeover_guard;
   if (dirtyKeys.has("record_session")) patch.record_session = draft.record_session;
   if (dirtyKeys.has("gateway_url")) {
@@ -378,14 +375,20 @@ function SettingsEditor({
           gateway_auth_token: explicitToken,
         }),
       });
-      const result = (await res.json()) as GatewayProbeResult;
-      if (!res.ok || !result.ok) throw new Error(result.error || "连接失败，请检查服务状态。");
+      const result = (await res.json()) as GatewayProbeResult & { detail?: string };
+      if (!res.ok || !result.ok) {
+        const rawErr = result.error || result.detail || `HTTP ${res.status}`;
+        throw new Error(humanizeProbeError(rawErr));
+      }
       setProbeMsg({
         ok: true,
         text: `连接正常 · ${result.latency_ms ?? 0} ms${result.model ? ` · ${result.model}` : ""}`,
       });
     } catch (err) {
-      setProbeMsg({ ok: false, text: err instanceof Error ? err.message : "连接失败。" });
+      setProbeMsg({
+        ok: false,
+        text: humanizeProbeError(err instanceof Error ? err.message : "连接失败。"),
+      });
     } finally {
       setBusy(null);
     }
@@ -521,12 +524,15 @@ function SettingsEditor({
                 </select>
               </div>
               {draft.safety_mode === "supervised" && (
-                <SwitchRow
-                  title="高风险动作弹窗确认"
-                  desc="退出应用、危险热键与高风险输入前先询问"
-                  checked={draft.confirm_destructive}
-                  onChange={(confirm_destructive) => update({ confirm_destructive })}
-                />
+                <div className="pref-row">
+                  <span className="pref-copy">
+                    <span className="pref-title">高风险动作弹窗确认（已强制开启）</span>
+                    <span className="pref-desc">
+                      敏感操作确认模式下始终拦截高风险点击、热键与破坏性输入；如需免确认请切换至「宽松自动执行」
+                    </span>
+                  </span>
+                  <span className="pref-badge">已启用</span>
+                </div>
               )}
               <SwitchRow
                 title="我动鼠标时自动暂停"

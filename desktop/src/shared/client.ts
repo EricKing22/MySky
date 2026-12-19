@@ -490,15 +490,19 @@ export class MySkyHudClient {
     }
   }
 
-  startGoal(goal: string): boolean {
+  startGoal(goal: string, clientReqId?: string): boolean {
     const clean = goal.trim();
     if (!clean) return false;
-    return this.sendJson({ type: "task.start", goal: clean });
+    const payload: Record<string, unknown> = { type: "task.start", goal: clean };
+    if (clientReqId) payload.client_req_id = clientReqId;
+    return this.sendJson(payload);
   }
 
-  stopGoal(reason = "stopped_by_user"): boolean {
-    const sent = this.sendJson({ type: "task.stop", reason });
-    if (!sent && this.httpBase && typeof fetch === "function") {
+  stopGoal(reason = "stopped_by_user", opts?: { cancelReqId?: string }): boolean {
+    const payload: Record<string, unknown> = { type: "task.stop", reason };
+    if (opts?.cancelReqId) payload.cancel_req_id = opts.cancelReqId;
+    const sent = this.sendJson(payload);
+    if (!sent && !opts?.cancelReqId && this.httpBase && typeof fetch === "function") {
       void fetch(`${this.httpBase.replace(/\/+$/, "")}/api/stop`, {
         method: "POST",
         headers: buildUiAuthHeaders(this.uiToken),

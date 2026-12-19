@@ -25,9 +25,15 @@ SYSTEM_PROMPT = (
     "focused field before pasting; omit or set false to insert at the current caret.\n"
     "Keyboard convention: use standard OS modifiers (`cmd` on macOS/darwin, `ctrl` on Linux/Windows) "
     "and prefer unambiguous shortcuts when safer than clicking small adjacent controls.\n"
+    'Risk tagging: set "risk": "destructive" on ANY irreversible or high-impact mutating action '
+    "(deleting/clearing/erasing data, uninstalling, revoking/closing accounts or windows/tabs, "
+    "submitting payments/orders/transfers, sending external messages, or confirming destructive "
+    "warning dialogs even when the button itself is only labeled 'OK'/'确定' or an icon); omit "
+    '"risk" or set "safe" for reversible navigation. Always include the visible target text in '
+    '"label" for click/double_click.\n'
     "Allowed actions:\n"
-    '- {"action":"click","x":500,"y":500,"label":"short target name"}\n'
-    '- {"action":"double_click","x":500,"y":500}\n'
+    '- {"action":"click","x":500,"y":500,"label":"short target name","risk":"safe"}\n'
+    '- {"action":"double_click","x":500,"y":500,"label":"short target name"}\n'
     '- {"action":"right_click","x":500,"y":500}\n'
     '- {"action":"drag","x":100,"y":100,"end_x":400,"end_y":400}\n'
     '- {"action":"scroll","delta_y":-3}\n'

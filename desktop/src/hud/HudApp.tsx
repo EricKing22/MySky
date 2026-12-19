@@ -135,9 +135,19 @@ function classifyHudKeyAction(
   if (!opts.hasConfirm || opts.inputFocused || ev.ctrlKey || ev.metaKey || ev.altKey) {
     return "none";
   }
-  const lower = ev.key.toLowerCase();
+  const lower = (ev.key || "").toLowerCase();
+  // Negative/reject always wins on conflicting key vs physical code (e.g. key="n", code="KeyY").
+  if (lower === "n" || ev.code === "KeyN") return "confirm_reject";
   if (lower === "y") return "confirm_approve";
-  if (lower === "n") return "confirm_reject";
+  // Fall back to physical KeyY only when `ev.key` is not another explicit Latin letter or IME key.
+  if (
+    ev.code === "KeyY" &&
+    (!lower || !/^[a-z]$/.test(lower)) &&
+    lower !== "process" &&
+    lower !== "dead"
+  ) {
+    return "confirm_approve";
+  }
   return "none";
 }
 
@@ -166,8 +176,22 @@ export function HudApp() {
   const [ttsSpeaking, setTtsSpeaking] = useState(false);
   const [toastText, setToastText] = useState("");
   const [toastTone, setToastTone] = useState<"info" | "warn" | "error">("info");
+  const [hasPendingStart, setHasPendingStart] = useState(false);
 
   const clientRef = useRef<MySkyHudClient | null>(null);
+  const clientInstanceIdRef = useRef<string>(
+    `hud-${
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID().slice(0, 8)
+        : Math.random().toString(36).slice(2, 10)
+    }`,
+  );
+  const nextReqSeqRef = useRef<number>(0);
+  const pendingStartRef = useRef<{ reqId: string; baseRunId: number } | null>(null);
+  const lastStatusVersionRef = useRef<{ runId: number | null; seq: number | null } | null>(null);
+  const releaseFocusTimerRef = useRef<number | null>(null);
+  const domFocusTimerRef = useRef<number | null>(null);
+  const focusEpochRef = useRef<number>(0);
   const audioRef = useRef<MicStreamCapture | null>(null);
   const audioStreamRef = useRef<AudioStreamHandle | null>(null);
   const drainingStreamRef = useRef<AudioStreamHandle | null>(null);
@@ -179,6 +203,7 @@ export function HudApp() {
   const droppedAudioInFlightRef = useRef(false);
   const repliedConfirmRef = useRef<string | null>(null);
   const resolvedConfirmIdsRef = useRef<Set<string>>(new Set());
+  const pendingConfirmTimerRef = useRef<{ requestId: string; timer: number } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rejectRef = useRef<HTMLButtonElement | null>(null);
   const stackRef = useRef<HTMLDivElement | null>(null);
@@ -221,14 +246,112 @@ export function HudApp() {
     [setSpeakingState],
   );
 
-  const collapseHud = useCallback((releaseDelayMs = 30) => {
-    setExpanded(false);
-    if (releaseDelayMs <= 0) {
-      window.myskyDesktop?.releaseFocus();
-    } else {
-      window.setTimeout(() => window.myskyDesktop?.releaseFocus(), releaseDelayMs);
+  const clearReleaseFocusTimer = useCallback(() => {
+    if (releaseFocusTimerRef.current !== null) {
+      window.clearTimeout(releaseFocusTimerRef.current);
+      releaseFocusTimerRef.current = null;
     }
   }, []);
+
+  const clearDomFocusTimer = useCallback(() => {
+    if (domFocusTimerRef.current !== null) {
+      window.clearTimeout(domFocusTimerRef.current);
+      domFocusTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleDomFocus = useCallback(
+    (fn: () => void, delayMs = 60) => {
+      clearDomFocusTimer();
+      domFocusTimerRef.current = window.setTimeout(() => {
+        domFocusTimerRef.current = null;
+        fn();
+      }, delayMs);
+    },
+    [clearDomFocusTimer],
+  );
+
+  const expandHud = useCallback(
+    (opts?: { focus?: boolean }) => {
+      clearReleaseFocusTimer();
+      const epoch = ++focusEpochRef.current;
+      expandedRef.current = true;
+      setExpanded(true);
+      if (opts?.focus) {
+        window.myskyDesktop?.focusHud({ epoch });
+      }
+    },
+    [clearReleaseFocusTimer],
+  );
+
+  const clearPendingStart = useCallback(() => {
+    pendingStartRef.current = null;
+    setHasPendingStart(false);
+  }, []);
+
+  const applyHudStatus = useCallback(
+    (st: HudStatus, opts?: { resetBaseline?: boolean }): boolean => {
+      const incomingRunId = typeof st.run_id === "number" ? st.run_id : null;
+      const incomingSeq = typeof st.status_seq === "number" ? st.status_seq : null;
+      if (!opts?.resetBaseline) {
+        const prev = lastStatusVersionRef.current;
+        if (prev !== null) {
+          if (incomingRunId !== null && prev.runId !== null && incomingRunId < prev.runId) {
+            return false;
+          }
+          if (incomingSeq !== null && prev.seq !== null && incomingSeq < prev.seq) {
+            return false;
+          }
+        }
+      }
+      lastStatusVersionRef.current = {
+        runId: incomingRunId,
+        seq: incomingSeq,
+      };
+      statusRef.current = st;
+      setStatus(st);
+      const pending = pendingStartRef.current;
+      if (opts?.resetBaseline) {
+        clearPendingStart();
+      } else if (pending) {
+        if (
+          st.active ||
+          (st.client_req_id && st.client_req_id === pending.reqId) ||
+          (incomingRunId !== null && incomingRunId > pending.baseRunId)
+        ) {
+          clearPendingStart();
+        }
+      }
+      return true;
+    },
+    [clearPendingStart],
+  );
+
+  const collapseHud = useCallback(
+    (releaseDelayMs = 30) => {
+      clearReleaseFocusTimer();
+      clearDomFocusTimer();
+      const epoch = ++focusEpochRef.current;
+      expandedRef.current = false;
+      setExpanded(false);
+      if (releaseDelayMs <= 0) {
+        window.myskyDesktop?.releaseFocus({ force: true, epoch });
+      } else {
+        releaseFocusTimerRef.current = window.setTimeout(() => {
+          releaseFocusTimerRef.current = null;
+          if (
+            focusEpochRef.current !== epoch ||
+            expandedRef.current ||
+            confirmReqRef.current
+          ) {
+            return;
+          }
+          window.myskyDesktop?.releaseFocus({ ifCollapsed: true, epoch });
+        }, releaseDelayMs);
+      }
+    },
+    [clearDomFocusTimer, clearReleaseFocusTimer],
+  );
 
   const clearToast = useCallback(() => {
     if (toastTimerRef.current !== null) {
@@ -282,6 +405,14 @@ export function HudApp() {
     pendingUtteranceRef.current = null;
   }, []);
 
+  const clearPendingConfirmTimer = useCallback((requestId?: string) => {
+    const pending = pendingConfirmTimerRef.current;
+    if (!pending) return;
+    if (requestId && pending.requestId !== requestId) return;
+    window.clearTimeout(pending.timer);
+    pendingConfirmTimerRef.current = null;
+  }, []);
+
   /**
    * Release microphone tracks and AudioContext immediately.
    * When `graceful` is true (user clicked mic-off), flushes any buffered tail PCM samples
@@ -332,8 +463,12 @@ export function HudApp() {
 
   const stopAll = useCallback(
     (reason: string, opts?: { keepMic?: boolean }): boolean => {
+      const pending = pendingStartRef.current;
+      const shouldScopePending = Boolean(pending && !statusRef.current?.active);
+      clearPendingStart();
       stopSpeech();
       clearPendingUtterance();
+      clearPendingConfirmTimer();
       if (opts?.keepMic) {
         setLivePartial("");
         clearRecognized();
@@ -343,34 +478,60 @@ export function HudApp() {
         teardownAudio({ graceful: false });
       }
       setNotice((prev) => (prev?.kind === "ask" || prev?.kind === "error" ? null : prev));
-      return Boolean(clientRef.current?.stopGoal(reason));
+      return Boolean(
+        clientRef.current?.stopGoal(
+          reason,
+          shouldScopePending && pending ? { cancelReqId: pending.reqId } : undefined,
+        ),
+      );
     },
-    [clearPendingUtterance, clearRecognized, stopSpeech, teardownAudio],
+    [
+      clearPendingConfirmTimer,
+      clearPendingStart,
+      clearPendingUtterance,
+      clearRecognized,
+      stopSpeech,
+      teardownAudio,
+    ],
   );
 
   const replyConfirm = useCallback(
     (requestId: string, approved: boolean) => {
       if (repliedConfirmRef.current === requestId) return;
       repliedConfirmRef.current = requestId;
+      clearPendingConfirmTimer();
+      confirmReqRef.current = null;
+      setConfirmReq(null);
       collapseHud(0);
       if (approved && window.myskyDesktop) {
         // Restore focus to the original target window before approving destructive input.
-        window.setTimeout(() => {
-          clientRef.current?.replyConfirm(requestId, true);
-        }, 30);
+        const timer = window.setTimeout(() => {
+          if (pendingConfirmTimerRef.current?.requestId !== requestId) return;
+          pendingConfirmTimerRef.current = null;
+          if (resolvedConfirmIdsRef.current.has(requestId)) return;
+          const sent = clientRef.current?.replyConfirm(requestId, true);
+          if (!sent && repliedConfirmRef.current === requestId) {
+            repliedConfirmRef.current = null;
+          }
+        }, 80);
+        pendingConfirmTimerRef.current = { requestId, timer };
       } else {
-        clientRef.current?.replyConfirm(requestId, approved);
+        const sent = clientRef.current?.replyConfirm(requestId, approved);
+        if (!sent && repliedConfirmRef.current === requestId) {
+          repliedConfirmRef.current = null;
+        }
       }
     },
-    [collapseHud],
+    [clearPendingConfirmTimer, collapseHud],
   );
 
   const voiceActive = micOn || micStarting;
+  const canStopTask = Boolean(status?.active || hasPendingStart);
   const isOpen = expanded || Boolean(confirmReq);
   const isCollapsedActive =
     !isOpen &&
     (voiceActive ||
-      Boolean(status?.active) ||
+      canStopTask ||
       Boolean(toastText) ||
       Boolean(livePartial) ||
       Boolean(lastRecognized));
@@ -379,6 +540,7 @@ export function HudApp() {
     if (!window.myskyDesktop?.setHudLayout) return;
     let next: { expanded: boolean; width: number; height: number };
     if (isOpen) {
+      clearReleaseFocusTimer();
       const measuredH = stackRef.current
         ? Math.ceil(stackRef.current.getBoundingClientRect().height)
         : 44;
@@ -399,7 +561,7 @@ export function HudApp() {
     }
     lastLayoutRef.current = next;
     window.myskyDesktop.setHudLayout(next);
-  }, [isOpen, isCollapsedActive]);
+  }, [clearReleaseFocusTimer, isOpen, isCollapsedActive]);
 
   useLayoutEffect(() => {
     syncLayout();
@@ -442,22 +604,31 @@ export function HudApp() {
     (rawText?: string) => {
       const text = (rawText ?? inputRef.current?.value ?? "").trim();
       if (!text || !clientRef.current) return;
+      const isManualText = rawText === undefined;
       stopSpeech();
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
-      if (rawText === undefined) clearToast();
-      const sent = clientRef.current.startGoal(text);
+      if (isManualText) clearToast();
+      const reqId = isManualText
+        ? `${clientInstanceIdRef.current}-${++nextReqSeqRef.current}`
+        : undefined;
+      const sent = clientRef.current.startGoal(text, reqId);
       if (!sent) {
-        setExpanded(true);
+        expandHud();
         setDispatchError("连接已断开，指令未发送。");
         return;
       }
-      if (rawText === undefined) {
+      if (isManualText && reqId) {
+        const baseRunId =
+          lastStatusVersionRef.current?.runId ??
+          (typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : 0);
+        pendingStartRef.current = { reqId, baseRunId };
+        setHasPendingStart(true);
         setInput("");
         collapseHud();
       }
     },
-    [clearToast, collapseHud, stopSpeech],
+    [clearToast, collapseHud, expandHud, stopSpeech],
   );
 
   const markUtteranceSettled = useCallback((utteranceId?: string) => {
@@ -669,14 +840,15 @@ export function HudApp() {
         submitGoal(finalText);
       } else {
         setInput(finalText);
-        setExpanded(true);
-        window.myskyDesktop?.focusHud();
-        window.setTimeout(() => inputRef.current?.focus(), 60);
+        expandHud({ focus: true });
+        scheduleDomFocus(() => inputRef.current?.focus(), 60);
       }
     },
     [
       clearPendingUtterance,
+      expandHud,
       markUtteranceSettled,
+      scheduleDomFocus,
       showRecognized,
       showToast,
       submitGoal,
@@ -700,7 +872,7 @@ export function HudApp() {
     if (!client) return;
     if (settingsRef.current?.voice_channel === "off") {
       setDispatchError("当前仅键盘输入，可在设置中开启语音。");
-      setExpanded(true);
+      expandHud();
       return;
     }
 
@@ -779,7 +951,7 @@ export function HudApp() {
           setMicStarting(false);
           setVoiceHint("");
           setDispatchError(`无法启动麦克风：${pre.error}`);
-          setExpanded(true);
+          expandHud();
           return;
         }
         const capture = new MicStreamCapture({
@@ -797,7 +969,7 @@ export function HudApp() {
             if (signal.aborted) return;
             teardownAudio({ graceful: false });
             setDispatchError(`无法启动麦克风：${msg}`);
-            setExpanded(true);
+            expandHud();
           },
         });
         audioRef.current = capture;
@@ -913,6 +1085,7 @@ export function HudApp() {
     clearPendingUtterance,
     clearRecognized,
     clearToast,
+    expandHud,
     handleFinalVoiceText,
     markUtteranceSettled,
     showToast,
@@ -940,6 +1113,10 @@ export function HudApp() {
           onConnectionChange: (ok) => {
             setConnected(ok);
             if (!ok) {
+              lastStatusVersionRef.current = null;
+              clearPendingStart();
+              clearPendingConfirmTimer();
+              repliedConfirmRef.current = null;
               teardownAudio({ graceful: false });
               setStatus(null);
               statusRef.current = null;
@@ -948,11 +1125,11 @@ export function HudApp() {
             }
           },
           onSnapshot: (st, cfgSettings) => {
-            statusRef.current = st;
+            applyHudStatus(st, { resetBaseline: true });
             settingsRef.current = cfgSettings;
-            setStatus(st);
             setSettings(cfgSettings);
             if (!st.confirmation) {
+              clearPendingConfirmTimer();
               repliedConfirmRef.current = null;
               confirmReqRef.current = null;
               setConfirmReq(null);
@@ -962,9 +1139,11 @@ export function HudApp() {
             if (st.confirmation && resolvedConfirmIdsRef.current.has(st.confirmation.request_id)) {
               return;
             }
-            statusRef.current = st;
-            setStatus(st);
+            if (!applyHudStatus(st)) {
+              return;
+            }
             if (!st.confirmation) {
+              clearPendingConfirmTimer();
               repliedConfirmRef.current = null;
               confirmReqRef.current = null;
               setConfirmReq(null);
@@ -992,21 +1171,27 @@ export function HudApp() {
             setSettings(next);
           },
           onConfirmRequest: (req, st) => {
-            if (req && resolvedConfirmIdsRef.current.has(req.request_id)) return;
-            if (st) {
-              statusRef.current = st;
-              setStatus(st);
+            if (
+              req &&
+              (resolvedConfirmIdsRef.current.has(req.request_id) ||
+                repliedConfirmRef.current === req.request_id)
+            ) {
+              return;
             }
+            if (st && !applyHudStatus(st)) {
+              return;
+            }
+            clearPendingConfirmTimer();
             repliedConfirmRef.current = null;
             confirmReqRef.current = req;
             setConfirmReq(req);
             if (req) {
-              setExpanded(true);
-              window.myskyDesktop?.focusHud();
-              window.setTimeout(() => rejectRef.current?.focus(), 60);
+              expandHud({ focus: true });
+              scheduleDomFocus(() => rejectRef.current?.focus(), 60);
             }
           },
           onConfirmResolved: (requestId, _approved, st) => {
+            clearPendingConfirmTimer(requestId || undefined);
             const alreadyResolved = Boolean(
               requestId && resolvedConfirmIdsRef.current.has(requestId),
             );
@@ -1026,15 +1211,14 @@ export function HudApp() {
             confirmReqRef.current = null;
             setConfirmReq(null);
             if (st) {
-              statusRef.current = st;
-              setStatus(st);
+              applyHudStatus(st);
             }
           },
           onNotice: (item) => {
             setNotice(item);
             const friendly = humanizeNoticeText(item.text) || item.text;
             if (item.kind === "ask") {
-              setExpanded(true);
+              expandHud();
               speakNotice(friendly);
             } else if (item.kind === "done") {
               showToast(friendly.slice(0, 36), 3200, { tone: "info" });
@@ -1075,20 +1259,41 @@ export function HudApp() {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (recognizedTimerRef.current !== null) window.clearTimeout(recognizedTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
+      clearReleaseFocusTimer();
+      clearDomFocusTimer();
+      clearPendingStart();
       clearPendingUtterance();
+      clearPendingConfirmTimer();
       stopSpeech();
       teardownAudio({ graceful: false });
       if (clientRef.current === client) clientRef.current = null;
       client?.disconnect();
     };
-  }, [clearPendingUtterance, showToast, speakNotice, stopAll, stopSpeech, teardownAudio]);
+  }, [
+    applyHudStatus,
+    clearDomFocusTimer,
+    clearPendingConfirmTimer,
+    clearPendingStart,
+    clearPendingUtterance,
+    clearReleaseFocusTimer,
+    expandHud,
+    scheduleDomFocus,
+    showToast,
+    speakNotice,
+    stopAll,
+    stopSpeech,
+    teardownAudio,
+  ]);
 
   useEffect(() => {
     const handleKey = (ev: KeyboardEvent) => {
       const action = classifyHudKeyAction(ev, {
         hasConfirm: Boolean(confirmReq),
         hasActiveTask: Boolean(
-          statusRef.current?.active || micOnRef.current || micStartingRef.current,
+          statusRef.current?.active ||
+            pendingStartRef.current ||
+            micOnRef.current ||
+            micStartingRef.current,
         ),
         isExpanded: expandedRef.current,
         inputFocused: document.activeElement === inputRef.current,
@@ -1107,6 +1312,7 @@ export function HudApp() {
         return;
       }
       if (confirmReq && (action === "confirm_approve" || action === "confirm_reject")) {
+        ev.preventDefault();
         replyConfirm(confirmReq.request_id, action === "confirm_approve");
       }
     };
@@ -1118,7 +1324,7 @@ export function HudApp() {
     e?.preventDefault();
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
-      active: Boolean(status?.active),
+      active: canStopTask,
     });
   };
 
@@ -1171,7 +1377,7 @@ export function HudApp() {
         ? "listening"
         : engineState === "waiting_user"
           ? "waiting"
-          : status?.active
+          : status?.active || hasPendingStart
             ? "running"
             : "idle";
 
@@ -1186,9 +1392,11 @@ export function HudApp() {
           ? "等待回复"
           : status?.active
             ? noticeText || "处理中…"
-            : voiceActive
-              ? voiceHint || "聆听中"
-              : "";
+            : hasPendingStart
+              ? "发送中…"
+              : voiceActive
+                ? voiceHint || "聆听中"
+                : "";
 
   const expandedVoiceText = livePartial || toastText || lastRecognized || voiceHint || "聆听中";
   const showNoticeSheet = Boolean(
@@ -1327,7 +1535,7 @@ export function HudApp() {
                 }
                 disabled={!connected}
               />
-              {status?.active && (
+              {canStopTask && (
                 <button
                   type="button"
                   className="ms-icon-btn danger"
@@ -1382,15 +1590,15 @@ export function HudApp() {
             onPointerMove={onDragMove}
             onPointerUp={(e) =>
               onDragEnd(e, () => {
-                setExpanded(true);
-                window.setTimeout(() => inputRef.current?.focus(), 60);
+                expandHud({ focus: true });
+                scheduleDomFocus(() => inputRef.current?.focus(), 60);
               })
             }
             title="点击输入 · 拖动移动 · 右键菜单"
           >
             {voiceActive ? (
               <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
-            ) : status?.active && engineState === "running" ? (
+            ) : (status?.active && engineState === "running") || hasPendingStart ? (
               <span className="ms-spinner" aria-hidden="true" />
             ) : (
               <span className={`ms-dot ${mood}`} />
@@ -1399,7 +1607,7 @@ export function HudApp() {
             {isCollapsedActive ? (
               <>
                 <span className="ms-live-text">{briefText}</span>
-                {status?.active ? (
+                {canStopTask ? (
                   <button
                     type="button"
                     className="ms-mini-act danger"

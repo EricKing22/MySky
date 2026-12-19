@@ -431,6 +431,9 @@ class MySkyController:
     _DISPATCH_STALE_RETRIES = 2
     _UNSTABLE_FRAME_RETRIES = 3
     _TITLE_CHANGE_RETRIES = 2
+    _POST_DISPATCH_SETTLE_S = 0.08
+    _POST_DISPATCH_POLL_S = 0.005
+    _STALE_PTR_TOLERANCE_PX = 4.0
     _TITLE_CHANGED_PRE_DISPATCH = "blocked: foreground title changed during pre-dispatch check"
 
     @staticmethod
@@ -520,6 +523,8 @@ class MySkyController:
         verify_prep_fast: Callable[[], None] | None = None,
         expected_window: WindowInfo | None = None,
         require_window_id: bool = False,
+        sampled_ptr_out: list[tuple[int, int] | None] | None = None,
+        anchor_ptr: tuple[int, int] | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Verify live pointer, foreground window identity, and optional staged prep under a cap.
 
@@ -582,14 +587,20 @@ class MySkyController:
                 if not verdict.allowed:
                     return _DispatchOutcome.BLOCKED, verdict.reason
 
-            if ptr_before is not None and ptr_after is not None:
-                drift_px = math.hypot(ptr_after[0] - ptr_before[0], ptr_after[1] - ptr_before[1])
-                if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
-                    return (
-                        _DispatchOutcome.BLOCKED,
-                        f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check",
+            ptr_samples = [p for p in (anchor_ptr, ptr_before, ptr_after) if p is not None]
+            for i in range(len(ptr_samples)):
+                for j in range(i + 1, len(ptr_samples)):
+                    drift_px = math.hypot(
+                        ptr_samples[j][0] - ptr_samples[i][0],
+                        ptr_samples[j][1] - ptr_samples[i][1],
                     )
+                    if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
+                        return (
+                            _DispatchOutcome.BLOCKED,
+                            f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check",
+                        )
 
+            last_ptr: tuple[int, int] | None = ptr_after
             if verify_prep is not None:
                 try:
                     verify_prep()
@@ -632,6 +643,7 @@ class MySkyController:
                         )
 
                 ptr_final = self.runtime.pointer_position()
+                last_ptr = ptr_final
                 if token.is_cancelled():
                     return _DispatchOutcome.CANCELLED, "cancelled"
                 if guard.detect_human_takeover(ptr_final):
@@ -639,7 +651,7 @@ class MySkyController:
                         _DispatchOutcome.BLOCKED,
                         "Human pointer takeover detected; yielding control",
                     )
-                for ref_ptr in (ptr_before, ptr_after):
+                for ref_ptr in (anchor_ptr, ptr_before, ptr_after):
                     if ref_ptr is not None and ptr_final is not None:
                         drift_px = math.hypot(ptr_final[0] - ref_ptr[0], ptr_final[1] - ref_ptr[1])
                         if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
@@ -667,12 +679,54 @@ class MySkyController:
             sample_span = time.monotonic() - t_after_ptr1
             last_span_ms = sample_span * 1000.0
             if sample_span <= self._DISPATCH_SAMPLE_MAX_AGE_S:
+                if sampled_ptr_out is not None:
+                    sampled_ptr_out.append(last_ptr)
                 return _DispatchOutcome.DISPATCHED, ""
 
         return (
             _DispatchOutcome.BLOCKED,
             f"blocked: stale pre-dispatch desktop sample ({last_span_ms:.0f}ms)",
         )
+
+    def _wait_for_dispatched_pointer_sync(
+        self,
+        guard: SafetyGuard,
+        *,
+        pre_ptr: tuple[int, int] | None,
+        token: _RunToken,
+    ) -> tuple[int, int] | None:
+        """Read post-dispatch pointer, briefly waiting only while async OS events report `pre_ptr`."""
+        post_ptr = self.runtime.pointer_position()
+        if (
+            token.is_cancelled()
+            or post_ptr is None
+            or pre_ptr is None
+            or not guard.detect_human_takeover(post_ptr)
+        ):
+            return post_ptr
+        if (
+            math.hypot(post_ptr[0] - pre_ptr[0], post_ptr[1] - pre_ptr[1])
+            > self._STALE_PTR_TOLERANCE_PX
+        ):
+            return post_ptr
+        last_seen: tuple[int, int] = post_ptr
+        deadline = time.monotonic() + self._POST_DISPATCH_SETTLE_S
+        while time.monotonic() < deadline and not token.is_cancelled():
+            time.sleep(min(self._POST_DISPATCH_POLL_S, max(0.0, deadline - time.monotonic())))
+            if token.is_cancelled():
+                break
+            next_ptr = self.runtime.pointer_position()
+            if next_ptr is None:
+                continue
+            last_seen = next_ptr
+            if not guard.detect_human_takeover(next_ptr):
+                return next_ptr
+            if (
+                math.hypot(next_ptr[0] - pre_ptr[0], next_ptr[1] - pre_ptr[1])
+                > self._STALE_PTR_TOLERANCE_PX
+            ):
+                return next_ptr
+        return last_seen
 
     def _safe_dispatch_sync(
         self,
@@ -692,9 +746,9 @@ class MySkyController:
         require_wid = is_mutating and self.runtime.requires_stable_window_id()
         bound_window = expected_window if is_mutating else None
 
-        # Resolve display bounds & pre-stage blocking OS preparation (scroll preferences,
-        # clipboard writes) BEFORE final live safety checks so no blocking query/subprocess
-        # executes between verification and the first OS input event.
+        # Resolve display bounds & pre-stage blocking OS preparation (clipboard staging)
+        # BEFORE final live safety checks so no blocking query/subprocess executes between
+        # verification and the first OS input event.
         try:
             bounds = self.runtime.resolve_action_bounds(action)
         except Exception as exc:
@@ -703,8 +757,15 @@ class MySkyController:
                 None,
                 f"blocked: display bounds query failed ({self._safe_error_code(exc)})",
             )
+        cancel_prep: dict[str, Any] = {"_is_cancelled": token.is_cancelled}
         try:
-            prep = self.runtime.prepare_action(action)
+            with self.runtime.pin_action_prep(cancel_prep):
+                prep = self.runtime.prepare_action(action)
+        except DispatchAborted as exc:
+            outcome = (
+                _DispatchOutcome.CANCELLED if exc.kind == "cancelled" else _DispatchOutcome.BLOCKED
+            )
+            return outcome, None, exc.reason
         except Exception as exc:
             return (
                 _DispatchOutcome.BLOCKED,
@@ -712,16 +773,33 @@ class MySkyController:
                 f"blocked: action preparation failed ({self._safe_error_code(exc)})",
             )
 
+        last_pre_ptr: list[tuple[int, int] | None] = [None]
+
         def _recheck_mid_dispatch(expected_moved_ptr: tuple[int, int] | None) -> None:
             if token.is_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
+            settled_anchor: tuple[int, int] | None = None
             if expected_moved_ptr is not None:
                 guard.record_dispatched_pointer(expected_moved_ptr)
+                settled_ptr = self._wait_for_dispatched_pointer_sync(
+                    guard,
+                    pre_ptr=last_pre_ptr[0],
+                    token=token,
+                )
+                if token.is_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
+                if guard.detect_human_takeover(settled_ptr):
+                    raise DispatchAborted(
+                        "blocked", "Human pointer takeover detected; yielding control"
+                    )
+                settled_anchor = settled_ptr
+                last_pre_ptr[0] = expected_moved_ptr
             status, detail = self._sample_live_invariants_sync(
                 fallback_title,
                 token,
                 expected_window=bound_window,
                 require_window_id=require_wid,
+                anchor_ptr=settled_anchor,
             )
             if status is _DispatchOutcome.CANCELLED:
                 raise DispatchAborted("cancelled", detail)
@@ -748,6 +826,7 @@ class MySkyController:
             verify_prep_fast = (
                 (lambda: self.runtime.verify_action_prep_fast(pinned_prep)) if has_verify else None
             )
+            sampled_ptr: list[tuple[int, int] | None] = []
             status, detail = self._sample_live_invariants_sync(
                 fallback_title,
                 token,
@@ -755,11 +834,14 @@ class MySkyController:
                 verify_prep_fast=verify_prep_fast,
                 expected_window=bound_window,
                 require_window_id=require_wid,
+                sampled_ptr_out=sampled_ptr,
             )
             if status is not _DispatchOutcome.DISPATCHED:
                 return status, None, detail
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
+            pre_dispatch_ptr = sampled_ptr[-1] if sampled_ptr else None
+            last_pre_ptr[0] = pre_dispatch_ptr
 
             try:
                 receipt = self.runtime.dispatch(action, action_id)
@@ -776,7 +858,11 @@ class MySkyController:
         if receipt.ok and expected_ptr is not None:
             if not token.is_cancelled():
                 guard.record_dispatched_pointer(expected_ptr)
-            post_ptr = self.runtime.pointer_position()
+            post_ptr = self._wait_for_dispatched_pointer_sync(
+                guard,
+                pre_ptr=last_pre_ptr[0],
+                token=token,
+            )
             if not token.is_cancelled() and guard.detect_human_takeover(post_ptr):
                 return (
                     _DispatchOutcome.DISPATCHED,

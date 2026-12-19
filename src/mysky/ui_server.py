@@ -21,6 +21,7 @@ Security & lifecycle invariants:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import hmac
 import json
@@ -69,7 +70,6 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "voice_auto_send",
     "voice_tts",
     "safety_mode",
-    "confirm_destructive",
     "takeover_guard",
     "record_session",
     "max_fps",
@@ -293,6 +293,12 @@ class UiSettings(BaseModel):
         _, _, _, normalized = parse_gateway_url(value)
         return normalized
 
+    @field_validator("confirm_destructive")
+    @classmethod
+    def _enforce_confirm_destructive(cls, _value: bool) -> bool:
+        # Destructive confirmation is mandatory in supervised mode (autonomous skips confirmation).
+        return True
+
     @field_validator("protected_titles")
     @classmethod
     def _normalize_protected_titles(cls, value: list[str]) -> list[str]:
@@ -304,7 +310,7 @@ class UiSettings(BaseModel):
         token = cfg.gateway.auth_token.strip()
         return cls(
             safety_mode=cfg.safety.mode,
-            confirm_destructive=cfg.safety.require_confirm_for_destructive,
+            confirm_destructive=True,
             gateway_url=cfg.gateway_url,
             gateway_auth_token=token,
             auth_token_source="env" if token else "none",
@@ -367,7 +373,6 @@ class UiSettingsPatch(BaseModel):
     voice_auto_send: bool | None = None
     voice_tts: bool | None = None
     safety_mode: SafetyMode | None = None
-    confirm_destructive: bool | None = None
     takeover_guard: bool | None = None
     record_session: bool | None = None
     gateway_url: str | None = None
@@ -582,6 +587,15 @@ def _describe_action_concrete(action: DesktopAction) -> str:
         return f"type_text ({mode}{len(action.text)} chars): {preview!r}"
     if action.kind is ActionKind.OPEN_APP:
         return f"open_app {action.text[:80]!r}"
+    if (
+        action.kind is ActionKind.DRAG
+        and action.target is not None
+        and action.end_target is not None
+    ):
+        return (
+            f"drag ({action.target.x}, {action.target.y}) -> "
+            f"({action.end_target.x}, {action.end_target.y})"
+        )
     if action.target is not None:
         base = f"{action.kind.value} ({action.target.x}, {action.target.y})"
         return f"{base} — {action.label}" if action.label else base
@@ -687,8 +701,15 @@ class UiControlHub:
         self._goal: str = ""
         self._step: int = 0
         self._run_id: int = 0
+        self._status_seq: int = 0
+        self._active_client_req_id: str | None = None
+        self._cancelled_req_ids: collections.deque[str] = collections.deque(maxlen=64)
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
+
+    def _bump_status_seq(self) -> int:
+        self._status_seq += 1
+        return self._status_seq
 
     def _make_runtime(self) -> DesktopRuntime:
         if self._runtime_factory is not None:
@@ -717,6 +738,9 @@ class UiControlHub:
             "gateway_url": ui_cfg.gateway_url,
             "work_mode": ui_cfg.work_mode,
             "confirmation": confirm_payload,
+            "run_id": self._run_id,
+            "status_seq": self._status_seq,
+            "client_req_id": self._active_client_req_id,
         }
 
     async def register(self, ws: Any) -> None:
@@ -788,6 +812,8 @@ class UiControlHub:
         self._state = "idle"
         self._goal = ""
         self._step = 0
+        self._active_client_req_id = None
+        self._bump_status_seq()
         if active_rec is not None:
             rec_run_id, rec = active_rec
             with contextlib.suppress(OSError):
@@ -825,6 +851,7 @@ class UiControlHub:
         if run_id != self._run_id or pending.resolved:
             return
         self._state = "waiting_user"
+        self._bump_status_seq()
         await self.broadcast(
             {
                 "type": "confirm.request",
@@ -844,6 +871,7 @@ class UiControlHub:
             if pending.broadcasted_resolved:
                 return
             pending.broadcasted_resolved = True
+        self._bump_status_seq()
         await self.broadcast(
             {
                 "type": "confirm.resolved",
@@ -884,13 +912,21 @@ class UiControlHub:
 
         return _confirm
 
-    async def start_goal(self, goal: str) -> bool:
+    async def start_goal(self, goal: str, *, client_req_id: str | None = None) -> bool:
         clean_goal = (goal or "").strip()
         if not clean_goal:
+            return False
+        clean_req_id = (
+            client_req_id.strip()[:80]
+            if isinstance(client_req_id, str) and client_req_id.strip()
+            else None
+        )
+        if clean_req_id is not None and clean_req_id in self._cancelled_req_ids:
             return False
 
         prev_task, _, denied_req = self._invalidate_active_sync()
         run_id = self._run_id
+        self._active_client_req_id = clean_req_id
         loop = asyncio.get_running_loop()
         ui_cfg = self._store.get()
         app_cfg = ui_cfg.to_app_settings(self._base_settings)
@@ -973,6 +1009,7 @@ class UiControlHub:
         self._state = "running"
         self._goal = clean_goal
         self._step = 0
+        self._bump_status_seq()
 
         if denied_req:
             await self.broadcast(
@@ -990,7 +1027,19 @@ class UiControlHub:
         ready_event.set()
         return False
 
-    async def stop_goal(self, reason: str = "stopped_by_user") -> bool:
+    async def stop_goal(
+        self, reason: str = "stopped_by_user", *, cancel_req_id: str | None = None
+    ) -> bool:
+        clean_cancel_id = (
+            cancel_req_id.strip()[:80]
+            if isinstance(cancel_req_id, str) and cancel_req_id.strip()
+            else None
+        )
+        if clean_cancel_id is not None:
+            if clean_cancel_id not in self._cancelled_req_ids:
+                self._cancelled_req_ids.append(clean_cancel_id)
+            if self._active_client_req_id != clean_cancel_id:
+                return False
         task, had_active, denied_req = self._invalidate_active_sync()
         if task is not None:
             with contextlib.suppress(BaseException):
@@ -1089,11 +1138,13 @@ class UiControlHub:
             if run_id == self._run_id:
                 denied = self._deny_pending_confirm_sync()
                 self._state = "idle"
+                self._active_client_req_id = None
                 self._controller = None
                 self._task = None
                 self._ready_event = None
                 if self._active_recorder is not None and self._active_recorder[0] == run_id:
                     self._active_recorder = None
+                self._bump_status_seq()
                 if denied is not None:
                     await self.broadcast(
                         {
@@ -1347,11 +1398,15 @@ def create_ui_app(
                     await ws.send_json({"type": "pong", "ts_ms": int(time.time() * 1000)})
                 elif mtype == "task.start":
                     goal = str(msg.get("goal") or "").strip()
+                    raw_req_id = msg.get("client_req_id")
+                    client_req_id = raw_req_id if isinstance(raw_req_id, str) else None
                     if goal:
-                        await hub.start_goal(goal)
+                        await hub.start_goal(goal, client_req_id=client_req_id)
                 elif mtype == "task.stop":
                     reason = str(msg.get("reason") or "stopped_by_user")[:80]
-                    await hub.stop_goal(reason)
+                    raw_cancel_id = msg.get("cancel_req_id")
+                    cancel_req_id = raw_cancel_id if isinstance(raw_cancel_id, str) else None
+                    await hub.stop_goal(reason, cancel_req_id=cancel_req_id)
                 elif mtype == "confirm.reply":
                     hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
                 elif mtype == "recording.set":

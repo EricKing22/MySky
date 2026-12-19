@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { humanizeNoticeText, isEmergencyStopUtterance, isIdleVoiceNoise } from "../src/shared/copy.ts";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+import {
+  humanizeNoticeText,
+  humanizeProbeError,
+  isEmergencyStopUtterance,
+  isIdleVoiceNoise,
+} from "../src/shared/copy.ts";
 import {
   buildUiAuthHeaders,
   buildWsProtocols,
@@ -65,4 +74,214 @@ test("UI auth helpers use headers and Sec-WebSocket-Protocol tickets without que
   assert.deepEqual(buildWsProtocols("ticket-123"), [WS_SUBPROTOCOL, `${WS_TICKET_PREFIX}ticket-123`]);
   assert.deepEqual(buildWsProtocols(""), [WS_SUBPROTOCOL]);
   assert.deepEqual(buildWsProtocols(undefined), [WS_SUBPROTOCOL]);
+});
+
+test("humanizeProbeError localizes backend probe failure strings into Chinese", () => {
+  assert.equal(
+    humanizeProbeError("gateway connection refused or unreachable"),
+    "无法连接到网关服务，请确认网关已启动且地址正确。",
+  );
+  assert.equal(
+    humanizeProbeError("gateway probe timed out"),
+    "网关探测超时，请检查服务状态或网络连接。",
+  );
+  assert.equal(
+    humanizeProbeError("gateway HTTP error (ConnectError)"),
+    "网关请求异常（ConnectError），请检查服务配置。",
+  );
+  assert.equal(
+    humanizeProbeError("HTTP 502"),
+    "网关返回 HTTP 502，请检查地址与鉴权配置。",
+  );
+  assert.equal(
+    humanizeProbeError("gateway returned HTTP 502"),
+    "网关返回 HTTP 502，请检查地址与鉴权配置。",
+  );
+  assert.equal(
+    humanizeProbeError("invalid_health_payload"),
+    "网关健康检查响应格式无效，请确认地址指向 MySky 网关。",
+  );
+  assert.equal(
+    humanizeProbeError("Failed to fetch"),
+    "无法连接本地控制服务或网关，请检查服务是否已启动。",
+  );
+  assert.match(humanizeProbeError("Unsupported gateway URL scheme: 'ftp'"), /协议不受支持/);
+  assert.match(humanizeProbeError("Gateway URL must include a hostname"), /缺少主机名/);
+  assert.match(humanizeProbeError("Gateway URL contains an invalid port"), /端口号无效/);
+  assert.match(humanizeProbeError("Gateway URL port out of range"), /端口号无效/);
+  assert.match(
+    humanizeProbeError("Gateway URL must be a non-empty URL without whitespace or control chars"),
+    /不能为空/,
+  );
+  assert.match(humanizeProbeError("Gateway URL is malformed"), /格式无效/);
+  assert.match(humanizeProbeError("Invalid IPv6 URL"), /格式无效/);
+  assert.equal(
+    humanizeNoticeText("model-flagged destructive click"),
+    "模型判定该操作存在破坏性风险，需要确认后执行。",
+  );
+  assert.equal(
+    humanizeNoticeText("drag (100, 120) -> (420, 480)"),
+    "拖动 (100, 120) → (420, 480)",
+  );
+});
+
+test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRON_DATA", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const paths = {};
+  const handlers = {};
+  let boot;
+  let hudWin = null;
+  const electron = {
+    app: {
+      setPath(k, v) {
+        paths[k] = v;
+      },
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: { getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }) },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor() {
+        hudWin = this;
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push(["wc.focus"]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      setFocusable(v) {
+        trace.push(["hud.setFocusable", v]);
+      }
+      show() {
+        trace.push(["hud.show"]);
+      }
+      showInactive() {
+        trace.push(["hud.showInactive"]);
+      }
+      focus() {
+        trace.push(["hud.focus"]);
+      }
+      blur() {
+        trace.push(["hud.blur"]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once() {}
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+  assert.equal(paths.userData, path.resolve("/tmp/mysky-isolated-data"));
+  assert.equal(paths.sessionData, path.resolve("/tmp/mysky-isolated-data"));
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  handlers["hud:focus"](ev);
+  assert.deepEqual(JSON.parse(JSON.stringify(trace.slice(0, 5))), [
+    ["hud.setFocusable", true],
+    ["app.focus", { steal: true }],
+    ["hud.show"],
+    ["hud.focus"],
+    ["wc.focus"],
+  ]);
+  trace.length = 0;
+  handlers["hud:focus"](ev, { epoch: 2 });
+  trace.length = 0;
+  // Stale epoch or ifCollapsed while expanded must not clobber active HUD focus.
+  handlers["hud:release-focus"](ev, { force: true, epoch: 1 });
+  handlers["hud:release-focus"](ev, { ifCollapsed: true, epoch: 2 });
+  assert.deepEqual(trace, []);
+  // Immediate force release with current/newer epoch yields macOS app focus cleanly.
+  handlers["hud:release-focus"](ev, { force: true, epoch: 3 });
+  assert.deepEqual(trace, [
+    ["hud.blur"],
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+  ]);
 });
