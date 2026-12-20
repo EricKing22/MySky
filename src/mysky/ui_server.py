@@ -46,7 +46,12 @@ from . import __version__
 from .client.controller import MySkyController
 from .config import AppSettings, gateway_origin_key, parse_gateway_url
 from .protocol import ActionKind, DesktopAction, ExecutionReceipt
-from .runtime import DesktopRuntime, LocalDesktopRuntime, VirtualDesktopRuntime
+from .runtime import (
+    DesktopRuntime,
+    LocalDesktopRuntime,
+    VirtualDesktopRuntime,
+    register_macos_main_loop,
+)
 
 try:
     import fcntl
@@ -1193,6 +1198,7 @@ def create_ui_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> Any:
+        register_macos_main_loop()
         try:
             yield
         finally:

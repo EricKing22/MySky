@@ -4378,3 +4378,356 @@ async def test_issue10_macos_quartz_replace_settle_backspace_ordering_and_rechec
         assert res.completed is False
         assert len(delete_evs) == 2
         assert char_evs == [], f"must abort before typing character 0: {char_evs}"
+
+
+@pytest.mark.asyncio
+async def test_macos_frontmost_refreshes_across_app_switches_and_worker_threads(
+    tmp_path: Any,
+) -> None:
+    """Issue #11: long-lived non-RunLoop daemons must never freeze NSWorkspace on initial app."""
+    import sys
+    import threading
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import mysky.runtime.desktop as desktop_mod
+    from mysky.runtime import WindowInfo
+    from mysky.ui_server import create_ui_app
+
+    live_state: dict[str, Any] = {
+        "pid": 101,
+        "name": "AppA",
+        "layer0_pid": 101,
+        "layer0_name": "AppA",
+        "layer0_wid": 501,
+        "layer0_title": "Doc A",
+    }
+    cached_ws: dict[str, Any] = {"pid": 101, "name": "AppA"}
+    pending_refresh_needs_nonzero = False
+    pump_threads: list[bool] = []
+    ws_threads: list[bool] = []
+    handoff_ticks = 0
+
+    def _cf_run_in_mode(mode: Any, seconds: float, _ret_after: bool) -> int:
+        nonlocal pending_refresh_needs_nonzero, handoff_ticks
+        is_main = threading.current_thread() is threading.main_thread()
+        pump_threads.append(is_main)
+        if not is_main or mode != "kCFRunLoopDefaultMode":
+            return 3  # Worker-thread RunLoop pumping never updates NSWorkspace on macOS.
+        if handoff_ticks > 0:
+            handoff_ticks -= 1
+            if handoff_ticks == 0:
+                live_state["pid"] = 300
+                live_state["name"] = "Google Chrome"
+        if pending_refresh_needs_nonzero and seconds <= 0.0:
+            return 3
+        pending_refresh_needs_nonzero = False
+        if (cached_ws["pid"], cached_ws["name"]) != (live_state["pid"], live_state["name"]):
+            cached_ws["pid"] = live_state["pid"]
+            cached_ws["name"] = live_state["name"]
+            return 4  # kCFRunLoopRunHandledSource
+        return 3  # kCFRunLoopRunTimedOut
+
+    def _frontmost() -> Any:
+        ws_threads.append(threading.current_thread() is threading.main_thread())
+        pid_snap = cached_ws["pid"]
+        name_snap = cached_ws["name"]
+        return SimpleNamespace(
+            processIdentifier=lambda: pid_snap,
+            localizedName=lambda: name_snap,
+        )
+
+    def _winlist(*_args: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerPID": live_state["layer0_pid"],
+                "kCGWindowOwnerName": live_state["layer0_name"],
+                "kCGWindowNumber": live_state["layer0_wid"],
+                "kCGWindowName": live_state["layer0_title"],
+            }
+        ]
+
+    fake_cf = SimpleNamespace(
+        CFRunLoopRunInMode=_cf_run_in_mode,
+        kCFRunLoopDefaultMode="kCFRunLoopDefaultMode",
+        kCFRunLoopRunHandledSource=4,
+    )
+    fake_appkit = SimpleNamespace(
+        NSWorkspace=SimpleNamespace(
+            sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=_frontmost)
+        )
+    )
+    fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=_winlist)
+
+    clicks: list[str] = []
+
+    class _MacSwitchRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self._ptr: tuple[int, int] = (50, 50)
+
+        def capture_image(self) -> Any:
+            return VirtualDesktopRuntime().capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return self._ptr
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            if action.kind is ActionKind.CLICK and action.target is not None:
+                self._ptr = self._to_screen(action.target)
+                clicks.append(f"{cached_ws['name']}:{live_state['layer0_wid']}")
+            return ExecutionReceipt(action_id=action_id, ok=True, detail="clicked", latency_ms=0.5)
+
+    rt = _MacSwitchRt()
+    rt.system = "darwin"
+
+    # 1) Standalone main-thread sequential switch AppA -> Finder (repro #3).
+    with patch.dict(
+        sys.modules,
+        {"AppKit": fake_appkit, "Quartz": fake_quartz, "CoreFoundation": fake_cf},
+    ):
+        w1 = rt.foreground_window()
+        assert w1.readable is True and w1.app_name == "AppA" and w1.window_id == "cgwin:101:501"
+
+        live_state.update(
+            pid=659,
+            name="Finder",
+            layer0_pid=659,
+            layer0_name="Finder",
+            layer0_wid=702,
+            layer0_title="Desktop",
+        )
+        w2 = rt.foreground_window()
+        assert w2.readable is True and w2.app_name == "Finder" and w2.window_id == "cgwin:659:702"
+
+        # 1b) Notification requiring non-zero RunLoop tick (0.01s mismatch retry) also recovers.
+        live_state.update(
+            pid=300,
+            name="Google Chrome",
+            layer0_pid=300,
+            layer0_name="Google Chrome",
+            layer0_wid=801,
+            layer0_title="Tab",
+        )
+        pending_refresh_needs_nonzero = True
+        w3 = rt.foreground_window()
+        assert w3.readable is True
+        assert w3.app_name == "Google Chrome"
+        assert w3.window_id == "cgwin:300:801"
+
+    # 2) Long-lived asyncio daemon (`asyncio.to_thread` worker threads) across AppA -> Finder,
+    #    fast Electron->Chrome focus handoff, and protected 1Password overlay.
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    live_state.update(
+        pid=101,
+        name="AppA",
+        layer0_pid=101,
+        layer0_name="AppA",
+        layer0_wid=501,
+        layer0_title="Doc A",
+    )
+    cached_ws.update(pid=101, name="AppA")
+
+    async def _run_click_goal(goal: str) -> Any:
+        act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+        server, task, port = await _run_with_server(
+            create_gateway_app(
+                cfg, planner=ScriptedPlanner([act, DesktopAction(kind=ActionKind.DONE)])
+            )
+        )
+        try:
+            return await asyncio.wait_for(
+                MySkyController(rt, cfg).run_goal(
+                    goal, gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                ),
+                timeout=5.0,
+            )
+        finally:
+            server.should_exit = True
+            await task
+
+    pump_threads.clear()
+    ws_threads.clear()
+    with patch.dict(
+        sys.modules,
+        {"AppKit": fake_appkit, "Quartz": fake_quartz, "CoreFoundation": fake_cf},
+    ):
+        # Task 1 on AppA.
+        r1 = await _run_click_goal("click appA")
+        assert r1.completed is True, r1
+
+        # Switch live OS foreground to Finder in the same daemon process.
+        live_state.update(
+            pid=659,
+            name="Finder",
+            layer0_pid=659,
+            layer0_name="Finder",
+            layer0_wid=702,
+            layer0_title="Desktop",
+        )
+        r2 = await _run_click_goal("click finder")
+        assert r2.completed is True, r2
+
+        # Fast Electron->Chrome focus handoff settles via main-thread pump on worker poll.
+        live_state.update(
+            pid=900,
+            name="Electron",
+            layer0_pid=300,
+            layer0_name="Google Chrome",
+            layer0_wid=801,
+            layer0_title="Tab",
+        )
+        cached_ws.update(pid=900, name="Electron")
+        handoff_ticks = 3
+        r3 = await _run_click_goal("click chrome after handoff")
+        assert r3.completed is True, r3
+
+        # Protected Layer>0 1Password overlay over Chrome must refresh and block (zero clicks).
+        clicks_before_1p = len(clicks)
+        live_state.update(
+            pid=888,
+            name="1Password",
+            layer0_pid=300,
+            layer0_name="Google Chrome",
+            layer0_wid=801,
+            layer0_title="Tab",
+        )
+        r4 = await _run_click_goal("blocked by 1password")
+        assert r4.completed is False and "protected" in r4.reason.lower(), r4
+        assert len(clicks) == clicks_before_1p
+
+        # 2b) Long-lived create_ui_app daemon (repro #1): sequential tasks on the same UI daemon
+        #     across AppA -> Finder must both complete without restarting the daemon.
+        desktop_mod._MAIN_THREAD_LOOP_REF = None
+        gw_srv, gw_task, gw_port = await _run_with_server(
+            create_gateway_app(
+                cfg,
+                planner=ScriptedPlanner(
+                    [
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.DONE),
+                        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                        DesktopAction(kind=ActionKind.DONE),
+                    ]
+                ),
+            )
+        )
+        ui_cfg = replace(cfg, gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+        ui_app = create_ui_app(
+            ui_cfg,
+            runtime_factory=lambda: rt,
+            state_dir=tmp_path / "ui_issue11",
+            ui_token="issue11-token",
+        )
+        ui_srv, ui_task, _ui_port = await _run_with_server(ui_app)
+        try:
+            hub = ui_app.state.mysky_ui_hub
+            live_state.update(
+                pid=101,
+                name="AppA",
+                layer0_pid=101,
+                layer0_name="AppA",
+                layer0_wid=501,
+                layer0_title="Doc A",
+            )
+            cached_ws.update(pid=101, name="AppA")
+            await hub.start_goal("ui task 1 on AppA")
+            assert hub._task is not None
+            await asyncio.wait_for(hub._task, timeout=5.0)
+
+            live_state.update(
+                pid=659,
+                name="Finder",
+                layer0_pid=659,
+                layer0_name="Finder",
+                layer0_wid=702,
+                layer0_title="Desktop",
+            )
+            await hub.start_goal("ui task 2 on Finder")
+            assert hub._task is not None
+            await asyncio.wait_for(hub._task, timeout=5.0)
+        finally:
+            ui_srv.should_exit = True
+            await ui_task
+            gw_srv.should_exit = True
+            await gw_task
+
+    assert clicks == ["AppA:501", "Finder:702", "Google Chrome:801", "AppA:501", "Finder:702"]
+    assert pump_threads and all(pump_threads), "CFRunLoopRunInMode must run on main thread"
+    assert ws_threads and all(ws_threads), "NSWorkspace must be read on main thread"
+
+    # 3) Worker thread WITHOUT any running main-thread asyncio loop:
+    #    3a) Uses live lsappinfo when available (tracks AppA -> Finder, handles UTF-8 / quotes).
+    ls_live: dict[str, Any] = {"asn": "ASN:0x0-0x100:", "pid": 101, "name": "AppA"}
+
+    def _fake_lsappinfo(argv: list[str], **_kw: Any) -> Any:
+        if argv[1:] == ["front"]:
+            return SimpleNamespace(returncode=0, stdout=f"{ls_live['asn']}\n")
+        if argv[1:] == ["info", "-only", "pid", ls_live["asn"]]:
+            return SimpleNamespace(returncode=0, stdout=f'"pid"={ls_live["pid"]}\n')
+        if argv[1:] == ["info", "-only", "name", ls_live["asn"]]:
+            escaped = json.dumps(ls_live["name"], ensure_ascii=False)
+            return SimpleNamespace(returncode=0, stdout=f'"LSDisplayName"={escaped}\n')
+        return SimpleNamespace(returncode=1, stdout="")
+
+    # Keep cached_ws frozen on stale AppA to prove worker does not trust stale NSWorkspace.
+    cached_ws.update(pid=101, name="AppA")
+    live_state.update(
+        pid=659,
+        name="访达",
+        layer0_pid=659,
+        layer0_name="访达",
+        layer0_wid=702,
+        layer0_title="Desktop",
+    )
+    ls_live.update(asn="ASN:0x0-0x200:", pid=659, name="访达")
+
+    def _worker_read() -> WindowInfo:
+        return rt.foreground_window()
+
+    orig_loop_ref = desktop_mod._MAIN_THREAD_LOOP_REF
+    try:
+        desktop_mod._MAIN_THREAD_LOOP_REF = None
+        with (
+            patch.dict(
+                sys.modules,
+                {"AppKit": fake_appkit, "Quartz": fake_quartz, "CoreFoundation": fake_cf},
+            ),
+            patch.object(desktop_mod, "_lsappinfo_available", lambda: True),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(run=_fake_lsappinfo, PIPE=-1, DEVNULL=-3),
+            ),
+        ):
+            out_box: list[WindowInfo] = []
+            t = threading.Thread(target=lambda: out_box.append(_worker_read()))
+            t.start()
+            t.join(timeout=3.0)
+            assert len(out_box) == 1
+            assert out_box[0].readable is True
+            assert out_box[0].app_name == "访达"
+            assert out_box[0].window_id == "cgwin:659:702"
+
+        # 3b) Without main-thread loop AND without lsappinfo when CoreFoundation is present:
+        #     fail closed instead of trusting frozen NSWorkspace.
+        with (
+            patch.dict(
+                sys.modules,
+                {"AppKit": fake_appkit, "Quartz": fake_quartz, "CoreFoundation": fake_cf},
+            ),
+            patch.object(desktop_mod, "_lsappinfo_available", lambda: False),
+        ):
+            out_fail: list[WindowInfo] = []
+            t2 = threading.Thread(target=lambda: out_fail.append(_worker_read()))
+            t2.start()
+            t2.join(timeout=3.0)
+            assert len(out_fail) == 1
+            assert out_fail[0].readable is False
+    finally:
+        desktop_mod._MAIN_THREAD_LOOP_REF = orig_loop_ref
