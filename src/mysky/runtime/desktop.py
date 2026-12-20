@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -39,6 +44,221 @@ _CLIPBOARD_WRITE_INFLIGHT = 0
 _CLIPBOARD_LEASE_HOLDER: int | None = None
 _CLIPBOARD_SEQ = 0
 _CLIPBOARD_LAST_DIGEST: bytes | None = None
+
+# Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
+# the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
+_MAIN_THREAD_LOOP_LOCK = threading.Lock()
+_MAIN_THREAD_LOOP_REF: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+_LSAPPINFO_PATH = "/usr/bin/lsappinfo"
+_LSAPPINFO_PID_RE = re.compile(r'(?:"pid"|\bpid)\s*=\s*(\d+)')
+_LSAPPINFO_NAME_RE = re.compile(r'"(?:LSDisplayName|CFBundleName|name)"\s*=\s*"((?:[^"\\]|\\.)*)"')
+
+
+def register_macos_main_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Register the main thread's running asyncio loop for macOS RunLoop pumping."""
+    global _MAIN_THREAD_LOOP_REF
+    if threading.current_thread() is not threading.main_thread():
+        return
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+    with _MAIN_THREAD_LOOP_LOCK:
+        _MAIN_THREAD_LOOP_REF = weakref.ref(loop)
+
+
+def _has_corefoundation_runloop() -> bool:
+    try:
+        import CoreFoundation
+    except Exception:
+        return False
+    return callable(getattr(CoreFoundation, "CFRunLoopRunInMode", None)) and (
+        getattr(CoreFoundation, "kCFRunLoopDefaultMode", None) is not None
+    )
+
+
+def _drain_macos_main_runloop(timeout_s: float = 0.0) -> bool:
+    """Drain pending main-thread CoreFoundation RunLoop sources so NSWorkspace stays live.
+
+    Must only execute on the main thread; returns True iff `CFRunLoopRunInMode` was pumped.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    try:
+        import CoreFoundation
+    except Exception:
+        return False
+    cf_run = getattr(CoreFoundation, "CFRunLoopRunInMode", None)
+    default_mode = getattr(CoreFoundation, "kCFRunLoopDefaultMode", None)
+    if not callable(cf_run) or default_mode is None:
+        return False
+    k_handled = int(getattr(CoreFoundation, "kCFRunLoopRunHandledSource", 4))
+    for _ in range(16):
+        if cf_run(default_mode, 0.0, True) != k_handled:
+            break
+    if timeout_s > 0.0 and cf_run(default_mode, float(timeout_s), True) == k_handled:
+        for _ in range(15):
+            if cf_run(default_mode, 0.0, True) != k_handled:
+                break
+    return True
+
+
+def _objc_autorelease_pool() -> Any:
+    try:
+        import objc
+
+        pool = getattr(objc, "autorelease_pool", None)
+        if callable(pool):
+            return pool()
+    except Exception:
+        pass
+    return contextlib.nullcontext()
+
+
+def _lsappinfo_available() -> bool:
+    return bool(_LSAPPINFO_PATH) and os.path.isfile(_LSAPPINFO_PATH)
+
+
+def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
+    """Query live LaunchServices frontmost `(pid, app_name)` without relying on NSRunLoop."""
+    try:
+        proc_front = subprocess.run(
+            [_LSAPPINFO_PATH, "front"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_front.returncode != 0:
+            return None
+        asn = (proc_front.stdout or "").strip()
+        if not asn or not asn.startswith("ASN:") or len(asn.split()) != 1:
+            return None
+        proc_pid = subprocess.run(
+            [_LSAPPINFO_PATH, "info", "-only", "pid", asn],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_pid.returncode != 0:
+            return None
+        m_pid = _LSAPPINFO_PID_RE.search(proc_pid.stdout or "")
+        pid = _parse_positive_int(m_pid.group(1)) if m_pid else None
+        if pid is None:
+            return None
+        proc_name = subprocess.run(
+            [_LSAPPINFO_PATH, "info", "-only", "name", asn],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_name.returncode != 0:
+            return None
+        m_name = _LSAPPINFO_NAME_RE.search(proc_name.stdout or "")
+        if not m_name:
+            return None
+        raw_name = m_name.group(1)
+        try:
+            decoded = json.loads(f'"{raw_name}"')
+            app_name = decoded.strip() if isinstance(decoded, str) else ""
+        except Exception:
+            app_name = raw_name.replace('\\"', '"').replace("\\\\", "\\").strip()
+        if not app_name:
+            return None
+        return pid, app_name
+    except Exception:
+        return None
+
+
+def _read_nsworkspace_on_main(
+    ws_cls: Any, pump_timeout_s: float
+) -> tuple[bool, int | None, str, bool]:
+    used_runloop = _drain_macos_main_runloop(timeout_s=pump_timeout_s)
+    with _objc_autorelease_pool():
+        ws = ws_cls.sharedWorkspace()
+        app = ws.frontmostApplication()
+        if app is None:
+            return True, None, "", used_runloop
+        pid = _parse_positive_int(app.processIdentifier())
+        app_name = str(app.localizedName() or "").strip()
+        return True, pid, app_name, used_runloop
+
+
+def _read_macos_frontmost_app(
+    ws_cls: Any,
+    *,
+    pump_timeout_s: float = 0.0,
+) -> tuple[bool, int | None, str, bool]:
+    """Read live macOS frontmost `(pid, app_name)` across main and worker threads.
+
+    Returns `(ok, pid, app_name, used_runloop)`. When running on a worker thread (such as
+    `asyncio.to_thread` inside `mysky ui`), trampolines RunLoop draining and `NSWorkspace`
+    reading onto the registered main-thread asyncio loop. When no responsive main-thread loop
+    exists, falls back to live `/usr/bin/lsappinfo` (or fails closed if CoreFoundation is
+    present and un-pumpable) rather than returning a frozen `NSWorkspace` cache.
+    """
+    if threading.current_thread() is threading.main_thread():
+        return _read_nsworkspace_on_main(ws_cls, pump_timeout_s)
+
+    with _MAIN_THREAD_LOOP_LOCK:
+        main_loop = _MAIN_THREAD_LOOP_REF() if _MAIN_THREAD_LOOP_REF is not None else None
+    if main_loop is not None and main_loop.is_running() and not main_loop.is_closed():
+        done = threading.Event()
+        state_lock = threading.Lock()
+        abandoned = False
+        result_box: list[tuple[bool, int | None, str, bool]] = []
+        exc_box: list[Exception] = []
+
+        def _run_on_main() -> None:
+            with state_lock:
+                if abandoned:
+                    return
+            try:
+                result_box.append(_read_nsworkspace_on_main(ws_cls, pump_timeout_s))
+            except Exception as exc:
+                exc_box.append(exc)
+            finally:
+                done.set()
+
+        try:
+            main_loop.call_soon_threadsafe(_run_on_main)
+        except RuntimeError:
+            pass
+        else:
+            wait_s = max(0.25, pump_timeout_s + 0.25)
+            if done.wait(timeout=wait_s):
+                if exc_box:
+                    raise exc_box[0]
+                if result_box:
+                    return result_box[0]
+            with state_lock:
+                abandoned = True
+            if done.is_set():
+                if exc_box:
+                    raise exc_box[0]
+                if result_box:
+                    return result_box[0]
+
+    if _lsappinfo_available():
+        live = _macos_frontmost_via_lsappinfo()
+        if live is None:
+            return True, None, "", False
+        return True, live[0], live[1], False
+
+    if _has_corefoundation_runloop():
+        return True, None, "", False
+
+    ws = ws_cls.sharedWorkspace()
+    app = ws.frontmostApplication()
+    if app is None:
+        return True, None, "", False
+    pid = _parse_positive_int(app.processIdentifier())
+    app_name = str(app.localizedName() or "").strip()
+    return True, pid, app_name, False
+
 
 # Standard macOS virtual key codes for non-printable named keys (`System Events`).
 _MACOS_KEY_CODES: dict[str, int] = {
@@ -143,6 +363,7 @@ class LocalDesktopRuntime(DesktopRuntime):
     def __init__(self, monitor_index: int = 1) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
+        register_macos_main_loop()
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""
@@ -558,6 +779,18 @@ class LocalDesktopRuntime(DesktopRuntime):
         return self._grab_mss()
 
     @staticmethod
+    def _first_visible_layer0_window(windows: Any) -> dict[str, Any] | None:
+        for win in windows:
+            layer = win.get("kCGWindowLayer", 0)
+            if isinstance(layer, bool) or layer != 0:
+                continue
+            alpha = win.get("kCGWindowAlpha", 1.0)
+            if isinstance(alpha, int | float) and alpha <= 0:
+                continue
+            return win
+        return None
+
+    @staticmethod
     def _macos_foreground_inprocess() -> WindowInfo | None:
         try:
             import AppKit
@@ -568,45 +801,50 @@ class LocalDesktopRuntime(DesktopRuntime):
         copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
         if ws_cls is None or not callable(copy_fn):
             return None
+        opts = int(getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1)) | int(
+            getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
+        )
+        null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
         try:
-            ws = ws_cls.sharedWorkspace()
-            app = ws.frontmostApplication()
-            if app is None:
-                return WindowInfo(readable=False)
-            pid = _parse_positive_int(app.processIdentifier())
-            app_name = str(app.localizedName() or "").strip()
+            ok, pid, app_name, used_runloop = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.0)
+            if not ok:
+                return None
             if pid is None or not app_name:
                 return WindowInfo(readable=False)
-            opts = int(getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1)) | int(
-                getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
-            )
-            null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
-            windows = copy_fn(opts, null_wid) or []
-            app_after = ws.frontmostApplication()
-            if app_after is None:
-                return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
-            pid_after = _parse_positive_int(app_after.processIdentifier())
-            app_name_after = str(app_after.localizedName() or "").strip()
-            if pid_after != pid or app_name_after != app_name:
-                return WindowInfo(
-                    title="",
-                    app_name=app_name_after or app_name,
-                    owner_name=app_name,
-                    window_id="",
-                    readable=False,
+            for attempt in range(2):
+                windows = copy_fn(opts, null_wid) or []
+                ok_after, pid_after, app_name_after, _ = _read_macos_frontmost_app(
+                    ws_cls, pump_timeout_s=0.0
                 )
-            for win in windows:
-                layer = win.get("kCGWindowLayer", 0)
-                if isinstance(layer, bool) or layer != 0:
-                    continue
-                alpha = win.get("kCGWindowAlpha", 1.0)
-                if isinstance(alpha, int | float) and alpha <= 0:
-                    continue
+                if not ok_after:
+                    return None
+                if pid_after is None or not app_name_after:
+                    return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+                if pid_after != pid or app_name_after != app_name:
+                    return WindowInfo(
+                        title="",
+                        app_name=app_name_after or app_name,
+                        owner_name=app_name,
+                        window_id="",
+                        readable=False,
+                    )
                 # First visible layer-0 window unconditionally determines target identity.
-                owner_pid = _parse_positive_int(win.get("kCGWindowOwnerPID"))
-                win_num = _parse_positive_int(win.get("kCGWindowNumber"))
-                owner_name = str(win.get("kCGWindowOwnerName") or "").strip()
-                title = str(win.get("kCGWindowName") or "").strip()
+                top = LocalDesktopRuntime._first_visible_layer0_window(windows)
+                if top is None:
+                    return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+                owner_pid = _parse_positive_int(top.get("kCGWindowOwnerPID"))
+                win_num = _parse_positive_int(top.get("kCGWindowNumber"))
+                owner_name = str(top.get("kCGWindowOwnerName") or "").strip()
+                title = str(top.get("kCGWindowName") or "").strip()
+                if attempt == 0 and used_runloop and owner_pid is not None and owner_pid != pid:
+                    ok_r, pid_r, name_r, _ = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.01)
+                    if not ok_r:
+                        return None
+                    if pid_r is None or not name_r:
+                        return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+                    if pid_r != pid or name_r != app_name:
+                        pid, app_name = pid_r, name_r
+                        continue
                 if owner_pid != pid or win_num is None:
                     handoff_wid = (
                         f"cgwin:{owner_pid}:{win_num}"

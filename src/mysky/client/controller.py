@@ -37,7 +37,7 @@ from ..protocol import (
     parse_strict_int,
     summarize_action,
 )
-from ..runtime import DesktopRuntime
+from ..runtime import DesktopRuntime, register_macos_main_loop
 from ..runtime.base import DispatchAborted, WindowInfo
 from ..safety import SafetyGuard
 
@@ -1084,6 +1084,7 @@ class MySkyController:
              single atomic fresh-sample safety + cancellation check + OS dispatch.
         """
         loop = asyncio.get_running_loop()
+        register_macos_main_loop(loop)
         run_guard = self._new_guard()
         run_monitor = self._new_monitor()
         with self._lock:
