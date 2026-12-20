@@ -1,0 +1,198 @@
+import type React from "react";
+import type { ConfirmRequest, EngineState } from "../shared/types";
+import { DismissGlyph, HaltGlyph, LevelBars, MenuGlyph, SubmitGlyph, VoiceGlyph } from "./Glyphs";
+import type { HudMood } from "./hudHelpers";
+
+export interface HudPillProps {
+  isOpen: boolean;
+  isCollapsedActive: boolean;
+  mood: HudMood;
+  engineState: EngineState;
+  statusActive: boolean;
+  hasPendingStart: boolean;
+  connected: boolean;
+  confirmReq: ConfirmRequest | null;
+  canStopTask: boolean;
+  voiceActive: boolean;
+  micStarting: boolean;
+  micOn: boolean;
+  micDisabled: boolean;
+  audioLevel: number;
+  briefText: string;
+  input: string;
+  inputRef: React.RefObject<HTMLInputElement>;
+  onInputChange: (value: string) => void;
+  onSubmit: () => void;
+  onStop: () => void;
+  onToggleVoice: () => void;
+  onOpenMenu: (e?: React.MouseEvent) => void;
+  onCollapse: () => void;
+  onExpandCollapsed: () => void;
+  onDragStart: (e: React.PointerEvent<HTMLElement>) => void;
+  onDragMove: (e: React.PointerEvent<HTMLElement>) => void;
+  onDragEnd: (e: React.PointerEvent<HTMLElement>, onClick?: () => void) => void;
+}
+
+export function HudPill(props: HudPillProps) {
+  const {
+    isOpen,
+    isCollapsedActive,
+    mood,
+    engineState,
+    statusActive,
+    hasPendingStart,
+    connected,
+    confirmReq,
+    canStopTask,
+    voiceActive,
+    micStarting,
+    micOn,
+    micDisabled,
+    audioLevel,
+    briefText,
+    input,
+    inputRef,
+    onInputChange,
+    onSubmit,
+    onStop,
+    onToggleVoice,
+    onOpenMenu,
+    onCollapse,
+    onExpandCollapsed,
+    onDragStart,
+    onDragMove,
+    onDragEnd,
+  } = props;
+
+  if (isOpen) {
+    return (
+      <div
+        className={`ms-pill expanded ${mood}`}
+        onPointerDown={onDragStart}
+        onPointerMove={onDragMove}
+        onPointerUp={(e) => onDragEnd(e)}
+      >
+        <span className={`ms-dot ${mood}`} />
+        <form
+          className="ms-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSubmit();
+          }}
+        >
+          <input
+            ref={inputRef}
+            className="ms-input"
+            value={input}
+            onChange={(e) => onInputChange(e.target.value)}
+            placeholder={
+              engineState === "waiting_user"
+                ? "补充说明，回车继续…"
+                : statusActive
+                  ? "中途改指令…"
+                  : "输入指令，回车执行…"
+            }
+            disabled={!connected}
+          />
+          {canStopTask && (
+            <button type="button" className="ms-icon-btn danger" title="停止" onClick={onStop}>
+              <HaltGlyph />
+            </button>
+          )}
+          <button
+            type="button"
+            className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
+            onClick={onToggleVoice}
+            disabled={micDisabled}
+            title={voiceActive ? "关闭麦克风" : "语音输入"}
+          >
+            <VoiceGlyph size={14} />
+          </button>
+          {input.trim() ? (
+            <button type="submit" className="ms-send-btn" disabled={!connected} title="发送">
+              <SubmitGlyph size={13} />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="ms-icon-btn subtle"
+                onClick={onOpenMenu}
+                onContextMenu={onOpenMenu}
+                title="更多选项（设置 / 置顶 / 录制 / 退出）"
+              >
+                <MenuGlyph size={14} />
+              </button>
+              {!confirmReq && (
+                <button
+                  type="button"
+                  className="ms-icon-btn subtle"
+                  onClick={onCollapse}
+                  title="收起 (Esc)"
+                >
+                  <DismissGlyph size={11} />
+                </button>
+              )}
+            </>
+          )}
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`ms-pill collapsed ${isCollapsedActive ? "active-bar" : "compact"} ${mood}`}
+      onPointerDown={onDragStart}
+      onPointerMove={onDragMove}
+      onPointerUp={(e) => onDragEnd(e, onExpandCollapsed)}
+      title="点击输入 · 拖动移动 · 右键菜单"
+    >
+      {voiceActive ? (
+        <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+      ) : (statusActive && engineState === "running") || hasPendingStart ? (
+        <span className="ms-spinner" aria-hidden="true" />
+      ) : (
+        <span className={`ms-dot ${mood}`} />
+      )}
+
+      {isCollapsedActive ? (
+        <>
+          <span className="ms-live-text">{briefText}</span>
+          {canStopTask ? (
+            <button type="button" className="ms-mini-act danger" onClick={onStop} title="停止">
+              <HaltGlyph />
+            </button>
+          ) : voiceActive ? (
+            <button type="button" className="ms-mini-act" onClick={onToggleVoice} title="闭麦">
+              <DismissGlyph size={11} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ms-mic-trigger"
+              onClick={onToggleVoice}
+              disabled={micDisabled}
+              title="语音输入"
+            >
+              <VoiceGlyph size={14} />
+            </button>
+          )}
+        </>
+      ) : (
+        <>
+          <span className="ms-divider" />
+          <button
+            type="button"
+            className="ms-mic-trigger"
+            onClick={onToggleVoice}
+            disabled={micDisabled}
+            title="语音输入"
+          >
+            <VoiceGlyph size={14} />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}

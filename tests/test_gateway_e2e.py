@@ -348,12 +348,7 @@ async def test_controller_e2e_gates_model_flagged_destructive_click_over_ws() ->
     from mysky.protocol import ActionKind, DesktopAction, NormCoord
     from mysky.providers import ScriptedPlanner
 
-    cfg = replace(
-        AppSettings(),
-        safety=replace(
-            AppSettings().safety, mode="supervised", require_confirm_for_destructive=True
-        ),
-    )
+    cfg = replace(AppSettings(), safety=replace(AppSettings().safety, mode="supervised"))
     risky_actions = [
         DesktopAction(
             kind=ActionKind.CLICK,

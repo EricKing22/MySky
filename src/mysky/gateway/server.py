@@ -216,6 +216,358 @@ _CONSOLE_HTML = """<!doctype html>
 """
 
 
+def _build_healthz_payload(state: GatewayAppState) -> dict[str, Any]:
+    cfg = state.settings
+    return {
+        "ok": True,
+        "version": __version__,
+        "protocol": PROTOCOL_VERSION,
+        "provider": cfg.model.provider,
+        "model": state.planner.model_name,
+        "asr_configured": state.asr is not None,
+        "max_fps": cfg.gateway.max_fps,
+        "max_frame_width": cfg.gateway.max_frame_width,
+    }
+
+
+async def _handle_stateless_plan(
+    state: GatewayAppState,
+    req: StatelessPlanRequest,
+    authorization: str | None,
+) -> dict[str, Any]:
+    if not _check_bearer(state.settings.gateway.auth_token, authorization):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        jpeg_bytes = base64.b64decode(req.image_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
+
+    frame = FrameRecord(
+        frame_seq=req.step,
+        captured_ms=now_ms(),
+        width=req.width,
+        height=req.height,
+        jpeg_bytes=jpeg_bytes,
+        digest=f"http-{req.step}",
+        window_title=req.window_title,
+    )
+    ctx = TurnContext(
+        session_id="stateless",
+        revision=1,
+        step=req.step,
+        goal=req.goal,
+        frame=frame,
+        history=tuple(req.history[-8:]),
+        platform_os=req.platform_os[:32],
+    )
+    try:
+        result = await state.planner.plan(ctx)
+    except PlannerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    proposal = ActionProposal(
+        session_id="stateless",
+        revision=1,
+        frame_seq=frame.frame_seq,
+        action_id=f"act-{secrets.token_hex(6)}",
+        action=result.action,
+        latency_ms=result.latency_ms,
+        model=result.model,
+        raw_text=result.raw_text,
+    )
+    return proposal.to_wire()
+
+
+async def _handle_frame_push(ws: WebSocket, session: SessionState, msg: dict[str, Any]) -> None:
+    raw_b64 = msg.get("image_b64", "")
+    if not isinstance(raw_b64, str) or not raw_b64:
+        await ws.send_json({"type": "error", "detail": "frame.push missing image_b64"})
+        return
+    frame_seq = _opt_strict_int(msg, "frame_seq", 0, min_value=0)
+    captured_ms = _opt_strict_int(msg, "captured_ms", now_ms(), min_value=0)
+    width = _opt_strict_int(msg, "width", 1280, min_value=1)
+    height = _opt_strict_int(msg, "height", 720, min_value=1)
+    try:
+        jpeg_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        await ws.send_json({"type": "error", "detail": f"Invalid base64 frame: {exc}"})
+        return
+    session.latest_frame = FrameRecord(
+        frame_seq=frame_seq,
+        captured_ms=captured_ms,
+        width=width,
+        height=height,
+        jpeg_bytes=jpeg_bytes,
+        digest=str(msg.get("digest") or ""),
+        window_title=str(msg.get("window_title") or ""),
+    )
+    await ws.send_json(
+        {
+            "type": "frame.ack",
+            "frame_seq": session.latest_frame.frame_seq,
+            "digest": session.latest_frame.digest,
+        }
+    )
+
+
+async def _handle_goal_set(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
+    if req_rev <= session.revision:
+        await ws.send_json(
+            {
+                "type": "error",
+                "detail": "revision must strictly increase",
+                "current_revision": session.revision,
+            }
+        )
+        return
+    goal_text = str(msg.get("goal") or "").strip()
+    _reset_session(session, revision=req_rev, goal=goal_text, planner=state.planner)
+    await ws.send_json(
+        {
+            "type": "goal.ack",
+            "session_id": session.session_id,
+            "revision": session.revision,
+            "goal": session.goal,
+        }
+    )
+
+
+async def _handle_goal_cancel(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
+    if req_rev < session.revision:
+        await ws.send_json(
+            {
+                "type": "error",
+                "detail": "cancel revision cannot move backward",
+                "current_revision": session.revision,
+            }
+        )
+        return
+    next_rev = max(req_rev, session.revision + 1)
+    _reset_session(session, revision=next_rev, goal="", planner=state.planner)
+    await ws.send_json(
+        {
+            "type": "goal.cancelled",
+            "session_id": session.session_id,
+            "revision": session.revision,
+        }
+    )
+
+
+def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
+    ok_val = bool(msg.get("ok"))
+    blocked_val = bool(msg.get("blocked", False))
+    raw_act = msg.get("action")
+    act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
+    act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
+    entry: dict[str, Any] = {
+        "action_id": str(msg.get("action_id") or "")[:64],
+        "ok": ok_val,
+        "detail": _sanitize_receipt_detail(
+            msg.get("detail"), ok=ok_val, blocked=blocked_val, action_kind=act_kind
+        ),
+        "blocked": blocked_val,
+    }
+    if act_summary is not None:
+        entry["action"] = act_summary
+    session.history.append(entry)
+
+
+async def _handle_turn_request(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    req_rev = _opt_strict_int(msg, "revision", session.revision)
+    if req_rev != session.revision:
+        await ws.send_json(
+            {
+                "type": "turn.ignored",
+                "reason": "stale_revision",
+                "revision": req_rev,
+                "current_revision": session.revision,
+            }
+        )
+        return
+    if not session.goal:
+        await ws.send_json({"type": "error", "detail": "No active goal set"})
+        return
+    if session.latest_frame is None:
+        await ws.send_json({"type": "error", "detail": "No frame received yet"})
+        return
+    session.step += 1
+    ctx = TurnContext(
+        session_id=session.session_id,
+        revision=session.revision,
+        step=session.step,
+        goal=session.goal,
+        frame=session.latest_frame,
+        history=tuple(session.history[-8:]),
+        extra_instructions=str(msg.get("extra_instructions") or ""),
+        platform_os=str(msg.get("platform_os") or "")[:32],
+    )
+    try:
+        res = await state.planner.plan(ctx)
+    except PlannerError as exc:
+        await ws.send_json({"type": "error", "detail": str(exc)})
+        return
+    proposal = ActionProposal(
+        session_id=session.session_id,
+        revision=session.revision,
+        frame_seq=session.latest_frame.frame_seq,
+        action_id=f"act-{secrets.token_hex(6)}",
+        action=res.action,
+        latency_ms=res.latency_ms,
+        model=res.model,
+        raw_text=res.raw_text,
+    )
+    await ws.send_json(proposal.to_wire())
+
+
+async def _handle_session_message(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    mtype = msg.get("type")
+    if not isinstance(mtype, str) or not mtype:
+        await ws.send_json({"type": "error", "detail": "Missing or non-string message type"})
+        return
+    if mtype == "ping":
+        await ws.send_json({"type": "pong", "ts_ms": now_ms()})
+    elif mtype == "frame.push":
+        await _handle_frame_push(ws, session, msg)
+    elif mtype == "goal.set":
+        await _handle_goal_set(ws, session, state, msg)
+    elif mtype == "goal.cancel":
+        await _handle_goal_cancel(ws, session, state, msg)
+    elif mtype == "action.receipt":
+        _record_action_receipt(session, msg)
+    elif mtype == "turn.request":
+        await _handle_turn_request(ws, session, state, msg)
+    else:
+        await ws.send_json({"type": "error", "detail": f"Unknown message type: {mtype!r}"})
+
+
+async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
+    """Session WebSocket state machine (`mysky.v1`).
+
+    Message flow (all malformed JSON or non-strict integer fields return `error` without closing):
+      - Connect -> `welcome(session_id, v, model, limits)`
+      - `ping` -> `pong(ts_ms)`
+      - `goal.set(goal, revision?)` -> requires strictly increasing revision; clears frame & history -> `goal.ack`
+      - `goal.cancel(revision?)` -> requires revision >= current; advances revision & clears state -> `goal.cancelled`
+      - `frame.push(frame_seq, image_b64, ...)` -> stores latest frame -> `frame.ack`
+      - `turn.request(revision?)` -> ignores stale revision (`turn.ignored`); plans on latest frame -> `action.proposal`
+      - `action.receipt(...)` -> appends receipt summary to session history
+    """
+    cfg = state.settings
+    if not _check_bearer(cfg.gateway.auth_token, ws.headers.get("authorization")):
+        await ws.close(code=4401)
+        return
+
+    await ws.accept()
+    session = SessionState(session_id=f"sess-{secrets.token_hex(6)}")
+    await ws.send_json(
+        {
+            "type": "welcome",
+            "v": PROTOCOL_VERSION,
+            "session_id": session.session_id,
+            "model": state.planner.model_name,
+            "limits": {
+                "max_fps": cfg.gateway.max_fps,
+                "max_frame_width": cfg.gateway.max_frame_width,
+            },
+        }
+    )
+
+    try:
+        while True:
+            pkt = await ws.receive()
+            if pkt.get("type") == "websocket.disconnect":
+                break
+            raw_text = pkt.get("text")
+            if raw_text is None:
+                await ws.send_json(
+                    {
+                        "type": "error",
+                        "detail": "Binary frames are not supported on /ws/session",
+                    }
+                )
+                continue
+            try:
+                msg = json.loads(raw_text)
+            except ValueError as exc:
+                await ws.send_json({"type": "error", "detail": f"Invalid JSON payload: {exc}"})
+                continue
+            if not isinstance(msg, dict):
+                await ws.send_json(
+                    {"type": "error", "detail": "Wire message must be a JSON object"}
+                )
+                continue
+            try:
+                await _handle_session_message(ws, session, state, msg)
+            except ProtocolError as exc:
+                await ws.send_json({"type": "error", "detail": str(exc)})
+    except WebSocketDisconnect:
+        return
+    finally:
+        state.planner.on_session_close(session.session_id)
+
+
+async def _handle_audio_control(
+    ws: WebSocket,
+    gate: AudioGatePipeline,
+    state: GatewayAppState,
+    ctrl: dict[str, Any],
+) -> None:
+    ctype = ctrl.get("type")
+    if ctype == "state":
+        gate.active = bool(ctrl.get("active", False))
+        if "tts_active" in ctrl:
+            gate.tts_active = bool(ctrl.get("tts_active"))
+        elif not gate.active:
+            gate.tts_active = False
+        raw_partial = ctrl.get("partial_interval_ms")
+        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
+            gate.partial_interval_ms = (
+                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
+            )
+    elif ctype == "flush":
+        for ev in gate.flush():
+            await _emit_audio_event(
+                ws, ev, state.asr, gate.active, state.settings.audio.sample_rate
+            )
+    elif ctype == "reset":
+        gate.reset(
+            mark_tail_damaged=True,
+            force_damaged=bool(ctrl.get("speech_dropped", False)),
+        )
+
+
+async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
+    cfg = state.settings
+    if not _check_bearer(cfg.gateway.auth_token, ws.headers.get("authorization")):
+        await ws.close(code=4401)
+        return
+
+    await ws.accept()
+    gate = AudioGatePipeline(settings=cfg.audio)
+    try:
+        while True:
+            pkt = await ws.receive()
+            if pkt.get("type") == "websocket.disconnect":
+                break
+            if pkt.get("text") is not None:
+                await _handle_audio_control(ws, gate, state, _parse_json_safe(pkt["text"]))
+            elif pkt.get("bytes") is not None:
+                for ev in gate.push_pcm16(pkt["bytes"]):
+                    await _emit_audio_event(ws, ev, state.asr, gate.active, cfg.audio.sample_rate)
+    except WebSocketDisconnect:
+        return
+
+
 def create_gateway_app(
     settings: AppSettings | None = None,
     *,
@@ -232,9 +584,9 @@ def create_gateway_app(
         try:
             yield
         finally:
-            await active_planner.close()
-            if active_asr is not None:
-                await active_asr.close()
+            await state.planner.close()
+            if state.asr is not None:
+                await state.asr.close()
 
     app = FastAPI(title="MySky Gateway", version=__version__, lifespan=_lifespan)
     app.state.mysky = state
@@ -245,331 +597,22 @@ def create_gateway_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {
-            "ok": True,
-            "version": __version__,
-            "protocol": PROTOCOL_VERSION,
-            "provider": cfg.model.provider,
-            "model": active_planner.model_name,
-            "asr_configured": active_asr is not None,
-            "max_fps": cfg.gateway.max_fps,
-            "max_frame_width": cfg.gateway.max_frame_width,
-        }
+        return _build_healthz_payload(state)
 
     @app.post("/v1/plan")
     async def plan_once(
         req: StatelessPlanRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        if not _check_bearer(cfg.gateway.auth_token, authorization):
-            raise HTTPException(status_code=401, detail="Unauthorized")
-        try:
-            jpeg_bytes = base64.b64decode(req.image_b64, validate=True)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
-
-        frame = FrameRecord(
-            frame_seq=req.step,
-            captured_ms=now_ms(),
-            width=req.width,
-            height=req.height,
-            jpeg_bytes=jpeg_bytes,
-            digest=f"http-{req.step}",
-            window_title=req.window_title,
-        )
-        ctx = TurnContext(
-            session_id="stateless",
-            revision=1,
-            step=req.step,
-            goal=req.goal,
-            frame=frame,
-            history=tuple(req.history[-8:]),
-            platform_os=req.platform_os[:32],
-        )
-        try:
-            result = await active_planner.plan(ctx)
-        except PlannerError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-        proposal = ActionProposal(
-            session_id="stateless",
-            revision=1,
-            frame_seq=frame.frame_seq,
-            action_id=f"act-{secrets.token_hex(6)}",
-            action=result.action,
-            latency_ms=result.latency_ms,
-            model=result.model,
-            raw_text=result.raw_text,
-        )
-        return proposal.to_wire()
-
-    async def _handle_session_message(
-        ws: WebSocket, session: SessionState, msg: dict[str, Any]
-    ) -> None:
-        mtype = msg.get("type")
-        if not isinstance(mtype, str) or not mtype:
-            await ws.send_json({"type": "error", "detail": "Missing or non-string message type"})
-            return
-
-        if mtype == "ping":
-            await ws.send_json({"type": "pong", "ts_ms": now_ms()})
-            return
-
-        if mtype == "frame.push":
-            raw_b64 = msg.get("image_b64", "")
-            if not isinstance(raw_b64, str) or not raw_b64:
-                await ws.send_json({"type": "error", "detail": "frame.push missing image_b64"})
-                return
-            frame_seq = _opt_strict_int(msg, "frame_seq", 0, min_value=0)
-            captured_ms = _opt_strict_int(msg, "captured_ms", now_ms(), min_value=0)
-            width = _opt_strict_int(msg, "width", 1280, min_value=1)
-            height = _opt_strict_int(msg, "height", 720, min_value=1)
-            try:
-                jpeg_bytes = base64.b64decode(raw_b64, validate=True)
-            except Exception as exc:
-                await ws.send_json({"type": "error", "detail": f"Invalid base64 frame: {exc}"})
-                return
-            session.latest_frame = FrameRecord(
-                frame_seq=frame_seq,
-                captured_ms=captured_ms,
-                width=width,
-                height=height,
-                jpeg_bytes=jpeg_bytes,
-                digest=str(msg.get("digest") or ""),
-                window_title=str(msg.get("window_title") or ""),
-            )
-            await ws.send_json(
-                {
-                    "type": "frame.ack",
-                    "frame_seq": session.latest_frame.frame_seq,
-                    "digest": session.latest_frame.digest,
-                }
-            )
-            return
-
-        if mtype == "goal.set":
-            req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
-            if req_rev <= session.revision:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "detail": "revision must strictly increase",
-                        "current_revision": session.revision,
-                    }
-                )
-                return
-            goal_text = str(msg.get("goal") or "").strip()
-            _reset_session(session, revision=req_rev, goal=goal_text, planner=active_planner)
-            await ws.send_json(
-                {
-                    "type": "goal.ack",
-                    "session_id": session.session_id,
-                    "revision": session.revision,
-                    "goal": session.goal,
-                }
-            )
-            return
-
-        if mtype == "goal.cancel":
-            req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
-            if req_rev < session.revision:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "detail": "cancel revision cannot move backward",
-                        "current_revision": session.revision,
-                    }
-                )
-                return
-            next_rev = max(req_rev, session.revision + 1)
-            _reset_session(session, revision=next_rev, goal="", planner=active_planner)
-            await ws.send_json(
-                {
-                    "type": "goal.cancelled",
-                    "session_id": session.session_id,
-                    "revision": session.revision,
-                }
-            )
-            return
-
-        if mtype == "action.receipt":
-            ok_val = bool(msg.get("ok"))
-            blocked_val = bool(msg.get("blocked", False))
-            raw_act = msg.get("action")
-            act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
-            act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
-            entry: dict[str, Any] = {
-                "action_id": str(msg.get("action_id") or "")[:64],
-                "ok": ok_val,
-                "detail": _sanitize_receipt_detail(
-                    msg.get("detail"), ok=ok_val, blocked=blocked_val, action_kind=act_kind
-                ),
-                "blocked": blocked_val,
-            }
-            if act_summary is not None:
-                entry["action"] = act_summary
-            session.history.append(entry)
-            return
-
-        if mtype == "turn.request":
-            req_rev = _opt_strict_int(msg, "revision", session.revision)
-            if req_rev != session.revision:
-                await ws.send_json(
-                    {
-                        "type": "turn.ignored",
-                        "reason": "stale_revision",
-                        "revision": req_rev,
-                        "current_revision": session.revision,
-                    }
-                )
-                return
-            if not session.goal:
-                await ws.send_json({"type": "error", "detail": "No active goal set"})
-                return
-            if session.latest_frame is None:
-                await ws.send_json({"type": "error", "detail": "No frame received yet"})
-                return
-            session.step += 1
-            ctx = TurnContext(
-                session_id=session.session_id,
-                revision=session.revision,
-                step=session.step,
-                goal=session.goal,
-                frame=session.latest_frame,
-                history=tuple(session.history[-8:]),
-                extra_instructions=str(msg.get("extra_instructions") or ""),
-                platform_os=str(msg.get("platform_os") or "")[:32],
-            )
-            try:
-                res = await active_planner.plan(ctx)
-            except PlannerError as exc:
-                await ws.send_json({"type": "error", "detail": str(exc)})
-                return
-            proposal = ActionProposal(
-                session_id=session.session_id,
-                revision=session.revision,
-                frame_seq=session.latest_frame.frame_seq,
-                action_id=f"act-{secrets.token_hex(6)}",
-                action=res.action,
-                latency_ms=res.latency_ms,
-                model=res.model,
-                raw_text=res.raw_text,
-            )
-            await ws.send_json(proposal.to_wire())
-            return
-
-        await ws.send_json({"type": "error", "detail": f"Unknown message type: {mtype!r}"})
+        return await _handle_stateless_plan(state, req, authorization)
 
     @app.websocket("/ws/session")
     async def ws_session(ws: WebSocket) -> None:
-        """Session WebSocket state machine (`mysky.v1`).
-
-        Message flow (all malformed JSON or non-strict integer fields return `error` without closing):
-          - Connect -> `welcome(session_id, v, model, limits)`
-          - `ping` -> `pong(ts_ms)`
-          - `goal.set(goal, revision?)` -> requires strictly increasing revision; clears frame & history -> `goal.ack`
-          - `goal.cancel(revision?)` -> requires revision >= current; advances revision & clears state -> `goal.cancelled`
-          - `frame.push(frame_seq, image_b64, ...)` -> stores latest frame -> `frame.ack`
-          - `turn.request(revision?)` -> ignores stale revision (`turn.ignored`); plans on latest frame -> `action.proposal`
-          - `action.receipt(...)` -> appends receipt summary to session history
-        """
-        auth = ws.headers.get("authorization")
-        if not _check_bearer(cfg.gateway.auth_token, auth):
-            await ws.close(code=4401)
-            return
-
-        await ws.accept()
-        session = SessionState(session_id=f"sess-{secrets.token_hex(6)}")
-        await ws.send_json(
-            {
-                "type": "welcome",
-                "v": PROTOCOL_VERSION,
-                "session_id": session.session_id,
-                "model": active_planner.model_name,
-                "limits": {
-                    "max_fps": cfg.gateway.max_fps,
-                    "max_frame_width": cfg.gateway.max_frame_width,
-                },
-            }
-        )
-
-        try:
-            while True:
-                pkt = await ws.receive()
-                if pkt.get("type") == "websocket.disconnect":
-                    break
-                raw_text = pkt.get("text")
-                if raw_text is None:
-                    await ws.send_json(
-                        {
-                            "type": "error",
-                            "detail": "Binary frames are not supported on /ws/session",
-                        }
-                    )
-                    continue
-                try:
-                    msg = json.loads(raw_text)
-                except ValueError as exc:
-                    await ws.send_json({"type": "error", "detail": f"Invalid JSON payload: {exc}"})
-                    continue
-                if not isinstance(msg, dict):
-                    await ws.send_json(
-                        {"type": "error", "detail": "Wire message must be a JSON object"}
-                    )
-                    continue
-                try:
-                    await _handle_session_message(ws, session, msg)
-                except ProtocolError as exc:
-                    await ws.send_json({"type": "error", "detail": str(exc)})
-        except WebSocketDisconnect:
-            return
-        finally:
-            active_planner.on_session_close(session.session_id)
+        await _run_ws_session(ws, state)
 
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket) -> None:
-        auth = ws.headers.get("authorization")
-        if not _check_bearer(cfg.gateway.auth_token, auth):
-            await ws.close(code=4401)
-            return
-
-        await ws.accept()
-        gate = AudioGatePipeline(settings=cfg.audio)
-        try:
-            while True:
-                pkt = await ws.receive()
-                if pkt.get("type") == "websocket.disconnect":
-                    break
-                if pkt.get("text") is not None:
-                    ctrl = _parse_json_safe(pkt["text"])
-                    if ctrl.get("type") == "state":
-                        gate.active = bool(ctrl.get("active", False))
-                        if "tts_active" in ctrl:
-                            gate.tts_active = bool(ctrl.get("tts_active"))
-                        elif not gate.active:
-                            gate.tts_active = False
-                        raw_partial = ctrl.get("partial_interval_ms")
-                        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
-                            gate.partial_interval_ms = (
-                                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
-                            )
-                    elif ctrl.get("type") == "flush":
-                        for ev in gate.flush():
-                            await _emit_audio_event(
-                                ws, ev, active_asr, gate.active, cfg.audio.sample_rate
-                            )
-                    elif ctrl.get("type") == "reset":
-                        gate.reset(
-                            mark_tail_damaged=True,
-                            force_damaged=bool(ctrl.get("speech_dropped", False)),
-                        )
-                elif pkt.get("bytes") is not None:
-                    for ev in gate.push_pcm16(pkt["bytes"]):
-                        await _emit_audio_event(
-                            ws, ev, active_asr, gate.active, cfg.audio.sample_rate
-                        )
-        except WebSocketDisconnect:
-            return
+        await _run_ws_audio(ws, state)
 
     return app
 

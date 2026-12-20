@@ -502,12 +502,11 @@ def test_desktop_multimonitor_origin_scroll_clamp_and_scroll_target(
 def test_config_failsafes_choice_validation_protocol_numeric_errors_and_strict_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MYSKY_CONFIRM_DESTRUCTIVE", "tru_typo")
     monkeypatch.setenv("MYSKY_PROTECTED_TITLES", " , , ")
     monkeypatch.setenv("MYSKY_ASR_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
     monkeypatch.setenv("MYSKY_ASR_MODEL", "custom-asr-v1")
     cfg = AppSettings.from_env()
-    assert cfg.safety.require_confirm_for_destructive is True
+    assert not hasattr(cfg.safety, "require_confirm_for_destructive")
     assert len(cfg.safety.protected_titles) >= 3
     app = create_gateway_app(cfg)
     assert isinstance(app.state.mysky.asr, HttpASRBackend)
@@ -584,9 +583,7 @@ async def test_focus_switch_and_pointer_move_during_confirm_callback_block_dispa
         async def plan(self, ctx: TurnContext) -> PlannerResult:
             return PlannerResult(action=risky_hotkey, latency_ms=1.0, model=self.model_name)
 
-    cfg = AppSettings(
-        safety=SafetySettings(mode="supervised", require_confirm_for_destructive=True)
-    )
+    cfg = AppSettings(safety=SafetySettings(mode="supervised"))
     server, task, port = await _run_with_server(
         create_gateway_app(cfg, planner=_SingleRiskyPlanner())
     )

@@ -136,10 +136,8 @@ def test_model_flagged_destructive_risk_and_os_tab_close_hotkeys() -> None:
     assert ok_guard.check_action(modal_delete, window_title="App", frame_digest="fb").allowed
 
     # 2) Deterministic OS shortcuts (macOS + Linux/Windows parity) always require confirmation
-    #    in supervised mode, even if legacy require_confirm_for_destructive=False is supplied.
-    no_cb_guard = SafetyGuard(
-        SafetySettings(mode="supervised", require_confirm_for_destructive=False)
-    )
+    #    in supervised mode.
+    no_cb_guard = SafetyGuard(SafetySettings(mode="supervised"))
     assert not no_cb_guard.check_action(
         modal_delete, window_title="App", frame_digest="f-sup-force"
     ).allowed

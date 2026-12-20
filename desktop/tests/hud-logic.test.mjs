@@ -18,6 +18,12 @@ import {
   WS_SUBPROTOCOL,
   WS_TICKET_PREFIX,
 } from "../src/shared/client.ts";
+import {
+  classifyHudKeyAction,
+  joinUtteranceParts,
+  mergeUtteranceChunk,
+  rememberBoundedId,
+} from "../src/hud/hudHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
   assert.equal(isEmergencyStopUtterance("停下"), true);
@@ -128,6 +134,95 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
   assert.equal(
     humanizeNoticeText("app_not_found:try_canonical_name_or_https_url"),
     "未找到对应桌面应用，请确认应用已安装或改用网页地址。",
+  );
+  // macOS Quartz Unicode unavailable copy (distinct from legacy clipboard paste block copy).
+  assert.equal(
+    humanizeNoticeText("blocked: macOS Quartz Unicode input unavailable"),
+    "当前环境不支持 macOS 原生文字输入，已暂停本次操作。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: macOS Quartz Unicode input unavailable (CGEvent)"),
+    "当前环境不支持 macOS 原生文字输入，已暂停本次操作。",
+  );
+  // Error notices with raw "done"/"completed" must never be humanized into success copy.
+  assert.equal(humanizeNoticeText("done"), "已完成");
+  assert.equal(humanizeNoticeText("completed"), "已完成");
+  assert.equal(humanizeNoticeText("done", { ok: true, kind: "done" }), "已完成");
+  assert.equal(humanizeNoticeText("completed", { ok: true, kind: "done" }), "已完成");
+  assert.equal(
+    humanizeNoticeText("done", { ok: false }),
+    "任务未完成，请调整指令或画面后重试。",
+  );
+  assert.equal(
+    humanizeNoticeText("completed", { ok: false }),
+    "任务未完成，请调整指令或画面后重试。",
+  );
+  assert.equal(
+    humanizeNoticeText("done", { kind: "error" }),
+    "任务未完成，请调整指令或画面后重试。",
+  );
+  assert.equal(
+    humanizeNoticeText("completed", { ok: false, kind: "error" }),
+    "任务未完成，请调整指令或画面后重试。",
+  );
+});
+
+test("hudHelpers pure helpers handle utterance reassembly, bounded IDs, and key classification", () => {
+  assert.equal(joinUtteranceParts(["打开", "Chrome", "browser"]), "打开Chrome browser");
+
+  const ids = new Set();
+  for (let i = 0; i < 70; i += 1) {
+    rememberBoundedId(ids, `u-${i}`);
+  }
+  assert.equal(ids.size, 64);
+  assert.equal(ids.has("u-0"), false);
+  assert.equal(ids.has("u-69"), true);
+
+  const m1 = mergeUtteranceChunk(null, { utteranceId: "u1", chunkIndex: 0, text: "hello" });
+  assert.equal(m1.ok, true);
+  if (m1.ok) {
+    const m2 = mergeUtteranceChunk(
+      { key: m1.uttKey, parts: m1.parts, lastIndex: m1.chunkIdx },
+      { utteranceId: "u1", chunkIndex: 1, text: "world" },
+    );
+    assert.equal(m2.ok, true);
+    if (m2.ok) assert.equal(m2.joined, "hello world");
+
+    const gap = mergeUtteranceChunk(
+      { key: m1.uttKey, parts: m1.parts, lastIndex: m1.chunkIdx },
+      { utteranceId: "u1", chunkIndex: 3, text: "skipped" },
+    );
+    assert.equal(gap.ok, false);
+    if (!gap.ok) assert.equal(gap.reason, "missing_chunk");
+  }
+
+  const baseEv = {
+    repeat: false,
+    isComposing: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+  };
+  assert.equal(
+    classifyHudKeyAction(
+      { ...baseEv, key: "n", code: "KeyY" },
+      { hasConfirm: true, hasActiveTask: true, isExpanded: true, inputFocused: false },
+    ),
+    "confirm_reject",
+  );
+  assert.equal(
+    classifyHudKeyAction(
+      { ...baseEv, key: "y", code: "KeyY" },
+      { hasConfirm: true, hasActiveTask: true, isExpanded: true, inputFocused: false },
+    ),
+    "confirm_approve",
+  );
+  assert.equal(
+    classifyHudKeyAction(
+      { ...baseEv, key: "Escape", code: "Escape" },
+      { hasConfirm: false, hasActiveTask: false, isExpanded: true, inputFocused: false },
+    ),
+    "collapse",
   );
 });
 
