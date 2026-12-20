@@ -62,9 +62,31 @@ _FAILED_EVENTS: frozenset[str] = frozenset(
 
 DUPLEX_DUAL_PROMPT = (
     "You are MySky's full-duplex visual/audio watcher. "
-    "If no desktop action is needed right now, output exactly <|silent|>. "
-    "Otherwise output a concise one-line actionable desktop goal describing what to execute next."
+    "Only output <|silent|> during passive monitoring (step 0 / no active goal) or when "
+    "recent receipts confirm every part of the user's goal is already complete. "
+    "Whenever an explicit user goal still requires action, do NOT output <|silent|>: "
+    "output a concise one-line actionable desktop instruction describing the next step "
+    "(direct open_app with a canonical app name or https://... URL when the target app "
+    "or website is not currently visible)."
 )
+
+_NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
+
+
+def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
+    """Return True when `history` already records at least one succeeded mutating action."""
+    for item in history:
+        if not isinstance(item, dict) or item.get("ok") is not True:
+            continue
+        action = item.get("action")
+        kind = ""
+        if isinstance(action, dict):
+            kind = str(action.get("kind") or "").strip().lower()
+        elif isinstance(action, str):
+            kind = action.strip().split(" ", 1)[0].lower()
+        if kind and kind not in _NON_MUTATING_RECEIPT_KINDS:
+            return True
+    return False
 
 
 def _pcm16_rms(pcm16: bytes) -> float:
@@ -138,16 +160,23 @@ class RealtimeDuplexPlanner(VisionPlanner):
         return cast(DuplexMode, effective)
 
     def _build_session_update(
-        self, *, mode: DuplexMode | None = None, user_text: str = ""
+        self,
+        *,
+        mode: DuplexMode | None = None,
+        user_text: str = "",
+        force_respond: bool | None = None,
     ) -> dict[str, Any]:
         effective_mode = mode or self.settings.mode
         instructions = DUPLEX_DUAL_PROMPT if effective_mode == "dual" else SYSTEM_PROMPT
+        effective_force_respond = (
+            self.settings.force_respond if force_respond is None else bool(force_respond)
+        )
         if self.settings.profile == "aura_silent":
             extra_body: dict[str, Any] = {
                 "auto_response": True,
                 "aura_system_prompt": instructions,
                 "disable_tts": True,
-                "aura_force_respond": bool(self.settings.force_respond),
+                "aura_force_respond": bool(effective_force_respond),
                 "aura_user_text": user_text,
                 "aura_temperature": float(self.settings.temperature),
             }
@@ -188,9 +217,28 @@ class RealtimeDuplexPlanner(VisionPlanner):
             lines.append(
                 f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
             )
+        if ctx.step >= 1 and effective_goal.strip():
+            if not _has_succeeded_mutating_history(ctx.history):
+                lines.append(
+                    "Action required: no mutating action has succeeded yet for this explicit user "
+                    "goal. Do NOT output <|silent|>. If the target app or website is not visible "
+                    "on screen, use open_app (canonical macOS app name or https://... URL)."
+                )
+            else:
+                lines.append(
+                    "Verify Recent receipts against the full Goal: if any requested step (such "
+                    "as typing text, pressing Enter, scrolling, or clicking a result) is still "
+                    "pending, execute the next step now instead of stopping."
+                )
         return "\n".join(lines)
 
-    async def _run_realtime_turn(self, ctx: TurnContext, *, mode: DuplexMode) -> tuple[str, str]:
+    async def _run_realtime_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        force_respond: bool | None = None,
+    ) -> tuple[str, str]:
         """Execute one Realtime WS turn and return `(raw_text, asr_text)` with clean 1000 close."""
         headers: dict[str, str] = {}
         if self.settings.api_key:
@@ -212,7 +260,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
             async with ws_conn as ws:
                 try:
                     await ws.send(
-                        json.dumps(self._build_session_update(mode=mode, user_text=user_text))
+                        json.dumps(
+                            self._build_session_update(
+                                mode=mode, user_text=user_text, force_respond=force_respond
+                            )
+                        )
                     )
                     await self._await_session_updated(ws, deadline=turn_deadline)
 
@@ -440,15 +492,21 @@ class RealtimeDuplexPlanner(VisionPlanner):
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
         effective_mode = self._resolve_turn_mode(ctx)
-        max_attempts = (
-            1 if effective_mode == "dual" else 1 + max(0, self.settings.max_parse_retries)
+        max_parse_retries = (
+            0 if effective_mode == "dual" else max(0, self.settings.max_parse_retries)
         )
+        has_progress = _has_succeeded_mutating_history(ctx.history)
         turn_ctx = ctx
         latest_asr = ""
         last_exc: ProtocolError | None = None
+        parse_attempts = 0
+        silent_retried = False
+        force_respond_override: bool | None = None
 
-        for attempt in range(max_attempts):
-            raw_text, asr_text = await self._run_realtime_turn(turn_ctx, mode=effective_mode)
+        while True:
+            raw_text, asr_text = await self._run_realtime_turn(
+                turn_ctx, mode=effective_mode, force_respond=force_respond_override
+            )
             if asr_text:
                 latest_asr = asr_text
                 if ctx.utterance_id:
@@ -456,20 +514,61 @@ class RealtimeDuplexPlanner(VisionPlanner):
                         ctx.session_id, ctx.revision, ctx.utterance_id, asr_text
                     )
 
+            cached_asr = (
+                self.utterance_cache.get(ctx.session_id, ctx.revision, ctx.utterance_id)
+                if ctx.utterance_id
+                else None
+            )
+            effective_goal = (latest_asr or cached_asr or ctx.goal).strip()
+            explicit_active_goal = ctx.step >= 1 and bool(effective_goal)
+
             cleaned_text = strip_duplex_control_tags(raw_text)
             if is_silent_output(cleaned_text):
-                return PlannerResult(
-                    action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    model=self.settings.model,
-                    raw_text=raw_text,
-                )
+                if not explicit_active_goal:
+                    return PlannerResult(
+                        action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        model=self.settings.model,
+                        raw_text=raw_text,
+                    )
+                if effective_mode == "dual":
+                    # Active explicit goal in dual mode: delegate directly to the grounding
+                    # planner rather than letting the watcher prematurely short-circuit Step 1
+                    # or mid-task multi-step flows (the grounder emits `done` when finished).
+                    cleaned_text = effective_goal
+                elif not has_progress and not silent_retried:
+                    silent_retried = True
+                    force_respond_override = True
+                    retry_note = (
+                        "Previous turn returned silence while this explicit user goal still has "
+                        "zero completed actions. Do NOT output <|silent|>. Output exactly one "
+                        "valid mysky.v1 JSON action now (use open_app with a canonical app name "
+                        "or https://... URL if the target is not visible, or ask if impossible)."
+                    )
+                    extra = f"{ctx.extra_instructions}\n{retry_note}".strip()
+                    retry_audio = (
+                        None if (latest_asr or cached_asr is not None) else ctx.audio_pcm16
+                    )
+                    turn_ctx = replace(
+                        ctx,
+                        goal=effective_goal,
+                        extra_instructions=extra,
+                        audio_pcm16=retry_audio,
+                    )
+                    continue
+                else:
+                    return PlannerResult(
+                        action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        model=self.settings.model,
+                        raw_text=raw_text,
+                    )
 
             if effective_mode == "dual":
                 if self.grounding_planner is None:
                     raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
-                enriched_goal = cleaned_text or latest_asr or ctx.goal
-                orig_intent = (latest_asr or ctx.goal).strip()
+                enriched_goal = cleaned_text or effective_goal
+                orig_intent = effective_goal
                 extra = ctx.extra_instructions
                 if orig_intent and orig_intent != enriched_goal:
                     note = f"Original user goal: {orig_intent}"
@@ -495,19 +594,15 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
             except ProtocolError as exc:
                 last_exc = exc
-                if attempt + 1 >= max_attempts:
+                if parse_attempts >= max_parse_retries:
                     break
+                parse_attempts += 1
                 retry_note = (
                     f"Previous output failed schema validation ({exc}). "
                     "Respond with ONLY one valid mysky.v1 JSON action object using integer "
                     "coordinates in [0, 1000]."
                 )
                 extra = f"{ctx.extra_instructions}\n{retry_note}".strip()
-                cached_asr = (
-                    self.utterance_cache.get(ctx.session_id, ctx.revision, ctx.utterance_id)
-                    if ctx.utterance_id
-                    else None
-                )
                 if latest_asr:
                     turn_ctx = replace(
                         ctx, goal=latest_asr, extra_instructions=extra, audio_pcm16=None

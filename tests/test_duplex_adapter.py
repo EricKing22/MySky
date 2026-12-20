@@ -229,9 +229,9 @@ async def test_minicpm_tdm_silent_gate_and_dual_grounding_mode() -> None:
         rt = VirtualDesktopRuntime()
         frame = rt.capture_frame(1)
 
-        # Silent gate must short-circuit as NOOP without calling grounding_planner
+        # Passive monitoring (step=0) silent gate must short-circuit as NOOP without calling grounder.
         silent_res = await planner.plan(
-            TurnContext(session_id="s-dual", revision=1, step=1, goal="IDLE_SCREEN", frame=frame)
+            TurnContext(session_id="s-dual", revision=1, step=0, goal="IDLE_SCREEN", frame=frame)
         )
         assert silent_res.action.kind is ActionKind.NOOP
         assert silent_res.action.reason == "duplex_silent_gate"
@@ -1153,3 +1153,120 @@ async def test_demo_ignores_env_dual_mode(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("MYSKY_DUPLEX_MODE", "dual")
     rc = await _run_demo()
     assert rc == 0
+
+
+@pytest.mark.asyncio
+async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dual() -> None:
+    """Issue #12: explicit active goals never stall on Step-1 silence or post-click dual silence."""
+    from mysky.protocol import DesktopAction
+
+    seen_updates: list[dict[str, Any]] = []
+
+    async def _silent_on_first_handler(ws: Any) -> None:
+        user_text = ""
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                seen_updates.append(msg["session"])
+                extra = msg["session"].get("extra_body") or {}
+                user_text = str(extra.get("aura_user_text") or "")
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                if "Previous turn returned silence" in user_text:
+                    delta = '<|respond|>{"action":"open_app","text":"https://www.xiaohongshu.com"}'
+                    await ws.send(
+                        json.dumps(
+                            {"type": "response.output_audio_transcript.delta", "delta": delta}
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+                else:
+                    await ws.send(json.dumps({"type": "response.listen"}))
+
+    frame = VirtualDesktopRuntime().capture_frame(1)
+    async with websockets.serve(_silent_on_first_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+
+        # 1) Single mode Step 1 explicit goal: retries once with force_respond=True + non-silent
+        #    guidance and recovers open_app instead of returning NOOP(duplex_silent_gate).
+        single_planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                force_respond=False,
+                max_parse_retries=0,
+            )
+        )
+        r_single = await single_planner.plan(
+            TurnContext(session_id="s12-single", revision=1, step=1, goal="打开小红书", frame=frame)
+        )
+        assert r_single.action.kind is ActionKind.OPEN_APP
+        assert r_single.action.text == "https://www.xiaohongshu.com"
+        assert len(seen_updates) == 2
+        assert "Do NOT output <|silent|>" in seen_updates[0]["extra_body"]["aura_user_text"]
+        assert seen_updates[1]["extra_body"]["aura_force_respond"] is True
+        await single_planner.close()
+
+        # 2) Dual mode Step 1 AND Step 2 (after a preparatory focus click): even when the duplex
+        #    watcher emits response.listen, active explicit goals delegate directly to the grounder.
+        grounder_calls: list[TurnContext] = []
+
+        class _RecordingGrounder(ScriptedPlanner):
+            async def plan(self, ctx: TurnContext) -> Any:
+                grounder_calls.append(ctx)
+                return await super().plan(ctx)
+
+        grounder = _RecordingGrounder(
+            actions=[
+                DesktopAction(kind=ActionKind.OPEN_APP, text="https://www.xiaohongshu.com"),
+                DesktopAction(kind=ActionKind.TYPE_TEXT, text="人工智能", replace=False),
+            ]
+        )
+        dual_planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="dual",
+            ),
+            grounding_planner=grounder,
+        )
+        r_dual_step1 = await dual_planner.plan(
+            TurnContext(session_id="s12-dual", revision=1, step=1, goal="打开小红书", frame=frame)
+        )
+        assert r_dual_step1.action.kind is ActionKind.OPEN_APP
+        assert grounder_calls[0].goal == "打开小红书"
+
+        click_receipt = ({"action": {"kind": "click", "x": 500, "y": 200}, "ok": True},)
+        r_dual_step2 = await dual_planner.plan(
+            TurnContext(
+                session_id="s12-dual",
+                revision=1,
+                step=2,
+                goal="在搜索框输入 人工智能 并回车搜索",
+                frame=frame,
+                history=click_receipt,
+            )
+        )
+        assert r_dual_step2.action.kind is ActionKind.TYPE_TEXT
+        assert r_dual_step2.action.text == "人工智能"
+        assert grounder_calls[1].goal == "在搜索框输入 人工智能 并回车搜索"
+
+        # 3) Passive step=0 or empty-goal noise still short-circuits to NOOP without grounder.
+        r_passive = await dual_planner.plan(
+            TurnContext(session_id="s12-dual", revision=1, step=0, goal="SILENT_CHECK", frame=frame)
+        )
+        assert r_passive.action.kind is ActionKind.NOOP
+        assert r_passive.action.reason == "duplex_silent_gate"
+        assert len(grounder_calls) == 2
+
+        r_empty = await dual_planner.plan(
+            TurnContext(session_id="s12-dual", revision=1, step=1, goal="", frame=frame)
+        )
+        assert r_empty.action.kind is ActionKind.NOOP
+        assert r_empty.action.reason == "duplex_silent_gate"
+        assert len(grounder_calls) == 2
+        await dual_planner.close()
