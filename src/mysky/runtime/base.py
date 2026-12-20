@@ -28,7 +28,7 @@ _PINNED_PREP_TLS = threading.local()
 
 
 class DispatchAborted(RuntimeError):
-    """Raised mid-dispatch when a post-step safety, cancel, takeover, or clipboard check aborts."""
+    """Raised mid-dispatch when a post-step safety, cancel, or takeover check aborts."""
 
     def __init__(self, kind: Literal["cancelled", "blocked"], reason: str) -> None:
         super().__init__(reason)
@@ -157,29 +157,12 @@ class DesktopRuntime(ABC):
         return (ox, oy, width, height)
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Perform non-input preparation (e.g. clipboard staging) BEFORE the final live
+        """Perform non-input preparation (e.g. scroll anchor or app lookup) BEFORE the final live
         safety & cancellation check so no blocking subprocess runs between verification
         and the first OS input event.
         """
         _ = action
         return None
-
-    def release_action_prep(self, prep: dict[str, Any] | None) -> None:
-        """Release any process-wide resource lease acquired during `prepare_action()`."""
-        _ = prep
-
-    def has_action_prep_verification(self, prep: dict[str, Any] | None) -> bool:
-        """Return True when `verify_action_prep(prep)` performs live external state verification."""
-        _ = prep
-        return False
-
-    def verify_action_prep(self, prep: dict[str, Any] | None) -> None:
-        """Verify staged external state (e.g. shared clipboard) is still owned and unmodified."""
-        _ = prep
-
-    def verify_action_prep_fast(self, prep: dict[str, Any] | None) -> None:
-        """Non-blocking final check of staged state ownership, cancel status, and in-process version."""
-        _ = prep
 
     def requires_stable_window_id(self) -> bool:
         """Return True when mutating actions require a verifiable OS-level window identifier."""
@@ -218,29 +201,31 @@ class DesktopRuntime(ABC):
         try:
             yield
         finally:
-            try:
-                self.release_action_prep(prep)
-            finally:
-                if had_prev and prev is not None:
-                    mapping[key] = prev
-                else:
-                    mapping.pop(key, None)
+            if had_prev and prev is not None:
+                mapping[key] = prev
+            else:
+                mapping.pop(key, None)
+
+    def _pinned_scroll_target(self) -> tuple[int, int] | None:
+        """Return validated `(x, y)` fallback scroll target from pinned prep, if any."""
+        prep = self._get_pinned_prep()
+        scroll_pt = prep.get("scroll_target_px") if prep is not None else None
+        if (
+            isinstance(scroll_pt, tuple)
+            and len(scroll_pt) == 2
+            and isinstance(scroll_pt[0], int)
+            and not isinstance(scroll_pt[0], bool)
+            and isinstance(scroll_pt[1], int)
+            and not isinstance(scroll_pt[1], bool)
+        ):
+            return scroll_pt
+        return None
 
     def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
         coord = _pointer_coord(action)
         if coord is None:
-            if action.kind is ActionKind.SCROLL:
-                prep = self._get_pinned_prep()
-                scroll_pt = prep.get("scroll_target_px") if prep is not None else None
-                if (
-                    isinstance(scroll_pt, tuple)
-                    and len(scroll_pt) == 2
-                    and isinstance(scroll_pt[0], int)
-                    and isinstance(scroll_pt[1], int)
-                ):
-                    return scroll_pt
-            return None
+            return self._pinned_scroll_target() if action.kind is ActionKind.SCROLL else None
         ox, oy, width, height = self._effective_screen_bounds()
         rx, ry = coord.to_device_px(width, height)
         return (ox + rx, oy + ry)

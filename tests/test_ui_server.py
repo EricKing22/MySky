@@ -25,6 +25,7 @@ from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, DesktopAction, NormCoord
 from mysky.providers import ScriptedPlanner
 from mysky.runtime import VirtualDesktopRuntime
+from mysky.safety import SafetyGuard
 from mysky.ui_server import (
     UI_TOKEN_HEADER,
     WS_SUBPROTOCOL,
@@ -545,9 +546,7 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
     ui_cfg = replace(
         AppSettings(),
         gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
-        safety=replace(
-            AppSettings().safety, mode="supervised", require_confirm_for_destructive=True
-        ),
+        safety=replace(AppSettings().safety, mode="supervised"),
     )
     ui_app = create_ui_app(
         ui_cfg,
@@ -1056,6 +1055,77 @@ async def test_ui_hub_monotonic_status_seq_and_scoped_cancel_req_id(
     assert s2["status_seq"] > s1["status_seq"]
     assert s2["client_req_id"] is None
     await hub.close()
+
+
+def test_legacy_confirm_destructive_ignored_and_supervised_confirm_enforced(
+    tmp_path: pathlib.Path,
+) -> None:
+    state_dir = tmp_path / "legacy_cfg"
+    state_dir.mkdir()
+    (state_dir / "ui_settings.json").write_text(
+        json.dumps(
+            {
+                "work_mode": "step",
+                "safety_mode": "supervised",
+                "confirm_destructive": False,
+                "revision": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = UiSettingsStore(state_dir, UiSettings())
+    loaded = store.get()
+    assert loaded.work_mode == "step"
+    assert loaded.safety_mode == "supervised"
+    assert loaded.revision == 3
+    assert "confirm_destructive" not in loaded.public_dict()
+    assert "confirm_destructive" not in loaded.disk_dict()
+
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
+    with TestClient(app) as client:
+        resp = client.get("/api/settings", headers=_auth_headers(app))
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["work_mode"] == "step"
+        assert "confirm_destructive" not in body
+
+        # Legacy clients sending `confirm_destructive` in PUT payload are accepted via extra="ignore".
+        upd = client.put(
+            "/api/settings",
+            headers=_auth_headers(app),
+            json={"expected_revision": 3, "confirm_destructive": False, "max_steps": 15},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["max_steps"] == 15
+        assert "confirm_destructive" not in upd.json()
+
+    # Persisted disk file no longer writes the deprecated field.
+    persisted = json.loads((state_dir / "ui_settings.json").read_text(encoding="utf-8"))
+    assert "confirm_destructive" not in persisted
+
+    # Supervised mode continues to enforce destructive confirmation without passing removed field.
+    merged_app_cfg = store.get().to_app_settings(AppSettings())
+    assert merged_app_cfg.safety.mode == "supervised"
+    guard = SafetyGuard(merged_app_cfg.safety)
+    verdict_hotkey = guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "q")),
+        window_title="Editor",
+        frame_digest="f1",
+    )
+    assert verdict_hotkey.allowed is False
+    assert verdict_hotkey.requires_confirmation is True
+    verdict_model = guard.check_action(
+        DesktopAction(
+            kind=ActionKind.CLICK,
+            target=NormCoord(x=500, y=500),
+            risk="destructive",
+        ),
+        window_title="Editor",
+        frame_digest="f2",
+    )
+    assert verdict_model.allowed is False
+    assert verdict_model.requires_confirmation is True
 
 
 @pytest.mark.asyncio

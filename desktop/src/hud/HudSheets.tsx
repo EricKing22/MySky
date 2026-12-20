@@ -1,0 +1,137 @@
+import type React from "react";
+import { humanizeNoticeText } from "../shared/copy";
+import type { ConfirmRequest, NoticeItem } from "../shared/types";
+import { DismissGlyph, LevelBars } from "./Glyphs";
+
+export interface HudSheetsProps {
+  isOpen: boolean;
+  confirmReq: ConfirmRequest | null;
+  rejectRef: React.RefObject<HTMLButtonElement>;
+  onReplyConfirm: (requestId: string, approved: boolean) => void;
+  dispatchError: string;
+  onDismissDispatchError: () => void;
+  showNoticeSheet: boolean;
+  notice: NoticeItem | null;
+  noticeText: string;
+  onDismissNotice: () => void;
+  showExpandedToast: boolean;
+  toastText: string;
+  toastTone: "info" | "warn" | "error";
+  onClearToast: () => void;
+  voiceActive: boolean;
+  micStarting: boolean;
+  micOn: boolean;
+  audioLevel: number;
+  expandedVoiceText: string;
+}
+
+export function HudSheets(props: HudSheetsProps) {
+  const {
+    isOpen,
+    confirmReq,
+    rejectRef,
+    onReplyConfirm,
+    dispatchError,
+    onDismissDispatchError,
+    showNoticeSheet,
+    notice,
+    noticeText,
+    onDismissNotice,
+    showExpandedToast,
+    toastText,
+    toastTone,
+    onClearToast,
+    voiceActive,
+    micStarting,
+    micOn,
+    audioLevel,
+    expandedVoiceText,
+  } = props;
+
+  if (!isOpen) return null;
+
+  return (
+    <>
+      {confirmReq && (
+        <div className="ms-sheet confirm">
+          <div className="ms-sheet-title">
+            需要确认 · {humanizeNoticeText(confirmReq.describe) || confirmReq.describe}
+          </div>
+          {confirmReq.reason && (
+            <div className="ms-sheet-sub">{humanizeNoticeText(confirmReq.reason)}</div>
+          )}
+          <div className="ms-confirm-actions">
+            <button
+              ref={rejectRef}
+              type="button"
+              className="ms-btn ghost"
+              onClick={() => onReplyConfirm(confirmReq.request_id, false)}
+            >
+              拒绝 (N)
+            </button>
+            <button
+              type="button"
+              className="ms-btn primary"
+              onClick={() => onReplyConfirm(confirmReq.request_id, true)}
+            >
+              允许 (Y)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!confirmReq && dispatchError && (
+        <div className="ms-sheet error dismissible" role="alert">
+          <span className="ms-whisper-text">
+            {humanizeNoticeText(dispatchError, { ok: false, kind: "error" })}
+          </span>
+          <button
+            type="button"
+            className="ms-sheet-close"
+            title="关闭提示"
+            onClick={onDismissDispatchError}
+          >
+            <DismissGlyph size={10} />
+          </button>
+        </div>
+      )}
+
+      {showNoticeSheet && notice && (
+        <div
+          className={`ms-sheet whisper ${notice.kind} ${notice.kind === "error" ? "dismissible" : ""}`}
+        >
+          <span className="ms-whisper-text">{noticeText}</span>
+          {notice.kind === "error" && (
+            <button
+              type="button"
+              className="ms-sheet-close"
+              title="关闭提示"
+              onClick={onDismissNotice}
+            >
+              <DismissGlyph size={10} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {showExpandedToast && (
+        <div
+          className={`ms-sheet whisper ${toastTone} dismissible`}
+          role={toastTone === "error" ? "alert" : "status"}
+        >
+          <span className="ms-whisper-text">{toastText}</span>
+          <button type="button" className="ms-sheet-close" title="关闭提示" onClick={onClearToast}>
+            <DismissGlyph size={10} />
+          </button>
+        </div>
+      )}
+
+      {!confirmReq && !dispatchError && voiceActive && (
+        <div className="ms-sheet whisper voice">
+          <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+          <span className="ms-whisper-text">{expandedVoiceText}</span>
+        </div>
+      )}
+    </>
+  );
+}

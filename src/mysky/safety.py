@@ -43,6 +43,9 @@ RISKY_TEXT_TOKENS: tuple[str, ...] = (
 )
 
 
+LoopStateSnapshot = tuple[tuple[Any, ...] | None, int]
+
+
 @dataclass(frozen=True)
 class SafetyVerdict:
     allowed: bool
@@ -86,11 +89,21 @@ class SafetyGuard:
         self._last_loop_signature = None
         self._repeat_action_count = 0
 
-    def snapshot_loop_state(self) -> tuple[tuple[Any, ...] | None, int]:
+    def snapshot_loop_state(self) -> LoopStateSnapshot:
         return (self._last_loop_signature, self._repeat_action_count)
 
-    def restore_loop_state(self, state: tuple[tuple[Any, ...] | None, int]) -> None:
+    def restore_loop_state(self, state: LoopStateSnapshot) -> None:
         self._last_loop_signature, self._repeat_action_count = state
+
+    def rollback_failed_dispatch(self, action: DesktopAction, snapshot: LoopStateSnapshot) -> None:
+        """Undo loop-guard accounting for a failed `type_text` dispatch so a retry is not blocked.
+
+        Clicks and scrolls are keyed on `frame_digest`, so repeated failures on a static screen
+        still converge to `loop_repeat_limit`. `type_text` is keyed independently of `frame_digest`
+        (limit 2), so a failed first dispatch must not trip the loop guard on retry.
+        """
+        if action.kind is ActionKind.TYPE_TEXT:
+            self.restore_loop_state(snapshot)
 
     def check_live_dispatch_invariants(
         self,
@@ -113,6 +126,56 @@ class SafetyGuard:
             )
         return SafetyVerdict(allowed=True, reason="ok")
 
+    def _loop_guard_spec(
+        self, action: DesktopAction, frame_digest: str
+    ) -> tuple[tuple[Any, ...], int, str] | None:
+        if (
+            action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}
+            and action.target
+        ):
+            return (
+                ("click", action.kind.value, action.target.x, action.target.y, frame_digest),
+                self.settings.loop_repeat_limit,
+                (
+                    f"Loop guard triggered: repeated {action.kind.value} at "
+                    f"({action.target.x}, {action.target.y}) on unchanged screen"
+                ),
+            )
+        if action.kind is ActionKind.TYPE_TEXT:
+            return (
+                ("type_text", action.text, bool(action.replace)),
+                min(2, self.settings.loop_repeat_limit),
+                "Loop guard triggered: repeated type_text payload",
+            )
+        if action.kind is ActionKind.SCROLL:
+            target_xy = (action.target.x, action.target.y) if action.target is not None else None
+            return (
+                ("scroll", action.delta_x, action.delta_y, target_xy, frame_digest),
+                self.settings.loop_repeat_limit,
+                (
+                    f"Loop guard triggered: repeated scroll "
+                    f"(dx={action.delta_x}, dy={action.delta_y}) on unchanged screen"
+                ),
+            )
+        return None
+
+    def _check_loop_guard(self, action: DesktopAction, frame_digest: str) -> SafetyVerdict | None:
+        """Halt repeated clicks/scrolls on an unchanged screen and consecutive identical type_text."""
+        spec = self._loop_guard_spec(action, frame_digest)
+        if spec is None:
+            self._last_loop_signature = None
+            self._repeat_action_count = 0
+            return None
+        loop_sig, loop_limit, loop_reason = spec
+        if loop_sig == self._last_loop_signature:
+            self._repeat_action_count += 1
+        else:
+            self._last_loop_signature = loop_sig
+            self._repeat_action_count = 1
+        if self._repeat_action_count >= loop_limit:
+            return SafetyVerdict(allowed=False, blocked=True, reason=loop_reason)
+        return None
+
     def check_action(
         self,
         action: DesktopAction,
@@ -127,7 +190,7 @@ class SafetyGuard:
           1. Protected foreground window blocklist (password managers, system settings).
           2. Physical pointer displacement check (immediate yield on human takeover).
           3. Read-only Guide mode filter.
-          4. Static-screen repeated-click loop breaker.
+          4. Repeated click/scroll/type_text loop breaker.
           5. Destructive action confirmation gate (model-annotated `risk='destructive'` plus
              deterministic OS hotkey/shell floor; bypassed only in `autonomous` mode).
         """
@@ -145,47 +208,9 @@ class SafetyGuard:
                 reason=f"Guide mode blocks mutating action '{action.kind.value}'",
             )
 
-        # Loop guard: halt repeated clicks/scrolls on an unchanged screen and consecutive
-        # identical type_text payloads (whose text entry changes frame_digest every step).
-        loop_sig: tuple[Any, ...] | None = None
-        loop_limit = self.settings.loop_repeat_limit
-        loop_reason = ""
-        if (
-            action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}
-            and action.target
-        ):
-            loop_sig = ("click", action.kind.value, action.target.x, action.target.y, frame_digest)
-            loop_reason = (
-                f"Loop guard triggered: repeated {action.kind.value} at "
-                f"({action.target.x}, {action.target.y}) on unchanged screen"
-            )
-        elif action.kind is ActionKind.TYPE_TEXT:
-            loop_sig = ("type_text", action.text, bool(action.replace))
-            loop_limit = min(2, self.settings.loop_repeat_limit)
-            loop_reason = "Loop guard triggered: repeated type_text payload"
-        elif action.kind is ActionKind.SCROLL:
-            target_xy = (action.target.x, action.target.y) if action.target is not None else None
-            loop_sig = ("scroll", action.delta_x, action.delta_y, target_xy, frame_digest)
-            loop_reason = (
-                f"Loop guard triggered: repeated scroll (dx={action.delta_x}, dy={action.delta_y}) "
-                "on unchanged screen"
-            )
-
-        if loop_sig is not None:
-            if loop_sig == self._last_loop_signature:
-                self._repeat_action_count += 1
-            else:
-                self._last_loop_signature = loop_sig
-                self._repeat_action_count = 1
-            if self._repeat_action_count >= loop_limit:
-                return SafetyVerdict(
-                    allowed=False,
-                    blocked=True,
-                    reason=loop_reason,
-                )
-        else:
-            self._last_loop_signature = None
-            self._repeat_action_count = 0
+        loop_verdict = self._check_loop_guard(action, frame_digest)
+        if loop_verdict is not None:
+            return loop_verdict
 
         if action.kind is ActionKind.HOTKEY:
             try:
@@ -204,8 +229,7 @@ class SafetyGuard:
             if self.settings.mode == "autonomous":
                 return SafetyVerdict(allowed=True, reason="autonomous")
             if self.confirm_callback is not None:
-                approved = bool(self.confirm_callback(action, risk_reason))
-                if approved:
+                if bool(self.confirm_callback(action, risk_reason)):
                     return SafetyVerdict(allowed=True, reason="user_confirmed")
                 return SafetyVerdict(
                     allowed=False,

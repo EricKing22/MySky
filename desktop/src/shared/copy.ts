@@ -148,7 +148,9 @@ export function humanizeNoticeText(
       ? "模型未返回可执行操作，任务未完成，请重试或换种说法。"
       : "画面已稳定，操作完成";
   }
-  if (/^done$/i.test(text)) return "已完成";
+  if (/^(?:done|completed)$/i.test(text)) {
+    return isErrorNotice ? "任务未完成，请调整指令或画面后重试。" : "已完成";
+  }
   if (/^max_steps_reached$/i.test(text)) return "已达到最大执行步数，任务已停止。";
   if (/^human pointer takeover detected/i.test(text)) return "检测到你移动了鼠标，已自动暂停并交还控制权。";
   if (/loop guard triggered:\s*repeated type_text\b/i.test(text)) {
@@ -194,6 +196,9 @@ export function humanizeNoticeText(
   }
   if (/^blocked:\s*clipboard\b/i.test(text)) {
     return "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。";
+  }
+  if (/^blocked:\s*macOS Quartz Unicode input unavailable\b/i.test(text)) {
+    return "当前环境不支持 macOS 原生文字输入，已暂停本次操作。";
   }
   if (/^blocked:\s*(?:display bounds query failed|action preparation failed|macOS\b)/i.test(text)) {
     return "桌面执行前检查失败，请确认目标窗口和权限后重试。";

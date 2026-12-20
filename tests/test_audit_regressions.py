@@ -502,12 +502,11 @@ def test_desktop_multimonitor_origin_scroll_clamp_and_scroll_target(
 def test_config_failsafes_choice_validation_protocol_numeric_errors_and_strict_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MYSKY_CONFIRM_DESTRUCTIVE", "tru_typo")
     monkeypatch.setenv("MYSKY_PROTECTED_TITLES", " , , ")
     monkeypatch.setenv("MYSKY_ASR_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
     monkeypatch.setenv("MYSKY_ASR_MODEL", "custom-asr-v1")
     cfg = AppSettings.from_env()
-    assert cfg.safety.require_confirm_for_destructive is True
+    assert not hasattr(cfg.safety, "require_confirm_for_destructive")
     assert len(cfg.safety.protected_titles) >= 3
     app = create_gateway_app(cfg)
     assert isinstance(app.state.mysky.asr, HttpASRBackend)
@@ -584,9 +583,7 @@ async def test_focus_switch_and_pointer_move_during_confirm_callback_block_dispa
         async def plan(self, ctx: TurnContext) -> PlannerResult:
             return PlannerResult(action=risky_hotkey, latency_ms=1.0, model=self.model_name)
 
-    cfg = AppSettings(
-        safety=SafetySettings(mode="supervised", require_confirm_for_destructive=True)
-    )
+    cfg = AppSettings(safety=SafetySettings(mode="supervised"))
     server, task, port = await _run_with_server(
         create_gateway_app(cfg, planner=_SingleRiskyPlanner())
     )
@@ -1299,113 +1296,7 @@ async def test_x11_post_mousemove_recheck_blocks_click_and_scroll_on_cancel_focu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["control", "external_early", "external_late", "overlap"])
-async def test_clipboard_overlap_and_external_mutation_abort_paste(mode: str) -> None:
-    import sys
-    import threading
-    from types import SimpleNamespace
-
-    from mysky.runtime import desktop as desktop_mod
-
-    screen = VirtualDesktopRuntime()
-    clipboard_bytes = b""
-    pb_gen = 1
-    fgs = 0
-    ready = False
-    pasted: list[bytes] = []
-    old_entered = threading.Event()
-    release = threading.Event()
-
-    class _ClipDesktop(LocalDesktopRuntime):
-        def capture_image(self) -> Any:
-            return screen.capture_image()
-
-        def screen_bounds(self) -> tuple[int, int, int, int]:
-            return (0, 0, 1280, 720)
-
-        def foreground_window(self) -> Any:
-            nonlocal clipboard_bytes, pb_gen, fgs
-            if ready:
-                fgs += 1
-                if (mode == "external_early" and fgs == 1) or (
-                    mode == "external_late" and fgs == 2
-                ):
-                    clipboard_bytes = b"external-overwrite"
-                    pb_gen += 1
-                    time.sleep(0.08)
-            return screen.foreground_window()
-
-        def pointer_position(self) -> tuple[int, int] | None:
-            return screen.pointer_position()
-
-    def _fake_run(argv: list[str], **kw: Any) -> Any:
-        nonlocal clipboard_bytes, pb_gen, ready
-        if argv[0] == "pbpaste":
-            return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
-        if argv[0] == "pbcopy":
-            val = bytes(kw["input"])
-            if val == b"old":
-                old_entered.set()
-                release.wait(timeout=3.0)
-            clipboard_bytes = val
-            pb_gen += 1
-            if val == b"new":
-                ready = True
-            return SimpleNamespace(returncode=0, stdout=b"")
-        pasted.append(clipboard_bytes)
-        return SimpleNamespace(returncode=0, stdout=b"")
-
-    fake_appkit = SimpleNamespace(
-        NSPasteboard=SimpleNamespace(
-            generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_gen)
-        )
-    )
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
-
-    class _GoalTypePlanner(ScriptedPlanner):
-        async def plan(self, ctx: Any) -> Any:
-            return await ScriptedPlanner(
-                [DesktopAction(kind=ActionKind.TYPE_TEXT, text=ctx.goal)]
-            ).plan(ctx)
-
-    server, task, port = await _run_with_server(create_gateway_app(cfg, planner=_GoalTypePlanner()))
-    url = f"ws://127.0.0.1:{port}/ws/session"
-    try:
-        with (
-            patch.object(
-                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
-            ),
-            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-        ):
-            if mode == "overlap":
-                rt_old = _ClipDesktop()
-                rt_old.system = "darwin"
-                prev_ctrl = MySkyController(rt_old, cfg)
-                old_t = asyncio.create_task(prev_ctrl.run_goal("old", gateway_url=url))
-                assert await asyncio.to_thread(old_entered.wait, 3.0)
-                prev_ctrl.cancel()
-                old_t.cancel()
-                await asyncio.gather(old_t, return_exceptions=True)
-
-            rt_new = _ClipDesktop()
-            rt_new.system = "darwin"
-            await asyncio.wait_for(
-                MySkyController(rt_new, cfg).run_goal("new", gateway_url=url), timeout=5.0
-            )
-    finally:
-        release.set()
-        server.should_exit = True
-        await task
-
-    if mode == "control":
-        assert pasted == [b"new"]
-    else:
-        assert pasted == []
-
-
-@pytest.mark.asyncio
-async def test_linux_direct_type_and_macos_unverified_clipboard_fail_closed() -> None:
+async def test_linux_direct_type_and_macos_quartz_unicode_fail_closed() -> None:
     import sys
     from types import SimpleNamespace
 
@@ -1462,34 +1353,42 @@ async def test_linux_direct_type_and_macos_unverified_clipboard_fail_closed() ->
             ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", "-hello 你好"]
         ]
 
-        # 2. macOS without AppKit and without Quartz Unicode events fails closed (zero pbcopy/osascript).
-        mac_cmds: list[list[str]] = []
-        rt_mac_bare = _DirectDesktop()
-        rt_mac_bare.system = "darwin"
-        with (
-            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": None}),
-            patch.object(
-                desktop_mod,
-                "subprocess",
-                SimpleNamespace(
-                    run=lambda argv, **_kw: (
-                        mac_cmds.append(list(argv)),
-                        SimpleNamespace(returncode=0, stdout=b""),
-                    )[1],
-                    PIPE=-1,
-                    DEVNULL=-3,
-                ),
-            ),
-        ):
-            res_bare = await asyncio.wait_for(
-                MySkyController(rt_mac_bare, cfg).run_goal("mac-bare", gateway_url=url),
-                timeout=5.0,
+        # 2. macOS without Quartz Unicode fails closed even when AppKit/pbcopy exist (zero clipboard).
+        fake_appkit = SimpleNamespace(
+            NSPasteboard=SimpleNamespace(
+                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: 1)
             )
-        assert res_bare.receipts and res_bare.receipts[0].ok is False
-        assert mac_cmds == []
+        )
+        for appkit_mod in (None, fake_appkit):
+            mac_cmds: list[list[str]] = []
+            rt_mac_bare = _DirectDesktop()
+            rt_mac_bare.system = "darwin"
+            with (
+                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": appkit_mod}),
+                patch.object(
+                    desktop_mod,
+                    "subprocess",
+                    SimpleNamespace(
+                        run=lambda argv, _cmds=mac_cmds, **_kw: (
+                            _cmds.append(list(argv)),
+                            SimpleNamespace(returncode=0, stdout=b""),
+                        )[1],
+                        PIPE=-1,
+                        DEVNULL=-3,
+                    ),
+                ),
+            ):
+                res_bare = await asyncio.wait_for(
+                    MySkyController(rt_mac_bare, cfg).run_goal("mac-bare", gateway_url=url),
+                    timeout=5.0,
+                )
+            assert res_bare.receipts and res_bare.receipts[0].ok is False
+            assert "Quartz Unicode input unavailable" in res_bare.reason
+            assert mac_cmds == []
 
         # 3. macOS without AppKit but WITH Quartz Unicode API types directly without touching clipboard.
         posted_chunks: list[str] = []
+        mac_cmds_q: list[list[str]] = []
 
         def _mk_ev(_src: Any, keycode: int, down: bool) -> dict[str, Any]:
             return {"keycode": keycode, "down": down, "text": ""}
@@ -1518,7 +1417,7 @@ async def test_linux_direct_type_and_macos_unverified_clipboard_fail_closed() ->
                 "subprocess",
                 SimpleNamespace(
                     run=lambda argv, **_kw: (
-                        mac_cmds.append(list(argv)),
+                        mac_cmds_q.append(list(argv)),
                         SimpleNamespace(returncode=0, stdout=b""),
                     )[1],
                     PIPE=-1,
@@ -1531,204 +1430,14 @@ async def test_linux_direct_type_and_macos_unverified_clipboard_fail_closed() ->
             )
         assert res_q.receipts and res_q.receipts[0].ok is True
         assert "".join(posted_chunks) == "-hello 你好"
-        assert mac_cmds == []
+        assert mac_cmds_q == []
     finally:
         server.should_exit = True
         await task
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["readback_cancel", "readback_focus", "readback_takeover"])
-async def test_clipboard_readback_recheck_aborts_and_releases_lease(case: str) -> None:
-    import sys
-    from types import SimpleNamespace
-
-    from mysky.runtime import desktop as desktop_mod
-    from mysky.runtime.base import WindowInfo
-
-    screen = VirtualDesktopRuntime()
-    clipboard_bytes = b""
-    pasted: list[bytes] = []
-    protected = False
-    trigger_next_verify = True
-    change_calls = 0
-
-    class _ReadbackDesktop(LocalDesktopRuntime):
-        def capture_image(self) -> Any:
-            return screen.capture_image()
-
-        def screen_bounds(self) -> tuple[int, int, int, int]:
-            return (0, 0, 1280, 720)
-
-        def foreground_window(self) -> WindowInfo:
-            return WindowInfo(title="1Password" if protected else "Demo")
-
-        def pointer_position(self) -> tuple[int, int] | None:
-            return screen.pointer_position()
-
-    rt = _ReadbackDesktop()
-    rt.system = "darwin"
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
-    ctrl = MySkyController(rt, cfg)
-
-    pb_ver = 0
-
-    def _change_count() -> int:
-        nonlocal protected, trigger_next_verify, change_calls
-        change_calls += 1
-        # Calls 1..3 are prepare_action precheck + c1 + c2; call 4 is verify1.
-        if change_calls == 4 and trigger_next_verify:
-            trigger_next_verify = False
-            if case == "readback_cancel":
-                ctrl.cancel()
-            elif case == "readback_focus":
-                protected = True
-            elif case == "readback_takeover":
-                screen.pointer_px = (900, 600)
-        return pb_ver
-
-    fake_appkit = SimpleNamespace(
-        NSPasteboard=SimpleNamespace(
-            generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
-        )
-    )
-
-    def _fake_run(argv: list[str], **kw: Any) -> Any:
-        nonlocal clipboard_bytes, pb_ver
-        if argv[0] == "pbpaste":
-            return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
-        if argv[0] == "pbcopy":
-            clipboard_bytes = bytes(kw["input"])
-            pb_ver += 1
-            return SimpleNamespace(returncode=0, stdout=b"")
-        pasted.append(clipboard_bytes)
-        return SimpleNamespace(returncode=0, stdout=b"")
-
-    server, task, port = await _run_with_server(
-        create_gateway_app(
-            cfg,
-            planner=ScriptedPlanner([DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")]),
-        )
-    )
-    url = f"ws://127.0.0.1:{port}/ws/session"
-    try:
-        with (
-            patch.object(
-                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
-            ),
-            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-        ):
-            await asyncio.wait_for(ctrl.run_goal("first", gateway_url=url), timeout=5.0)
-            assert pasted == []
-            assert desktop_mod._CLIPBOARD_IDLE.is_set()
-            assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None
-            # Lease must be cleanly released so a subsequent healthy task succeeds immediately.
-            protected = False
-            screen.pointer_px = (640, 360)
-            ctrl2 = MySkyController(rt, cfg)
-            res2 = await asyncio.wait_for(ctrl2.run_goal("second", gateway_url=url), timeout=5.0)
-            assert res2.receipts and res2.receipts[0].ok is True
-            assert pasted == [b"hello"]
-    finally:
-        server.should_exit = True
-        await task
-
-
-@pytest.mark.asyncio
-async def test_macos_appkit_change_count_detects_external_clipboard_mutation_without_pbpaste() -> (
-    None
-):
-    import sys
-    from types import SimpleNamespace
-
-    from mysky.runtime import desktop as desktop_mod
-
-    screen = VirtualDesktopRuntime()
-    pb_count = 10
-    pasted: list[bytes] = []
-    pbpaste_calls = 0
-    arm_mutation = False
-    ready_to_mutate = False
-
-    class _FakePasteboard:
-        def changeCount(self) -> int:
-            return pb_count
-
-    fake_appkit = SimpleNamespace(
-        NSPasteboard=SimpleNamespace(generalPasteboard=lambda: _FakePasteboard())
-    )
-
-    class _MacDesktop(LocalDesktopRuntime):
-        def capture_image(self) -> Any:
-            return screen.capture_image()
-
-        def screen_bounds(self) -> tuple[int, int, int, int]:
-            return (0, 0, 1280, 720)
-
-        def foreground_window(self) -> Any:
-            nonlocal pb_count, ready_to_mutate
-            if ready_to_mutate:
-                ready_to_mutate = False
-                pb_count += 1
-            return screen.foreground_window()
-
-        def pointer_position(self) -> tuple[int, int] | None:
-            return screen.pointer_position()
-
-    def _fake_run(argv: list[str], **kw: Any) -> Any:
-        nonlocal pb_count, pbpaste_calls, ready_to_mutate
-        if argv[0] == "pbpaste":
-            pbpaste_calls += 1
-            return SimpleNamespace(returncode=0, stdout=b"mac")
-        if argv[0] == "pbcopy":
-            pb_count += 1
-            if arm_mutation:
-                ready_to_mutate = True
-            return SimpleNamespace(returncode=0, stdout=b"")
-        pasted.append(b"pasted")
-        return SimpleNamespace(returncode=0, stdout=b"")
-
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
-    server, task, port = await _run_with_server(
-        create_gateway_app(
-            cfg,
-            planner=ScriptedPlanner([DesktopAction(kind=ActionKind.TYPE_TEXT, text="mac")]),
-        )
-    )
-    url = f"ws://127.0.0.1:{port}/ws/session"
-    try:
-        with (
-            patch.object(
-                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
-            ),
-            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-            patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-        ):
-            rt1 = _MacDesktop()
-            rt1.system = "darwin"
-            arm_mutation = True
-            await asyncio.wait_for(
-                MySkyController(rt1, cfg).run_goal("mutated", gateway_url=url), timeout=5.0
-            )
-            assert pasted == []
-
-            rt2 = _MacDesktop()
-            rt2.system = "darwin"
-            arm_mutation = False
-            await asyncio.wait_for(
-                MySkyController(rt2, cfg).run_goal("clean", gateway_url=url), timeout=5.0
-            )
-            assert pasted == [b"pasted"]
-            # Each run calls pbpaste once during staging to bind changeCount to content, never in dispatch.
-            assert pbpaste_calls == 2
-    finally:
-        server.should_exit = True
-        await task
-
-
-@pytest.mark.asyncio
-async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error() -> None:
+async def test_lone_surrogate_and_nul_rejected_before_quartz_type() -> None:
     import sys
     from types import SimpleNamespace
 
@@ -1740,19 +1449,14 @@ async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error
     with pytest.raises(ProtocolError, match="NUL"):
         parse_action_payload(json.dumps({"kind": "type_text", "text": "ab\x00cd"}))
 
-    pb_ver = 6
-
-    def _fake_run(argv: list[str], **kw: Any) -> Any:
-        nonlocal pb_ver
-        if argv[0] == "pbcopy":
-            pb_ver += 1
-            return SimpleNamespace(returncode=0, stdout=b"")
-        return SimpleNamespace(returncode=0, stdout=b"ok")
-
-    fake_appkit = SimpleNamespace(
-        NSPasteboard=SimpleNamespace(
-            generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_ver)
-        )
+    subproc_calls: list[list[str]] = []
+    quartz_uni = SimpleNamespace(
+        kCGHIDEventTap=0,
+        kCGEventFlagMaskCommand=0x100000,
+        CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+        CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+        CGEventKeyboardSetUnicodeString=lambda ev, n, text: ev.update({"text": text, "n": n}),
+        CGEventPost=lambda _tap, _ev: None,
     )
     rt = LocalDesktopRuntime()
     rt.system = "darwin"
@@ -1760,20 +1464,27 @@ async def test_lone_surrogate_rejected_and_clipboard_lease_survives_encode_error
         patch.object(
             desktop_mod,
             "subprocess",
-            SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
+            SimpleNamespace(
+                run=lambda argv, **_kw: subproc_calls.append(list(argv)),
+                PIPE=-1,
+                DEVNULL=-3,
+            ),
         ),
-        patch.dict(sys.modules, {"Quartz": None, "AppKit": fake_appkit}),
+        patch.dict(sys.modules, {"Quartz": quartz_uni}),
     ):
         with pytest.raises(UnicodeEncodeError):
             rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text=chr(0xD800)))
         with pytest.raises(ValueError, match="NUL"):
             rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="a\x00b"))
-        assert desktop_mod._CLIPBOARD_IDLE.is_set()
-        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None
         prep = rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="ok"))
-        assert prep is not None and prep["pb_change_count"] == 7
-        rt.release_action_prep(prep)
-        assert desktop_mod._CLIPBOARD_IDLE.is_set()
+        assert prep == {"direct_quartz_type": True}
+
+    with (
+        patch.dict(sys.modules, {"Quartz": None}),
+        pytest.raises(desktop_mod.DispatchAborted, match="Quartz Unicode input unavailable"),
+    ):
+        rt.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="ok"))
+    assert subproc_calls == []
 
 
 @pytest.mark.asyncio
@@ -1830,102 +1541,6 @@ async def test_x11_late_human_takeover_during_post_move_foreground_query_blocks_
         await task
 
     assert not any(t.startswith("button_") for t in trace), trace
-
-
-@pytest.mark.asyncio
-async def test_protected_window_switch_during_second_clipboard_verify_blocks_paste() -> None:
-    import sys
-    from types import SimpleNamespace
-
-    from mysky.runtime import desktop as desktop_mod
-    from mysky.runtime.base import WindowInfo
-
-    async def _trial(backend: str, switch_phase: int, target_app: str) -> int:
-        screen = VirtualDesktopRuntime()
-        active_app = "fixture"
-        clipboard_bytes = b""
-        change_calls = 0
-        read_calls = 0
-        input_calls = 0
-
-        class _FocusDesktop(LocalDesktopRuntime):
-            def capture_image(self) -> Any:
-                return screen.capture_image()
-
-            def screen_bounds(self) -> tuple[int, int, int, int]:
-                return (0, 0, 1280, 720)
-
-            def pointer_position(self) -> tuple[int, int] | None:
-                return screen.pointer_position()
-
-            def foreground_window(self) -> WindowInfo:
-                return WindowInfo(title="ordinary", app_name=active_app)
-
-        def _at_read(idx: int) -> None:
-            nonlocal active_app
-            if idx == switch_phase:
-                active_app = target_app
-                time.sleep(0.08)
-
-        pb_ver = 0
-
-        def _change_count() -> int:
-            nonlocal change_calls
-            change_calls += 1
-            # Calls 1..3 are prepare_action precheck + c1 + c2; 4 is verify1, 5 is verify2.
-            if change_calls > 3:
-                _at_read(change_calls - 3)
-            return pb_ver
-
-        def _fake_run(argv: list[str], **kw: Any) -> Any:
-            nonlocal clipboard_bytes, read_calls, input_calls, pb_ver
-            if argv[0] == "pbpaste":
-                read_calls += 1
-                return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
-            if argv[0] == "pbcopy":
-                clipboard_bytes = bytes(kw.get("input", b""))
-                pb_ver += 1
-            else:
-                input_calls += 1
-            return SimpleNamespace(returncode=0)
-
-        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
-        rt = _FocusDesktop()
-        rt.system = "darwin"
-        ctrl = MySkyController(rt, cfg)
-        action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="fixture")
-        server, task, port = await _run_with_server(
-            create_gateway_app(
-                cfg, planner=ScriptedPlanner([action, DesktopAction(ActionKind.DONE)])
-            )
-        )
-        fake_appkit = SimpleNamespace(
-            NSPasteboard=SimpleNamespace(
-                generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
-            )
-        )
-        try:
-            with (
-                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-                patch.object(
-                    desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
-                ),
-                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-            ):
-                await asyncio.wait_for(
-                    ctrl.run_goal("focus-check", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
-                    timeout=6.0,
-                )
-        finally:
-            server.should_exit = True
-            await task
-        return input_calls
-
-    assert await _trial("appkit", 0, "1Password") == 1
-    assert await _trial("appkit", 1, "1Password") == 0
-    assert await _trial("appkit", 2, "1Password") == 0
-    # Switching to an unrelated non-protected app mid-check must also block paste.
-    assert await _trial("appkit", 2, "OtherEditor") == 0
 
 
 @pytest.mark.asyncio
@@ -1996,8 +1611,6 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
         title = "Untitled"
         app_name = "Editor"
         targets: list[str] = []
-        clipboard_bytes = b""
-        change_calls = 0
         window_queries = 0
 
         class _RealFgRt(LocalDesktopRuntime):
@@ -2020,19 +1633,8 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
                 else ("1Password" if phase in ("hidden", "protected") else "OtherEditor")
             )
 
-        pb_ver = 0
-
-        def _change_count() -> int:
-            nonlocal change_calls
-            change_calls += 1
-            if (phase == "before_first" and change_calls == 4) or (
-                phase in ("protected", "other", "same_title") and change_calls == 5
-            ):
-                _switch_to_b()
-            return pb_ver
-
-        def _cmd(argv: list[str], **kw: Any) -> Any:
-            nonlocal clipboard_bytes, window_queries, pb_ver
+        def _cmd(argv: list[str], **_kw: Any) -> Any:
+            nonlocal window_queries
             if argv[0] == "xdotool" and argv[1] == "getactivewindow":
                 window_queries += 1
                 if phase == "hidden" and window_queries >= 7:
@@ -2048,31 +1650,32 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
                 window_queries += 1
                 if phase == "hidden" and window_queries >= 4:
                     return SimpleNamespace(returncode=1, stdout="")
+                if phase == "before_first" and window_queries == 3:
+                    _switch_to_b()
+                if phase in ("protected", "other", "same_title") and window_queries == 4:
+                    _switch_to_b()
                 if phase == "no_id":
                     return SimpleNamespace(returncode=0, stdout=f"{app_name}, {title}\n")
                 return SimpleNamespace(returncode=0, stdout=f"{app_name}\t42\t{wid}\t{title}\n")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=clipboard_bytes)
-            if argv[0] == "pbcopy":
-                clipboard_bytes = bytes(kw["input"])
-                pb_ver += 1
-                return SimpleNamespace(returncode=0, stdout=b"")
             targets.append(active)
             return SimpleNamespace(returncode=0, stdout="")
 
+        def _quartz_post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and ev.get("text"):
+                targets.append(active)
+
+        fake_quartz = SimpleNamespace(
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, _n, text: ev.__setitem__("text", text),
+            CGEventPost=_quartz_post,
+        )
         cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
         rt = _RealFgRt()
         rt.system = platform_name
-        fake_appkit = (
-            SimpleNamespace(
-                NSPasteboard=SimpleNamespace(
-                    generalPasteboard=lambda: SimpleNamespace(changeCount=_change_count)
-                )
-            )
-            if platform_name == "darwin"
-            else None
-        )
-        action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="fixture")
+        action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="x")
         server, task, port = await _run_with_server(
             create_gateway_app(
                 cfg, planner=ScriptedPlanner([action, DesktopAction(kind=ActionKind.DONE)])
@@ -2080,7 +1683,7 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
         )
         try:
             with (
-                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
+                patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}),
                 patch.object(
                     desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
                 ),
@@ -2307,14 +1910,12 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
     from mysky.runtime import LocalDesktopRuntime, WindowInfo
 
     # 1. macOS in-process: switching to protected app during final CGWindowListCopyWindowInfo
-    # or tampering clipboard during final enumeration must never paste.
+    # or missing/lost window rows must never dispatch Unicode typing.
     async def _mac_mode_trial(mode: str) -> None:
         pid = 42
         wid = 501
         list_calls = 0
-        generation = 1
-        pcm = b""
-        pastes: list[tuple[int, int]] = []
+        typed: list[tuple[int, int]] = []
         frames_seen = 0
 
         def _frontmost() -> Any:
@@ -2325,13 +1926,13 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
             )
 
         def _winlist(*_args: Any) -> list[dict[str, Any]]:
-            nonlocal pid, wid, list_calls, generation, pcm
+            nonlocal pid, wid, list_calls
             list_calls += 1
             if mode == "no_row" or (mode == "lost_capture_id" and list_calls <= 2):
                 return []
             if mode == "lost_capture_id" and list_calls == 3:
                 wid = 502
-            if mode == "during_final_list" and list_calls == 5:
+            if mode == "during_final_list" and list_calls == 4:
                 pid = 84
                 wid = 999
                 return [
@@ -2350,9 +1951,6 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
                         "kCGWindowOwnerName": "Editor",
                     },
                 ]
-            if mode == "tamper_final_list" and list_calls == 5:
-                pcm = b"tampered"
-                generation += 1
             return [
                 {
                     "kCGWindowOwnerPID": pid,
@@ -2362,17 +1960,6 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
                     "kCGWindowOwnerName": "1Password" if pid == 84 else "Editor",
                 }
             ]
-
-        def _cmd(argv: list[str], **kw: Any) -> Any:
-            nonlocal pcm, generation
-            if argv[0] == "pbcopy":
-                pcm = bytes(kw["input"])
-                generation += 1
-                return SimpleNamespace(returncode=0, stdout=b"")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=pcm)
-            pastes.append((pid, wid))
-            return SimpleNamespace(returncode=0, stdout="")
 
         class _MacRt(LocalDesktopRuntime):
             def capture_image(self) -> Any:
@@ -2390,32 +1977,35 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
                 frames_seen += 1
                 return await super().plan(ctx)
 
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and ev.get("text"):
+                typed.append((pid, wid))
+
         cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
         rt = _MacRt()
         rt.system = "darwin"
         fake_appkit = SimpleNamespace(
-            NSPasteboard=SimpleNamespace(
-                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: generation)
-            ),
             NSWorkspace=SimpleNamespace(
                 sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=_frontmost)
             ),
         )
-        fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=_winlist)
-        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")
+        fake_quartz = SimpleNamespace(
+            CGWindowListCopyWindowInfo=_winlist,
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, _n, text: ev.__setitem__("text", text),
+            CGEventPost=_post,
+        )
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="h")
         server, task, port = await _run_with_server(
             create_gateway_app(
                 cfg, planner=_CountingPlanner([act, DesktopAction(kind=ActionKind.DONE)])
             )
         )
         try:
-            with (
-                patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}),
-                patch.object(
-                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
-                ),
-                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-            ):
+            with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
                 await asyncio.wait_for(
                     MySkyController(rt, cfg).run_goal(
                         f"mac-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
@@ -2425,12 +2015,14 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
         finally:
             server.should_exit = True
             await task
-        assert pastes == [], f"mode={mode} pasted={pastes}"
-        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
+        if mode == "clean":
+            assert typed == [(42, 501)]
+        else:
+            assert typed == [], f"mode={mode} typed={typed}"
         if mode in ("no_row", "lost_capture_id"):
             assert frames_seen == 0, f"mode={mode} leaked {frames_seen} frames"
 
-    for m in ("during_final_list", "tamper_final_list", "no_row", "lost_capture_id"):
+    for m in ("clean", "during_final_list", "no_row", "lost_capture_id"):
         await _mac_mode_trial(m)
 
     # 2. AppleScript malformed PID / missing value must be unreadable; missing/legacy ID must yield empty window_id.
@@ -2601,9 +2193,7 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
     # NSWorkspace localizedName must never be overwritten by a benign kCGWindowOwnerName.
     async def _layer_trial(mode: str) -> tuple[int, list[tuple[int, int]]]:
         list_calls = 0
-        generation = 1
-        pcm = b""
-        pastes: list[tuple[int, int]] = []
+        typed: list[tuple[int, int]] = []
         frames_seen = 0
         ws_name = "1Password" if mode == "workspace_only" else "Editor"
 
@@ -2625,7 +2215,7 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
                 ordinary["kCGWindowOwnerName"] = "1Password"
             if mode in ("clean", "workspace_only", "owner_only"):
                 return [ordinary]
-            if mode == "late_no_wid" and list_calls < 5:
+            if mode == "late_no_wid" and list_calls < 4:
                 return [ordinary]
             top: dict[str, Any] = dict(ordinary, kCGWindowNumber=502, kCGWindowName="1Password")
             if mode == "above":
@@ -2639,17 +2229,6 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
             elif mode == "zero_wid":
                 top["kCGWindowNumber"] = 0
             return [top, ordinary]
-
-        def _cmd(argv: list[str], **kw: Any) -> Any:
-            nonlocal pcm, generation
-            if argv[0] == "pbcopy":
-                pcm = bytes(kw["input"])
-                generation += 1
-                return SimpleNamespace(returncode=0, stdout=b"")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=pcm)
-            pastes.append((42, 501))
-            return SimpleNamespace(returncode=0, stdout="")
 
         class _MacRt(LocalDesktopRuntime):
             def capture_image(self) -> Any:
@@ -2667,30 +2246,33 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
                 frames_seen += 1
                 return await super().plan(ctx)
 
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and ev.get("text"):
+                typed.append((42, 501))
+
         cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
         rt = _MacRt()
         rt.system = "darwin"
         fake_appkit = SimpleNamespace(
-            NSPasteboard=SimpleNamespace(
-                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: generation)
-            ),
             NSWorkspace=SimpleNamespace(
                 sharedWorkspace=lambda: SimpleNamespace(frontmostApplication=_frontmost)
             ),
         )
-        fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=_winlist)
-        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello")
+        fake_quartz = SimpleNamespace(
+            CGWindowListCopyWindowInfo=_winlist,
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, _n, text: ev.__setitem__("text", text),
+            CGEventPost=_post,
+        )
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="h")
         server, task, port = await _run_with_server(
             create_gateway_app(cfg, planner=_Planner([act, DesktopAction(kind=ActionKind.DONE)]))
         )
         try:
-            with (
-                patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}),
-                patch.object(
-                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
-                ),
-                patch.object(desktop_mod, "shutil", SimpleNamespace(which=lambda _n: True)),
-            ):
+            with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
                 await asyncio.wait_for(
                     MySkyController(rt, cfg).run_goal(
                         f"layer-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
@@ -2700,16 +2282,16 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
         finally:
             server.should_exit = True
             await task
-        return frames_seen, pastes
+        return frames_seen, typed
 
     for ok_mode in ("clean", "above", "transparent"):
-        n_frames, pastes = await _layer_trial(ok_mode)
-        assert n_frames == 2 and pastes == [(42, 501)], ok_mode
+        n_frames, typed = await _layer_trial(ok_mode)
+        assert n_frames == 2 and typed == [(42, 501)], ok_mode
     for bad_mode in ("workspace_only", "owner_only", "no_pid", "no_wid", "zero_wid"):
-        n_frames, pastes = await _layer_trial(bad_mode)
-        assert n_frames == 0 and pastes == [], bad_mode
-    n_frames, pastes = await _layer_trial("late_no_wid")
-    assert n_frames == 1 and pastes == []
+        n_frames, typed = await _layer_trial(bad_mode)
+        assert n_frames == 0 and typed == [], bad_mode
+    n_frames, typed = await _layer_trial("late_no_wid")
+    assert n_frames == 1 and typed == []
 
     # 2. Protected window title must never appear in wire action.receipt packets or gateway history.
     marker = "SecretVaultWindowTitleR8"
@@ -2810,7 +2392,7 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
         == "dispatch_error:type_text:RuntimeError"
     )
 
-    # 4. Linux doctor_checks no longer probes or warns about unused xclip.
+    # 4. Linux and macOS doctor_checks omit unused clipboard tools (xclip / pbcopy).
     with (
         patch.object(desktop_mod.platform, "system", lambda: "Linux"),
         patch.object(desktop_mod.shutil, "which", lambda name: name != "xclip"),
@@ -2818,6 +2400,17 @@ async def test_macos_top_layer0_identity_dual_app_names_and_wire_title_redaction
         report = desktop_mod.doctor_checks()
     assert "xclip" not in report
     assert not any("xclip" in w for w in report["warnings"])
+
+    with (
+        patch.object(desktop_mod.platform, "system", lambda: "Darwin"),
+        patch.object(desktop_mod, "_has_module", lambda _name: False),
+        patch.object(desktop_mod.shutil, "which", lambda _name: "/usr/bin/open"),
+    ):
+        mac_report = desktop_mod.doctor_checks()
+    assert "pbcopy" not in mac_report
+    assert not any("clipboard" in w.lower() for w in mac_report["warnings"])
+    assert any("Unicode text input" in w for w in mac_report["warnings"])
+    assert any("foreground window verification" in w for w in mac_report["warnings"])
 
 
 @pytest.mark.asyncio
@@ -3242,42 +2835,27 @@ async def test_title_reobserve_r10_grab_swap_takeover_identity_and_loop_rollback
 
 
 @pytest.mark.asyncio
-async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboard_checks() -> None:
+async def test_macos_preflight_title_change_completes_pointer_checks() -> None:
     import sys
     from types import SimpleNamespace
 
-    from mysky.runtime import desktop as desktop_mod
-
-    has_replace = "replace" in DesktopAction.__dataclass_fields__
-    replace_opts = [False, True] if has_replace else [False]
     cfg = AppSettings(
         safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
         gateway=GatewaySettings(max_fps=15),
     )
 
-    def _type_action(text: str, repl: bool) -> DesktopAction:
-        kwargs: dict[str, Any] = {"kind": ActionKind.TYPE_TEXT, "text": text}
-        if has_replace:
-            kwargs["replace"] = repl
-        return DesktopAction(**kwargs)
-
-    async def _run_staged_case(mode: str, title_at: int, repl: bool) -> None:
+    async def _run_preflight_case(mode: str, repl: bool) -> None:
         title = "Mail"
         fg_reads = 0
         ptr_reads = 0
-        cb_count = 1
-        cb_data = b"initial"
-        pastes: list[bytes] = []
+        typed_chars: list[str] = []
         frames_seen = 0
 
         def _winlist(*_args: Any) -> list[dict[str, Any]]:
-            nonlocal fg_reads, title, cb_count, cb_data
+            nonlocal fg_reads, title
             fg_reads += 1
-            if fg_reads == title_at:
+            if fg_reads == 4:
                 title = "Mail (1)"
-            if mode == "external_pre" and fg_reads == 4:
-                cb_count += 1
-                cb_data = b"external"
             return [
                 {
                     "kCGWindowNumber": 501,
@@ -3290,29 +2868,18 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
             ]
 
         def _location(_ev: Any) -> Any:
-            nonlocal ptr_reads, cb_count, cb_data
+            nonlocal ptr_reads
             ptr_reads += 1
             x = 100
-            if mode == "drift_af" and ptr_reads == 4:
+            if mode == "drift_af" and ptr_reads == 3:
                 x = 75
-            elif mode == "drift_af" and ptr_reads == 5:
+            elif mode == "drift_af" and ptr_reads == 4:
                 x = 125
-            elif mode == "external_after" and ptr_reads == 4:
-                cb_count += 1
-                cb_data = b"external"
             return SimpleNamespace(x=x, y=80)
 
-        def _cmd(argv: list[str], **kw: Any) -> Any:
-            nonlocal cb_count, cb_data
-            if argv[0] == "pbcopy":
-                cb_data = bytes(kw["input"])
-                cb_count += 1
-                return SimpleNamespace(returncode=0, stdout=b"")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=cb_data)
-            if any('keystroke "v"' in a for a in argv):
-                pastes.append(cb_data)
-            return SimpleNamespace(returncode=0, stdout=b"")
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and ev.get("text"):
+                typed_chars.append(str(ev["text"]))
 
         class _MacStagedRt(LocalDesktopRuntime):
             def capture_image(self) -> Any:
@@ -3326,9 +2893,9 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
                 nonlocal frames_seen
                 frames_seen += 1
                 if ctx.step == 1:
-                    act = _type_action("original", repl)
-                elif ctx.step == 2 and not pastes:
-                    act = _type_action("fresh", repl)
+                    act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="original", replace=repl)
+                elif ctx.step == 2 and not typed_chars:
+                    act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="fresh", replace=repl)
                 else:
                     act = DesktopAction(kind=ActionKind.DONE)
                 return await ScriptedPlanner([act]).plan(ctx)
@@ -3343,28 +2910,26 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
                     )
                 )
             ),
-            NSPasteboard=SimpleNamespace(
-                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: cb_count)
-            ),
         )
         fake_quartz = SimpleNamespace(
             CGWindowListCopyWindowInfo=_winlist,
             CGEventCreate=lambda _s: None,
             CGEventGetLocation=_location,
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, _n, text: ev.__setitem__("text", text),
+            CGEventPost=_post,
         )
         server, task, port = await _run_with_server(
             create_gateway_app(cfg, planner=_StagedPlanner([]))
         )
         try:
-            with (
-                patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": fake_appkit}),
-                patch.object(
-                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
-                ),
-            ):
+            with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": fake_appkit}):
                 res = await asyncio.wait_for(
                     MySkyController(rt, cfg).run_goal(
-                        f"staged-{mode}-{title_at}",
+                        f"preflight-{mode}-{repl}",
                         gateway_url=f"ws://127.0.0.1:{port}/ws/session",
                     ),
                     timeout=5.0,
@@ -3373,39 +2938,25 @@ async def test_staged_macos_preflight_title_change_completes_pointer_and_clipboa
             server.should_exit = True
             await task
 
-        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
         if mode == "badge":
-            assert res.completed is True and pastes == [b"fresh"] and frames_seen == 3
-        elif mode == "drift_af":
-            assert res.completed is False and pastes == [] and frames_seen == 1
-            assert any("pointer moved" in r.detail.lower() for r in res.receipts)
+            assert res.completed is True and "".join(typed_chars) == "fresh" and frames_seen == 3
         else:
-            assert res.completed is False and pastes == [] and frames_seen == 1
-            assert cb_data == b"external"
-            assert any("clipboard" in r.detail.lower() for r in res.receipts)
+            assert res.completed is False and typed_chars == [] and frames_seen == 1
+            assert any("pointer moved" in r.detail.lower() for r in res.receipts)
 
-    for repl in replace_opts:
-        for title_at in (4, 5):
-            await _run_staged_case("badge", title_at, repl)
-            await _run_staged_case("drift_af", title_at, repl)
-        for ext_mode in ("external_pre", "external_after"):
-            await _run_staged_case(ext_mode, 4, repl)
+    for repl in (False, True):
+        await _run_preflight_case("badge", repl)
+        await _run_preflight_case("drift_af", repl)
 
 
 @pytest.mark.asyncio
-async def test_macos_click_cursor_settle_takeover_and_pasteboard_restore_issue4() -> None:
-    import sys
-    from types import SimpleNamespace
-
-    from mysky.runtime import WindowInfo
-    from mysky.runtime import desktop as desktop_mod
-
+async def test_macos_click_cursor_settle_and_takeover_issue4() -> None:
     cfg = AppSettings(
         safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
         gateway=GatewaySettings(max_fps=15),
     )
 
-    # 1. Async WindowServer lag reporting stale pre-click pointer for 2 reads before converging
+    # Async WindowServer lag reporting stale pre-click pointer for 2 reads before converging
     # must NOT self-trigger human takeover; genuine human movement to another point still yields.
     async def _run_cursor_case(mode: str) -> Any:
         cur_ptr = (1000, 650)
@@ -3461,185 +3012,20 @@ async def test_macos_click_cursor_settle_takeover_and_pasteboard_restore_issue4(
     yank_res = await _run_cursor_case("human_yank")
     assert yank_res.completed is False and "takeover" in yank_res.reason.lower()
 
-    # 2. AppKit NSPasteboard lossless multi-type snapshot & restore across paste, abort, empty,
-    # external user copy, and oversized-clipboard cap.
-    class _FakePbItem:
-        def __init__(self, mapping: dict[str, bytes] | None = None) -> None:
-            self._data: dict[str, bytes] = dict(mapping or {})
-
-        @classmethod
-        def alloc(cls) -> _FakePbItem:
-            return cls()
-
-        def init(self) -> _FakePbItem:
-            return self
-
-        def types(self) -> list[str]:
-            return list(self._data.keys())
-
-        def dataForType_(self, uti: str) -> bytes | None:
-            return self._data.get(uti)
-
-        def setData_forType_(self, data: bytes, uti: str) -> None:
-            self._data[uti] = bytes(data)
-
-    class _FakePasteboard:
-        def __init__(self, items: list[_FakePbItem]) -> None:
-            self._items = list(items)
-            self._count = 1
-
-        def changeCount(self) -> int:
-            return self._count
-
-        def pasteboardItems(self) -> list[_FakePbItem]:
-            return list(self._items)
-
-        def clearContents(self) -> None:
-            self._items = []
-            self._count += 1
-
-        def writeObjects_(self, items: list[_FakePbItem]) -> bool:
-            self._items = list(items)
-            self._count += 1
-            return True
-
-        def set_plain(self, raw: bytes) -> None:
-            self._items = [_FakePbItem({"public.utf8-plain-text": raw})]
-            self._count += 1
-
-        def plain_bytes(self) -> bytes:
-            for it in self._items:
-                val = it.dataForType_("public.utf8-plain-text")
-                if val is not None:
-                    return val
-            return b""
-
-    async def _run_pb_case(case: str) -> tuple[Any, _FakePasteboard, list[bytes]]:
-        if case == "empty":
-            pb = _FakePasteboard([])
-        elif case == "oversized":
-            pb = _FakePasteboard([_FakePbItem({"public.data": b"x" * 64})])
-        else:
-            pb = _FakePasteboard(
-                [
-                    _FakePbItem(
-                        {
-                            "public.utf8-plain-text": b"user-original",
-                            "public.html": b"<b>user-original</b>",
-                        }
-                    )
-                ]
-            )
-        pasted: list[bytes] = []
-        fg_calls = 0
-
-        class _PbRt(LocalDesktopRuntime):
-            _CLIPBOARD_PASTE_SETTLE_S = 0.0
-            _MAX_CLIPBOARD_RESTORE_BYTES = 16 if case == "oversized" else 16 * 1024 * 1024
-
-            def capture_image(self) -> Any:
-                return VirtualDesktopRuntime().capture_image()
-
-            def screen_bounds(self) -> tuple[int, int, int, int]:
-                return (0, 0, 256, 160)
-
-            def pointer_position(self) -> tuple[int, int]:
-                return (100, 80)
-
-            def foreground_window(self) -> WindowInfo:
-                nonlocal fg_calls
-                fg_calls += 1
-                title = "1Password" if case == "aborted" and fg_calls >= 4 else "Notes"
-                return WindowInfo(
-                    title=title, app_name="Notes", window_id="mac:42:777", readable=True
-                )
-
-        def _cmd(argv: list[str], **kw: Any) -> Any:
-            if argv[0] == "pbcopy":
-                pb.set_plain(bytes(kw["input"]))
-                return SimpleNamespace(returncode=0, stdout=b"")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=pb.plain_bytes())
-            if any('keystroke "v"' in a for a in argv):
-                pasted.append(pb.plain_bytes())
-                if case == "external_after_paste":
-                    pb.set_plain(b"external-user-copy")
-            return SimpleNamespace(returncode=0, stdout=b"")
-
-        fake_appkit = SimpleNamespace(
-            NSPasteboard=SimpleNamespace(generalPasteboard=lambda: pb),
-            NSPasteboardItem=_FakePbItem,
-            NSData=SimpleNamespace(dataWithBytes_length_=lambda b, _n: bytes(b)),
-        )
-        rt = _PbRt()
-        rt.system = "darwin"
-        server, task, port = await _run_with_server(
-            create_gateway_app(
-                cfg,
-                planner=ScriptedPlanner(
-                    [
-                        DesktopAction(kind=ActionKind.TYPE_TEXT, text="Bilibili", replace=True),
-                        DesktopAction(kind=ActionKind.DONE),
-                    ]
-                ),
-            )
-        )
-        try:
-            with (
-                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-                patch.object(
-                    desktop_mod, "subprocess", SimpleNamespace(run=_cmd, PIPE=-1, DEVNULL=-3)
-                ),
-            ):
-                res = await asyncio.wait_for(
-                    MySkyController(rt, cfg).run_goal(
-                        f"pb-{case}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
-                    ),
-                    timeout=5.0,
-                )
-        finally:
-            server.should_exit = True
-            await task
-        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
-        return res, pb, pasted
-
-    res_ok, pb_ok, pasted_ok = await _run_pb_case("restore")
-    assert res_ok.completed is True and pasted_ok == [b"Bilibili"]
-    assert len(pb_ok.pasteboardItems()) == 1
-    assert pb_ok.pasteboardItems()[0].dataForType_("public.utf8-plain-text") == b"user-original"
-    assert pb_ok.pasteboardItems()[0].dataForType_("public.html") == b"<b>user-original</b>"
-
-    res_abort, pb_abort, pasted_abort = await _run_pb_case("aborted")
-    assert res_abort.completed is False and pasted_abort == []
-    assert pb_abort.plain_bytes() == b"user-original"
-
-    res_empty, pb_empty, pasted_empty = await _run_pb_case("empty")
-    assert res_empty.completed is True and pasted_empty == [b"Bilibili"]
-    assert pb_empty.pasteboardItems() == []
-
-    res_ext, pb_ext, pasted_ext = await _run_pb_case("external_after_paste")
-    assert res_ext.completed is True and pasted_ext == [b"Bilibili"]
-    assert pb_ext.plain_bytes() == b"external-user-copy"
-
-    res_big, pb_big, pasted_big = await _run_pb_case("oversized")
-    assert res_big.completed is False and pasted_big == []
-    assert pb_big.pasteboardItems()[0].dataForType_("public.data") == b"x" * 64
-
 
 @pytest.mark.asyncio
 async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_first() -> None:
-    """Issue #4 R13 regressions: post-move recheck, CGError, drag mouse_up, Quartz Unicode first."""
+    """Issue #4 R13 regressions: post-move recheck, CGError, drag mouse_up, Quartz Unicode."""
     import sys
-    import time
     from types import SimpleNamespace
 
     from mysky.runtime import desktop as desktop_mod
     from mysky.runtime.base import WindowInfo
 
-    # 1. Quartz Unicode typing is preferred over clipboard when both Quartz & AppKit exist,
-    #    explicitly clears modifier flags to 0, and sends one Unicode character per CGEvent.
+    # 1. Quartz Unicode typing explicitly clears modifier flags to 0, sends one Unicode character
+    #    per CGEvent, never touches subprocess/clipboard, and fails closed if Quartz is unavailable.
     typed_events: list[dict[str, Any]] = []
-    pbcopy_called: list[list[str]] = []
+    subproc_called: list[list[str]] = []
     fake_quartz_unicode = SimpleNamespace(
         kCGHIDEventTap=0,
         kCGEventFlagMaskCommand=0x100000,
@@ -3648,21 +3034,16 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
         CGEventKeyboardSetUnicodeString=lambda ev, n, text: ev.update({"text": text, "u16_len": n}),
         CGEventPost=lambda _tap, ev: typed_events.append(dict(ev)) if "text" in ev else None,
     )
-    fake_appkit_pb = SimpleNamespace(
-        NSPasteboard=SimpleNamespace(
-            generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: 99)
-        )
-    )
     rt_uni = LocalDesktopRuntime()
     rt_uni.system = "darwin"
     with (
-        patch.dict(sys.modules, {"Quartz": fake_quartz_unicode, "AppKit": fake_appkit_pb}),
+        patch.dict(sys.modules, {"Quartz": fake_quartz_unicode}),
         patch.object(
             desktop_mod,
             "subprocess",
             SimpleNamespace(
                 run=lambda argv, **_kw: (
-                    pbcopy_called.append(list(argv)) or SimpleNamespace(returncode=0, stdout=b"")
+                    subproc_called.append(list(argv)) or SimpleNamespace(returncode=0, stdout=b"")
                 ),
                 PIPE=-1,
                 DEVNULL=-3,
@@ -3686,7 +3067,7 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
         assert all(len(ev["text"]) == 1 for ev in downs)
         assert all(ev["flags"] == 0 for ev in typed_events)
         assert any(ev["text"] == "🙂" and ev["u16_len"] == 2 for ev in downs)
-        assert pbcopy_called == []
+        assert subproc_called == []
 
     # 2. Non-zero CGError on warp/associate aborts before click, and drag always posts mouse_up.
     events: list[str] = []
@@ -3747,42 +3128,7 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
     assert drag_receipt.ok is False and drag_receipt.detail == "dispatch_error:drag:RuntimeError"
     assert events[-1] == "up" and "down" in events and "drag" in events
 
-    # 3. pin_action_prep runs release_action_prep while _is_cancelled is still active.
-    rt_settle = LocalDesktopRuntime()
-    rt_settle._CLIPBOARD_PASTE_SETTLE_S = 0.25
-    with patch.object(rt_settle, "_restore_macos_pasteboard", return_value=True) as mock_restore:
-        t0 = time.monotonic()
-        with rt_settle.pin_action_prep(
-            {
-                "clipboard_prepared": True,
-                "clipboard_seq": 999999,
-                "clipboard_snapshot": [],
-                "pb_change_count": 1,
-                "_clipboard_pasted": True,
-                "_is_cancelled": lambda: True,
-            }
-        ):
-            pass
-        assert time.monotonic() - t0 < 0.08
-        assert mock_restore.call_count == 1
-
-        rt_settle._CLIPBOARD_PASTE_SETTLE_S = 0.05
-        t1 = time.monotonic()
-        with rt_settle.pin_action_prep(
-            {
-                "clipboard_prepared": True,
-                "clipboard_seq": 999999,
-                "clipboard_snapshot": [],
-                "pb_change_count": 1,
-                "_clipboard_pasted": True,
-                "_is_cancelled": lambda: False,
-            }
-        ):
-            pass
-        assert time.monotonic() - t1 >= 0.04
-        assert mock_restore.call_count == 2
-
-    # 4. Post-move settled_ptr participates in 3-point cross-sample pointer travel checks.
+    # 3. Post-move settled_ptr participates in 3-point cross-sample pointer travel checks.
     class _TravelRt(LocalDesktopRuntime):
         def __init__(self, seq: list[tuple[int, int]]) -> None:
             super().__init__()
@@ -3823,78 +3169,6 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
             anchor_ptr=seq[0],
         )
         assert (outcome.value == "dispatched") is expect_ok, (seq, outcome, detail)
-
-    # 5. AppKit fallback NEVER rolls back an external copy when pbcopy fails before writing.
-    pb_cc = 1
-    pb_board: list[dict[str, bytes]] = [{"public.utf8-plain-text": b"Initial"}]
-
-    class _FailPbItem:
-        def __init__(self, d: dict[str, bytes]) -> None:
-            self.d = d
-
-        def types(self) -> list[str]:
-            return list(self.d)
-
-        def dataForType_(self, uti: str) -> bytes | None:
-            return self.d.get(uti)
-
-        def init(self) -> _FailPbItem:
-            return self
-
-        def setData_forType_(self, raw: bytes, uti: str) -> bool:
-            self.d[uti] = bytes(raw)
-            return True
-
-    class _FailPb:
-        def changeCount(self) -> int:
-            return pb_cc
-
-        def pasteboardItems(self) -> list[_FailPbItem]:
-            return [_FailPbItem(d) for d in pb_board]
-
-        def clearContents(self) -> int:
-            nonlocal pb_cc
-            pb_board.clear()
-            pb_cc += 1
-            return pb_cc
-
-        def writeObjects_(self, items: list[_FailPbItem]) -> bool:
-            pb_board[:] = [i.d for i in items]
-            return True
-
-    def _pbcopy_fail_after_external(argv: list[str], **_kw: Any) -> Any:
-        nonlocal pb_cc
-        if argv[0] == "pbcopy":
-            pb_cc += 1
-            pb_board[:] = [{"public.utf8-plain-text": b"external", "public.rtf": b"RichNew"}]
-            raise subprocess.CalledProcessError(1, argv)
-        return SimpleNamespace(returncode=0, stdout=b"")
-
-    import subprocess
-
-    rt_fb = LocalDesktopRuntime()
-    rt_fb.system = "darwin"
-    with (
-        patch.dict(
-            sys.modules,
-            {
-                "Quartz": SimpleNamespace(),
-                "AppKit": SimpleNamespace(
-                    NSPasteboard=SimpleNamespace(generalPasteboard=lambda: _FailPb()),
-                    NSPasteboardItem=SimpleNamespace(alloc=lambda: _FailPbItem({})),
-                    NSData=SimpleNamespace(dataWithBytes_length_=lambda b, _n: bytes(b)),
-                ),
-            },
-        ),
-        patch.object(
-            desktop_mod,
-            "subprocess",
-            SimpleNamespace(run=_pbcopy_fail_after_external, PIPE=-1, DEVNULL=-3),
-        ),
-        pytest.raises(subprocess.CalledProcessError),
-    ):
-        rt_fb.prepare_action(DesktopAction(kind=ActionKind.TYPE_TEXT, text="staged"))
-    assert pb_board == [{"public.utf8-plain-text": b"external", "public.rtf": b"RichNew"}]
 
 
 @pytest.mark.asyncio
@@ -4159,11 +3433,7 @@ async def test_issue9_macos_hud_focus_handoff_settle_and_fail_closed(mode: str) 
         "protected_after_select",
         "cancel_after_delete",
         "protected_after_delete",
-        "osascript_fallback",
-        "osascript_cancel_mid",
-        "osascript_switch_mid",
-        "osascript_protected_mid",
-        "osascript_clipboard_mid",
+        "missing_command_flag",
     ],
 )
 async def test_issue10_macos_quartz_replace_settle_backspace_ordering_and_rechecks(
@@ -4179,109 +3449,33 @@ async def test_issue10_macos_quartz_replace_settle_backspace_ordering_and_rechec
 
     sample_text = "中文替换测试OK"
 
-    if mode.startswith("osascript_"):
-        osa_events: list[tuple[float, list[str]]] = []
-        pb_cc = 5
-        pb_data = b"original-user-clip"
-        fg_win = {"title": "Editor", "app": "Editor", "wid": "cgwin:42:501"}
-        fb_ctrl_box: list[MySkyController] = []
-
-        def _fake_run(argv: list[str], **kw: Any) -> Any:
-            nonlocal pb_cc, pb_data
-            if argv[0] == "pbcopy":
-                pb_data = bytes(kw.get("input", b""))
-                pb_cc += 1
-                return SimpleNamespace(returncode=0, stdout=b"")
-            if argv[0] == "pbpaste":
-                return SimpleNamespace(returncode=0, stdout=pb_data)
-            if argv[0] == "osascript":
-                osa_events.append((time.monotonic(), list(argv)))
-                script_text = " ".join(argv)
-                if 'keystroke "a"' in script_text:
-                    if mode == "osascript_cancel_mid" and fb_ctrl_box:
-                        fb_ctrl_box[0].cancel()
-                    elif mode == "osascript_switch_mid":
-                        fg_win["wid"] = "cgwin:42:702"
-                    elif mode == "osascript_protected_mid":
-                        fg_win["title"] = "1Password"
-                        fg_win["app"] = "1Password"
-                    elif mode == "osascript_clipboard_mid":
-                        pb_data = b"external-copy"
-                        pb_cc += 1
-            return SimpleNamespace(returncode=0, stdout=b"")
-
-        fake_appkit = SimpleNamespace(
-            NSPasteboard=SimpleNamespace(
-                generalPasteboard=lambda: SimpleNamespace(changeCount=lambda: pb_cc)
-            )
+    if mode == "missing_command_flag":
+        subproc_calls: list[list[str]] = []
+        partial_quartz = SimpleNamespace(
+            kCGHIDEventTap=0,
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, n, text: ev.update({"text": text, "n": n}),
+            CGEventPost=lambda _tap, _ev: None,
         )
-        screen_fb = VirtualDesktopRuntime()
-
-        class _OsaFallbackDesktop(LocalDesktopRuntime):
-            def capture_image(self) -> Any:
-                return screen_fb.capture_image()
-
-            def screen_bounds(self) -> tuple[int, int, int, int]:
-                return (0, 0, 1280, 720)
-
-            def foreground_window(self) -> WindowInfo:
-                return WindowInfo(
-                    title=fg_win["title"],
-                    app_name=fg_win["app"],
-                    owner_name=fg_win["app"],
-                    window_id=fg_win["wid"],
-                    readable=True,
-                )
-
-            def pointer_position(self) -> tuple[int, int] | None:
-                return screen_fb.pointer_position()
-
-        rt_fb = _OsaFallbackDesktop()
-        rt_fb.system = "darwin"
-        cfg_fb = AppSettings(safety=SafetySettings(mode="autonomous"))
-        ctrl_fb = MySkyController(rt_fb, cfg_fb)
-        fb_ctrl_box.append(ctrl_fb)
-        actions_fb = [
-            DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True),
-            DesktopAction(kind=ActionKind.DONE),
-        ]
-        s_fb, t_fb, p_fb = await _run_with_server(
-            create_gateway_app(cfg_fb, planner=ScriptedPlanner(actions_fb))
-        )
-        try:
-            with (
-                patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": fake_appkit}),
-                patch.object(
-                    desktop_mod,
-                    "subprocess",
-                    SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3),
-                ),
+        rt_no_cmd = LocalDesktopRuntime()
+        rt_no_cmd.system = "darwin"
+        act_rep = DesktopAction(kind=ActionKind.TYPE_TEXT, text=sample_text, replace=True)
+        with (
+            patch.dict(sys.modules, {"Quartz": partial_quartz, "AppKit": None}),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(run=lambda argv, **_kw: subproc_calls.append(list(argv))),
+            ),
+        ):
+            with pytest.raises(
+                desktop_mod.DispatchAborted, match="Quartz Unicode input unavailable"
             ):
-                res_fb = await asyncio.wait_for(
-                    ctrl_fb.run_goal(
-                        f"osa-{mode}",
-                        gateway_url=f"ws://127.0.0.1:{p_fb}/ws/session",
-                    ),
-                    timeout=5.0,
-                )
-        finally:
-            s_fb.should_exit = True
-            await t_fb
-
-        a_calls = [(t, a) for t, a in osa_events if any('keystroke "a"' in x for x in a)]
-        v_calls = [(t, a) for t, a in osa_events if any('keystroke "v"' in x for x in a)]
-        assert len(a_calls) == 1
-        assert all("delay" not in " ".join(a) for _, a in osa_events)
-        assert desktop_mod._CLIPBOARD_LEASE_HOLDER is None and desktop_mod._CLIPBOARD_IDLE.is_set()
-        if mode == "osascript_fallback":
-            assert res_fb.completed is True, res_fb
-            assert len(v_calls) == 1
-            assert v_calls[0][0] - a_calls[0][0] >= 0.035
-        else:
-            assert res_fb.completed is False, res_fb
-            assert v_calls == [], f"must abort before Cmd+V in {mode}: {v_calls}"
-            if mode == "osascript_clipboard_mid":
-                assert pb_data == b"external-copy"
+                rt_no_cmd.prepare_action(act_rep)
+            rec = rt_no_cmd.dispatch(act_rep, "act-no-cmd-flag")
+        assert rec.ok is False
+        assert subproc_calls == []
         return
 
     screen = VirtualDesktopRuntime()
@@ -6171,3 +5365,118 @@ async def test_macos_smaller_foreground_window_scroll_bounds_and_transient_bubbl
     assert summary.completed is True
     scroll_posts = [ev for tag, ev in events if tag == "post" and ev[0] == "scroll"]
     assert scroll_posts == [("scroll", 0, -3, (270, 310))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["resolved", "not_found", "cancel_during_lookup", "protected_during_lookup"]
+)
+async def test_macos_open_app_prepares_before_safety_and_cancels_zero_subprocess(
+    tmp_path: Any,
+    mode: str,
+) -> None:
+    """macOS open_app resolves bundle path in prepare_action and launches zero subprocesses on cancel/block."""
+    import plistlib
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    apps_dir = tmp_path / "Applications"
+    notes = apps_dir / "Notes.app"
+    (notes / "Contents" / "Resources" / "zh-Hans.lproj").mkdir(parents=True)
+    (notes / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleName": "Notes"}))
+    (notes / "Contents" / "Resources" / "zh-Hans.lproj" / "InfoPlist.strings").write_bytes(
+        '"CFBundleDisplayName" = "备忘录";\n'.encode("utf-16")
+    )
+
+    screen = VirtualDesktopRuntime()
+    fg_state = {"title": "Desktop", "app": "Finder"}
+    ctrl_box: list[MySkyController] = []
+    resolve_calls: list[str] = []
+    ran_cmds: list[list[str]] = []
+    orig_resolve = LocalDesktopRuntime._resolve_macos_open_cmd
+
+    class _OpenAppRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title=fg_state["title"],
+                app_name=fg_state["app"],
+                owner_name=fg_state["app"],
+                window_id="cgdesktop:659",
+                readable=True,
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (200, 200)
+
+        @classmethod
+        def _resolve_macos_open_cmd(cls, raw_target: str) -> list[str] | None:
+            resolve_calls.append(raw_target)
+            if mode == "cancel_during_lookup" and ctrl_box:
+                ctrl_box[0].cancel()
+            elif mode == "protected_during_lookup":
+                fg_state["title"] = "1Password"
+                fg_state["app"] = "1Password"
+            return orig_resolve.__func__(cls, raw_target)
+
+    rt = _OpenAppRt()
+    rt.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    ctrl = MySkyController(rt, cfg)
+    ctrl_box.append(ctrl)
+    target_text = "-b com.evil" if mode == "not_found" else "备忘录"
+    actions = [
+        DesktopAction(kind=ActionKind.OPEN_APP, text=target_text),
+        DesktopAction(kind=ActionKind.DONE),
+    ]
+    srv, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        with (
+            patch.object(_OpenAppRt, "_macos_app_search_dirs", return_value=(str(apps_dir),)),
+            patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": SimpleNamespace()}),
+            patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(
+                    run=lambda argv, **_kw: (
+                        ran_cmds.append(list(argv)),
+                        SimpleNamespace(returncode=0, stdout=""),
+                    )[1],
+                    PIPE=-1,
+                    DEVNULL=-3,
+                ),
+            ),
+        ):
+            summary = await asyncio.wait_for(
+                ctrl.run_goal(f"open-{mode}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=5.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert resolve_calls == [target_text], f"expected single prepare_action lookup: {resolve_calls}"
+    if mode == "resolved":
+        assert summary.completed is True
+        assert ran_cmds == [["open", str(notes)]]
+    elif mode == "not_found":
+        assert summary.completed is True
+        assert ran_cmds == []
+        assert summary.receipts[0].ok is False
+        assert summary.receipts[0].detail == "app_not_found:try_canonical_name_or_https_url"
+    elif mode == "cancel_during_lookup":
+        assert summary.completed is False and summary.reason == "cancelled"
+        assert ran_cmds == []
+    else:
+        assert summary.completed is False and "protected" in summary.reason.lower()
+        assert ran_cmds == []

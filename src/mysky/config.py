@@ -259,7 +259,6 @@ class SafetySettings:
         "password",
         "system settings",
     )
-    require_confirm_for_destructive: bool = True
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 40
     max_steps: int = 20
@@ -280,7 +279,6 @@ class SafetySettings:
         return cls(
             mode=mode,
             protected_titles=titles,
-            require_confirm_for_destructive=_env_bool("MYSKY_CONFIRM_DESTRUCTIVE", True),
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
             max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
