@@ -226,21 +226,26 @@ class DesktopRuntime(ABC):
                 else:
                     mapping.pop(key, None)
 
+    def _pinned_scroll_target(self) -> tuple[int, int] | None:
+        """Return validated `(x, y)` fallback scroll target from pinned prep, if any."""
+        prep = self._get_pinned_prep()
+        scroll_pt = prep.get("scroll_target_px") if prep is not None else None
+        if (
+            isinstance(scroll_pt, tuple)
+            and len(scroll_pt) == 2
+            and isinstance(scroll_pt[0], int)
+            and not isinstance(scroll_pt[0], bool)
+            and isinstance(scroll_pt[1], int)
+            and not isinstance(scroll_pt[1], bool)
+        ):
+            return scroll_pt
+        return None
+
     def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
         coord = _pointer_coord(action)
         if coord is None:
-            if action.kind is ActionKind.SCROLL:
-                prep = self._get_pinned_prep()
-                scroll_pt = prep.get("scroll_target_px") if prep is not None else None
-                if (
-                    isinstance(scroll_pt, tuple)
-                    and len(scroll_pt) == 2
-                    and isinstance(scroll_pt[0], int)
-                    and isinstance(scroll_pt[1], int)
-                ):
-                    return scroll_pt
-            return None
+            return self._pinned_scroll_target() if action.kind is ActionKind.SCROLL else None
         ox, oy, width, height = self._effective_screen_bounds()
         rx, ry = coord.to_device_px(width, height)
         return (ox + rx, oy + ry)

@@ -206,7 +206,7 @@ def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     q_click.CGWarpMouseCursorPosition.assert_called_once_with((640.0, 360.0))
     q_click.CGAssociateMouseAndMouseCursorPosition.assert_called_once_with(True)
 
-    # 3. `type_text` with `replace=True` uses direct atomic xdotool on Linux and verified AppKit on macOS.
+    # 3. `type_text` with `replace=True` uses direct atomic xdotool on Linux and Quartz Unicode on macOS.
     linux_cmds: list[list[str]] = []
     rt_linux = LocalDesktopRuntime()
     rt_linux.system = "linux"
@@ -236,64 +236,55 @@ def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     ]
 
     mac_cmds: list[list[str]] = []
-    mac_clip = b""
-    mac_pb_count = 8
+    mac_events: list[dict[str, Any]] = []
     rt_mac = LocalDesktopRuntime()
     rt_mac.system = "darwin"
-
-    def _mac_run(cmd: list[str], **kw: Any) -> Any:
-        nonlocal mac_clip, mac_pb_count
-        mac_cmds.append(cmd)
-        if cmd[0] == "pbcopy":
-            mac_clip = bytes(kw.get("input", b""))
-            mac_pb_count += 1
-            return type("P", (), {"returncode": 0, "stdout": b""})()
-        if cmd[0] == "pbpaste":
-            return type("P", (), {"returncode": 0, "stdout": mac_clip})()
-        return type("P", (), {"returncode": 0, "stdout": ""})()
-
-    fake_appkit = type(
-        "AppKit",
+    q_uni = type(
+        "Quartz",
         (),
         {
-            "NSPasteboard": type(
-                "PB",
-                (),
-                {
-                    "generalPasteboard": staticmethod(
-                        lambda: type("P", (), {"changeCount": lambda self: mac_pb_count})()
-                    )
-                },
-            )
+            "kCGHIDEventTap": 0,
+            "kCGEventFlagMaskCommand": 0x100000,
+            "CGEventCreateKeyboardEvent": staticmethod(
+                lambda _src, kc, down: {"kc": kc, "down": down}
+            ),
+            "CGEventSetFlags": staticmethod(lambda ev, flags: ev.__setitem__("flags", flags)),
+            "CGEventKeyboardSetUnicodeString": staticmethod(
+                lambda ev, n, text: ev.update({"text": text, "u16_len": n})
+            ),
+            "CGEventPost": staticmethod(lambda _tap, ev: mac_events.append(dict(ev))),
         },
     )()
-    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _mac_run)
-    with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": fake_appkit}):
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.subprocess.run",
+        lambda cmd, **_kw: (
+            mac_cmds.append(list(cmd)),
+            type("P", (), {"returncode": 0, "stdout": ""})(),
+        )[1],
+    )
+    with patch.dict(sys.modules, {"Quartz": q_uni}):
         rec_mac = rt_mac.dispatch(rep_act, "r2")
     assert rec_mac.ok and "replace" in rec_mac.detail
-    assert mac_cmds[0] == ["pbcopy"]
-    assert mac_cmds[1] == ["pbpaste"]
-    assert len(mac_cmds) == 4
-    assert 'keystroke "a" using command down' in " ".join(mac_cmds[2])
-    assert 'keystroke "v" using command down' in " ".join(mac_cmds[3])
-    assert "key code 51" not in " ".join(mac_cmds[2] + mac_cmds[3])
+    assert mac_cmds == []
+    assert any(ev["kc"] == 0 and ev["flags"] == 0x100000 and ev["down"] for ev in mac_events)
+    assert any(ev["kc"] == 51 and ev["flags"] == 0 and ev["down"] for ev in mac_events)
+    assert "".join(ev["text"] for ev in mac_events if ev["down"] and "text" in ev) == "updated"
 
-    # 4. Clipboard failure on macOS (or missing AppKit/Quartz Unicode) executes ZERO selection/paste commands.
+    # 4. Missing/unsupported Quartz Unicode on macOS fails closed with ZERO clipboard/subprocess calls.
     fail_cmds: list[list[str]] = []
-
-    def _fail_clip(cmd: list[str], **_kw: Any) -> Any:
-        fail_cmds.append(cmd)
-        if cmd[0] == "pbcopy":
-            raise FileNotFoundError("pbcopy unavailable")
-        return type("P", (), {"returncode": 0, "stdout": b""})()
-
     rt_fail = LocalDesktopRuntime()
     rt_fail.system = "darwin"
-    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fail_clip)
-    with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": fake_appkit}):
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.subprocess.run",
+        lambda cmd, **_kw: (
+            fail_cmds.append(list(cmd)),
+            type("P", (), {"returncode": 0, "stdout": b""})(),
+        )[1],
+    )
+    with patch.dict(sys.modules, {"Quartz": MagicMock(), "AppKit": MagicMock()}):
         rec_fail = rt_fail.dispatch(rep_act, "rf")
     assert rec_fail.ok is False
-    assert [c[0] for c in fail_cmds] == ["pbcopy"]
+    assert fail_cmds == []
 
 
 @pytest.mark.asyncio
@@ -332,6 +323,17 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
                     focus_title = "1Password"
             return (0, 0, 1280, 720)
 
+        def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
+            nonlocal focus_title
+            prep = super().prepare_action(action)
+            if kind is ActionKind.TYPE_TEXT:
+                trace.append("prep")
+                if mode == "cancel":
+                    ctrl.cancel()
+                else:
+                    focus_title = "1Password"
+            return prep
+
         def foreground_window(self) -> WindowInfo:
             trace.append("focus")
             return WindowInfo(title=focus_title)
@@ -345,44 +347,14 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
     tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
     ctrl._active_token = tok
 
-    clip_buf = b""
-    pb_gen = 10
-
-    def _fake_run(cmd: list[str], **kw: Any) -> Any:
-        nonlocal focus_title, clip_buf, pb_gen
-        if cmd[0] == "pbpaste":
-            trace.append("readback")
-            return type("P", (), {"returncode": 0, "stdout": clip_buf})()
-        if cmd[0] == "pbcopy":
-            trace.append(cmd[0])
-            if "input" in kw:
-                clip_buf = bytes(kw["input"])
-            pb_gen += 1
-            if mode == "cancel":
-                ctrl.cancel()
-            else:
-                focus_title = "1Password"
-            return type("P", (), {"returncode": 0, "stdout": ""})()
+    def _fake_run(cmd: list[str], **_kw: Any) -> Any:
         trace.append(f"INPUT:{cmd[0]}")
         return type("P", (), {"returncode": 0, "stdout": ""})()
 
-    fake_appkit = type(
-        "AppKit",
-        (),
-        {
-            "NSPasteboard": type(
-                "PB",
-                (),
-                {
-                    "generalPasteboard": staticmethod(
-                        lambda: type("P", (), {"changeCount": lambda self: pb_gen})()
-                    )
-                },
-            )
-        },
-    )()
     q_mock = MagicMock()
-    q_mock.CGEventPost.side_effect = lambda *_a: trace.append("INPUT:wheel")
+    q_mock.kCGHIDEventTap = 0
+    q_mock.kCGEventFlagMaskCommand = 0x100000
+    q_mock.CGEventPost.side_effect = lambda *_a: trace.append("INPUT:quartz")
     act = (
         DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=-2)
         if kind is ActionKind.SCROLL
@@ -390,7 +362,7 @@ async def test_pre_dispatch_prep_blocks_scroll_and_replace_on_cancel_or_protecte
     )
     monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fake_run)
     monkeypatch.setattr("mysky.runtime.desktop.shutil.which", lambda name: f"/usr/bin/{name}")
-    with patch.dict(sys.modules, {"Quartz": q_mock, "AppKit": fake_appkit}):
+    with patch.dict(sys.modules, {"Quartz": q_mock}):
         outcome, rec, _ = await asyncio.to_thread(
             ctrl._safe_dispatch_sync, act, "a1", "Editor", tok
         )
