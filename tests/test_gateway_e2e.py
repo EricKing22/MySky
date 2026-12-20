@@ -299,13 +299,24 @@ async def test_controller_noop_without_succeeded_action_marks_incomplete() -> No
         AppSettings(),
         safety=replace(AppSettings().safety, mode="autonomous", max_steps=6, noop_settle_limit=2),
     )
-    for actions in (
-        [DesktopAction(kind=ActionKind.NOOP, reason="idle")] * 3,
-        [
-            DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "z")),
-            DesktopAction(kind=ActionKind.NOOP, reason="idle"),
-            DesktopAction(kind=ActionKind.NOOP, reason="idle"),
-        ],
+    for actions, expected_reason in (
+        ([DesktopAction(kind=ActionKind.NOOP, reason="idle")] * 3, "idle"),
+        (
+            [DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate")] * 3,
+            "duplex_silent_no_progress",
+        ),
+        (
+            [DesktopAction(kind=ActionKind.NOOP, reason="")] * 3,
+            "noop_without_progress",
+        ),
+        (
+            [
+                DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "z")),
+                DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+            ],
+            "duplex_silent_no_progress",
+        ),
     ):
         app = create_gateway_app(cfg, planner=ScriptedPlanner(actions=actions))
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
@@ -326,6 +337,7 @@ async def test_controller_noop_without_succeeded_action_marks_incomplete() -> No
                 "Do work", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
             )
             assert summary.completed is False
+            assert summary.reason == expected_reason
         finally:
             server.should_exit = True
             await task

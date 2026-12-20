@@ -1511,16 +1511,24 @@ class MySkyController:
                             consecutive_noops += 1
                             if consecutive_noops >= self.settings.safety.noop_settle_limit:
                                 made_progress = succeeded_mutating_steps > 0
+                                raw_noop_reason = (action.reason or "").strip()
+                                if made_progress:
+                                    final_reason = raw_noop_reason or "noop_settled"
+                                elif raw_noop_reason.lower() == "duplex_silent_gate":
+                                    final_reason = "duplex_silent_no_progress"
+                                elif not raw_noop_reason or raw_noop_reason.lower() in {
+                                    "noop",
+                                    "noop_settled",
+                                }:
+                                    final_reason = "noop_without_progress"
+                                else:
+                                    final_reason = raw_noop_reason
                                 return ControllerRunSummary(
                                     goal=goal,
                                     completed=made_progress,
                                     steps=step,
                                     revision=active_rev,
-                                    reason=(
-                                        action.reason or "noop_settled"
-                                        if made_progress
-                                        else action.reason or "noop_without_progress"
-                                    ),
+                                    reason=final_reason,
                                     receipts=receipts,
                                 )
                         else:

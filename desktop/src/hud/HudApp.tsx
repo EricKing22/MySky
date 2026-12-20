@@ -1227,7 +1227,8 @@ export function HudApp() {
           },
           onNotice: (item) => {
             setNotice(item);
-            const friendly = humanizeNoticeText(item.text) || item.text;
+            const friendly =
+              humanizeNoticeText(item.text, { ok: item.ok, kind: item.kind }) || item.text;
             if (item.kind === "ask") {
               expandHud();
               speakNotice(friendly);
@@ -1392,7 +1393,9 @@ export function HudApp() {
             ? "running"
             : "idle";
 
-  const noticeText = notice ? humanizeNoticeText(notice.text) || notice.text : "";
+  const noticeText = notice
+    ? humanizeNoticeText(notice.text, { ok: notice.ok, kind: notice.kind }) || notice.text
+    : "";
   const briefText = livePartial
     ? livePartial
     : toastText
@@ -1460,7 +1463,9 @@ export function HudApp() {
 
         {isOpen && !confirmReq && dispatchError && (
           <div className="ms-sheet error dismissible" role="alert">
-            <span className="ms-whisper-text">{humanizeNoticeText(dispatchError)}</span>
+            <span className="ms-whisper-text">
+              {humanizeNoticeText(dispatchError, { ok: false, kind: "error" })}
+            </span>
             <button
               type="button"
               className="ms-sheet-close"

@@ -99,6 +99,36 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     humanizeNoticeText("blocked: clipboard ownership unverified"),
     "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。",
   );
+  // Issue #16: zero-progress silent-gate or error notices must never claim completion.
+  assert.equal(
+    humanizeNoticeText("duplex_silent_no_progress"),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("noop_without_progress"),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("duplex_silent_gate", { ok: false, kind: "error" }),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("duplex_silent_gate", { ok: true, kind: "done" }),
+    "画面已稳定，操作完成",
+  );
+  // Issue #15 & #14 distinct Chinese copy for type_text/scroll loop guards and missing app.
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated type_text payload"),
+    "检测到连续重复输入相同内容，已自动停止。",
+  );
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated scroll (dx=0, dy=-3) on unchanged screen"),
+    "画面未变化，已自动停止重复滚动。",
+  );
+  assert.equal(
+    humanizeNoticeText("app_not_found:try_canonical_name_or_https_url"),
+    "未找到对应桌面应用，请确认应用已安装或改用网页地址。",
+  );
 });
 
 test("UI auth helpers use headers and Sec-WebSocket-Protocol tickets without query tokens", () => {
