@@ -397,3 +397,90 @@ async def test_controller_e2e_gates_model_flagged_destructive_click_over_ws() ->
     finally:
         server.should_exit = True
         await task
+
+
+@pytest.mark.asyncio
+async def test_controller_zero_progress_noop_done_normalized_and_failed_type_text_retry() -> None:
+    """Issue #8: zero-progress noop 'done'/'completed' normalizes; failed type_text retries cleanly."""
+    from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt
+    from mysky.providers import ScriptedPlanner
+
+    cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=6, noop_settle_limit=2),
+    )
+
+    # 1) Zero-progress NOOP with free-form "done" / "completed" normalizes to noop_without_progress.
+    for raw_reason in ("done", "  DONE  ", "Completed"):
+        actions = [DesktopAction(kind=ActionKind.NOOP, reason=raw_reason)] * 3
+        app = create_gateway_app(cfg, planner=ScriptedPlanner(actions=actions))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.02)
+        try:
+            port = server.servers[0].sockets[0].getsockname()[1]
+            summary = await MySkyController(VirtualDesktopRuntime(), cfg).run_goal(
+                "Zero progress noop done", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+            )
+            assert summary.completed is False
+            assert summary.reason == "noop_without_progress"
+        finally:
+            server.should_exit = True
+            await task
+
+    # 2) Failed 1st type_text dispatch does not trip loop guard on retry, while a 2nd succeeded
+    #    identical type_text is still blocked on the very next repeat.
+    class _FailFirstTypeRt(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.type_attempts = 0
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            if action.kind is ActionKind.TYPE_TEXT:
+                self.type_attempts += 1
+                if self.type_attempts == 1:
+                    return ExecutionReceipt(action_id=action_id, ok=False, detail="transient_err")
+            return super().dispatch(action, action_id)
+
+    t_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello world")
+    retry_ok_actions = [t_act, t_act, DesktopAction(kind=ActionKind.DONE, reason="typed")]
+    app_ok = create_gateway_app(cfg, planner=ScriptedPlanner(actions=retry_ok_actions))
+    server_ok = uvicorn.Server(uvicorn.Config(app_ok, host="127.0.0.1", port=0, log_level="error"))
+    task_ok = asyncio.create_task(server_ok.serve())
+    while not server_ok.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = server_ok.servers[0].sockets[0].getsockname()[1]
+        rt_ok = _FailFirstTypeRt()
+        res_retry = await MySkyController(rt_ok, cfg).run_goal(
+            "Retry failed type_text", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert res_retry.completed is True
+        assert rt_ok.type_attempts == 2
+        assert rt_ok.typed_text == "hello world"
+    finally:
+        server_ok.should_exit = True
+        await task_ok
+
+    # After attempt 1 fails and attempt 2 succeeds, attempt 3 with the same payload MUST be blocked.
+    repeat_block_actions = [t_act, t_act, t_act, DesktopAction(kind=ActionKind.DONE)]
+    app_blk = create_gateway_app(cfg, planner=ScriptedPlanner(actions=repeat_block_actions))
+    server_blk = uvicorn.Server(
+        uvicorn.Config(app_blk, host="127.0.0.1", port=0, log_level="error")
+    )
+    task_blk = asyncio.create_task(server_blk.serve())
+    while not server_blk.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = server_blk.servers[0].sockets[0].getsockname()[1]
+        rt_blk = _FailFirstTypeRt()
+        res_blk = await MySkyController(rt_blk, cfg).run_goal(
+            "Block repeat after succeeded retry", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert res_blk.completed is False
+        assert "repeated type_text" in res_blk.reason
+        assert rt_blk.type_attempts == 2
+    finally:
+        server_blk.should_exit = True
+        await task_blk

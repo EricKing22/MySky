@@ -206,3 +206,31 @@ def test_loop_guard_blocks_repeated_type_text_and_static_scroll() -> None:
     assert '"delta_y":-3' in SYSTEM_PROMPT and '"delta_y":3' in SYSTEM_PROMPT
     assert "Recent actions & receipts" in SYSTEM_PROMPT
     assert "Google Chrome" in SYSTEM_PROMPT
+
+
+def test_failed_type_text_rollback_allows_retry_without_weakening_repeat_guard() -> None:
+    """Issue #8: failed type_text dispatch rolls back loop state so a retry is not falsely blocked."""
+    guard = SafetyGuard(SafetySettings(mode="autonomous", loop_repeat_limit=3))
+    t_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="retry payload", replace=False)
+
+    # First attempt fails -> rollback restores loop state -> immediate retry is allowed.
+    snap1 = guard.snapshot_loop_state()
+    assert guard.check_action(t_act, window_title="Notes", frame_digest="f1").allowed
+    guard.rollback_failed_dispatch(t_act, snap1)
+
+    # Retry succeeds (no rollback) -> the next identical type_text is still blocked on attempt 2.
+    assert guard.check_action(t_act, window_title="Notes", frame_digest="f2").allowed
+    repeat = guard.check_action(t_act, window_title="Notes", frame_digest="f3")
+    assert not repeat.allowed and repeat.blocked
+    assert "repeated type_text" in repeat.reason
+
+    # Click/scroll on an unchanged screen still trip loop_repeat_limit even if dispatch fails.
+    guard.reset_task_state()
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(200, 200))
+    for _ in range(2):
+        snap_c = guard.snapshot_loop_state()
+        assert guard.check_action(click_act, window_title="App", frame_digest="same").allowed
+        guard.rollback_failed_dispatch(click_act, snap_c)
+    stuck_click = guard.check_action(click_act, window_title="App", frame_digest="same")
+    assert not stuck_click.allowed and stuck_click.blocked
+    assert "repeated click" in stuck_click.reason
