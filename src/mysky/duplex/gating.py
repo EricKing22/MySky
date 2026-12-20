@@ -39,9 +39,7 @@ def strip_duplex_control_tags(text: str) -> str:
 def is_silent_output(text: str) -> bool:
     """Return True when a duplex model intentionally suppresses output (cognitive gate)."""
     normalized = strip_duplex_control_tags(text).lower()
-    if not normalized:
-        return True
-    return normalized in SILENT_TOKENS
+    return not normalized or normalized in SILENT_TOKENS
 
 
 class UtteranceCache:

@@ -16,6 +16,43 @@ from ..runtime.virtual import VirtualDesktopRuntime
 from .realtime_adapter import RealtimeDuplexPlanner
 
 
+async def _emit_mock_response(
+    ws: Any,
+    *,
+    is_aura: bool,
+    is_dual: bool,
+    saw_speech: bool,
+    user_text: str,
+) -> None:
+    if saw_speech:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Click CONFIRM button",
+                }
+            )
+        )
+    if "SILENT_CHECK" in user_text:
+        if is_aura:
+            await ws.send(json.dumps({"type": "response.listen"}))
+            return
+        delta = "<|silent|>"
+    elif is_dual:
+        delta = "Click CONFIRM button"
+    elif "Step: 1" in user_text:
+        delta = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
+    else:
+        delta = json.dumps({"action": "done", "reason": "Confirmed via duplex"})
+
+    if is_aura:
+        event = {"type": "response.output_audio_transcript.delta", "delta": f"<|respond|>{delta}"}
+    else:
+        event = {"type": "response.text.delta", "delta": delta}
+    await ws.send(json.dumps(event))
+    await ws.send(json.dumps({"type": "response.done", "response": {"status": "completed"}}))
+
+
 def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
     """Create an in-process mock `/v1/realtime?duplex=1` server supporting `aura_silent` & `minicpm_tdm`."""
 
@@ -43,11 +80,7 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                 is_dual = "watcher" in instructions.lower()
                 await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
             elif mtype == "input_audio_buffer.append":
-                if is_aura:
-                    if msg.get("is_speech") is True:
-                        saw_speech = True
-                        stats["audio_uploads"] += 1
-                else:
+                if not is_aura or msg.get("is_speech") is True:
                     saw_speech = True
                     stats["audio_uploads"] += 1
             elif mtype == "conversation.item.create":
@@ -60,40 +93,12 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                 and is_aura
                 and msg.get("create_response") is True
             ) or mtype == "response.create":
-                user_text = aura_user_text if is_aura else last_item_text
-                if saw_speech:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.input_audio_transcription.completed",
-                                "transcript": "Click CONFIRM button",
-                            }
-                        )
-                    )
-                if "SILENT_CHECK" in user_text:
-                    if is_aura:
-                        await ws.send(json.dumps({"type": "response.listen"}))
-                        continue
-                    delta = "<|silent|>"
-                elif is_dual:
-                    delta = "Click CONFIRM button"
-                elif "Step: 1" in user_text:
-                    delta = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
-                else:
-                    delta = json.dumps({"action": "done", "reason": "Confirmed via duplex"})
-                if is_aura:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "response.output_audio_transcript.delta",
-                                "delta": f"<|respond|>{delta}",
-                            }
-                        )
-                    )
-                else:
-                    await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                await _emit_mock_response(
+                    ws,
+                    is_aura=is_aura,
+                    is_dual=is_dual,
+                    saw_speech=saw_speech,
+                    user_text=aura_user_text if is_aura else last_item_text,
                 )
 
     return _handler

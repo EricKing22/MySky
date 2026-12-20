@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from typing import Any
 
 import httpx
@@ -76,11 +77,15 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
     async def handler(ws: Any) -> None:
         turn_msgs: list[dict[str, Any]] = []
         captured_turns.append(turn_msgs)
-        # Emit session.created and an unsolicited audio-enabled session.updated;
-        # aura_silent must skip both and wait for explicit text-only session.updated.
-        await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
+        # Emit an unsolicited audio-enabled session.created on connect;
+        # aura_silent must skip it and wait for explicit text-only session.updated.
         await ws.send(
-            json.dumps({"type": "session.updated", "session": {"modalities": ["text", "audio"]}})
+            json.dumps(
+                {
+                    "type": "session.created",
+                    "session": {"ready": True, "modalities": ["text", "audio"]},
+                }
+            )
         )
         async for raw in ws:
             msg = json.loads(raw)
@@ -1033,7 +1038,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             await planner.close()
         assert close_codes == [1000], label
 
-    # 2) Premature audio/text output before session.updated fails BEFORE uploading any frame.
+    # 2) Premature audio/text/done/failed output before session.updated fails BEFORE uploading any frame.
     handshake_cases: list[tuple[str, list[dict[str, Any]], str]] = [
         (
             "audio_before_session_ack",
@@ -1042,7 +1047,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
                 {"type": "response.output_audio.delta", "delta": "AAAA"},
                 {"type": "session.updated", "session": {"modalities": ["text"]}},
             ],
-            "unexpected audio",
+            r"premature output.*response\.output_audio\.delta",
         ),
         (
             "bad_delta_before_session_ack",
@@ -1051,7 +1056,34 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
                 {"type": "response.output_audio_transcript.delta", "delta": 3},
                 {"type": "session.updated", "session": {"modalities": ["text"]}},
             ],
-            "missing string 'delta'",
+            r"premature output.*response\.output_audio_transcript\.delta",
+        ),
+        (
+            "text_done_before_session_ack",
+            [
+                {"type": "session.created"},
+                {"type": "response.output_audio_transcript.done", "transcript": "premature"},
+                {"type": "session.updated", "session": {"modalities": ["text"]}},
+            ],
+            r"premature output.*response\.output_audio_transcript\.done",
+        ),
+        (
+            "response_done_before_session_ack",
+            [
+                {"type": "session.created"},
+                {"type": "response.done", "response": {"status": "completed"}},
+                {"type": "session.updated", "session": {"modalities": ["text"]}},
+            ],
+            r"premature output.*response\.done",
+        ),
+        (
+            "cancelled_before_session_ack",
+            [
+                {"type": "session.created"},
+                {"type": "response.cancelled"},
+                {"type": "session.updated", "session": {"modalities": ["text"]}},
+            ],
+            r"premature output.*response\.cancelled",
         ),
         (
             "duplicate_text_modality_rejected",
@@ -1059,7 +1091,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
                 {"type": "session.created"},
                 {"type": "session.updated", "session": {"modalities": ["text", "text"]}},
             ],
-            r"timed out|session\.updated",
+            r"session\.updated.*non-text-only modalities",
         ),
     ]
 
@@ -1270,3 +1302,46 @@ async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dua
         assert r_empty.action.reason == "duplex_silent_gate"
         assert len(grounder_calls) == 2
         await dual_planner.close()
+
+
+@pytest.mark.asyncio
+async def test_aura_silent_fast_fails_on_audio_modalities_without_waiting_for_timeout() -> None:
+    """`aura_silent` fails fast when `session.updated` returns audio modalities (no 5s stall)."""
+    seen_client_types: list[str] = []
+    close_codes: list[int | None] = []
+
+    async def _audio_session_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            seen_client_types.append(str(msg.get("type")))
+            if msg.get("type") == "session.update":
+                await ws.send(
+                    json.dumps(
+                        {"type": "session.updated", "session": {"modalities": ["text", "audio"]}}
+                    )
+                )
+        code = getattr(ws, "close_code", None)
+        if code is None and getattr(ws, "protocol", None) is not None:
+            code = ws.protocol.close_code
+        close_codes.append(code)
+
+    frame = VirtualDesktopRuntime().capture_frame(1)
+    async with websockets.serve(_audio_session_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                turn_timeout_s=5.0,
+            )
+        )
+        t0 = time.monotonic()
+        with pytest.raises(PlannerError, match=r"session\.updated.*non-text-only.*audio"):
+            await planner.plan(TurnContext("s-fast-fail", 1, 1, "Click CONFIRM", frame))
+        elapsed = time.monotonic() - t0
+        await planner.close()
+
+    assert elapsed < 1.5, f"Expected fast-fail well below 5s timeout, took {elapsed:.2f}s"
+    assert seen_client_types == ["session.update"]
+    assert close_codes == [1000]
