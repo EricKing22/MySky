@@ -331,7 +331,7 @@ class MySkyController:
             return "blocked:stale_sample"
         if "clipboard" in low:
             return "blocked:clipboard_changed"
-        if "display bounds" in low:
+        if "display bounds" in low or "outside target display" in low:
             return "blocked:bounds_failed"
         if "action preparation" in low:
             return "blocked:prep_failed"
@@ -958,9 +958,12 @@ class MySkyController:
                 None,
                 f"blocked: display bounds query failed ({self._safe_error_code(exc)})",
             )
-        cancel_prep: dict[str, Any] = {"_is_cancelled": token.is_cancelled}
+        cancel_prep: dict[str, Any] = {
+            "_is_cancelled": token.is_cancelled,
+            "_expected_window": bound_window,
+        }
         try:
-            with self.runtime.pin_action_prep(cancel_prep):
+            with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(cancel_prep):
                 prep = self.runtime.prepare_action(action)
         except DispatchAborted as exc:
             outcome = (

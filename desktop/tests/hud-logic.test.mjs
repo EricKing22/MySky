@@ -76,6 +76,10 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     "检测到前台窗口已切换，已暂停本次操作。",
   );
   assert.equal(
+    humanizeNoticeText("blocked: foreground window outside target display"),
+    "当前前台窗口不在目标屏幕内，已暂停本次操作。",
+  );
+  assert.equal(
     humanizeNoticeText("blocked: pointer moved 45px during pre-dispatch check"),
     "检测到鼠标移动（45px），已自动暂停并交还控制权。",
   );

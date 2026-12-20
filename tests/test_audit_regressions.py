@@ -476,6 +476,7 @@ def test_desktop_multimonitor_origin_scroll_clamp_and_scroll_target(
     rt = LocalDesktopRuntime(monitor_index=2)
     rt.system = "linux"
     monkeypatch.setattr(rt, "screen_bounds", lambda: (1920, 80, 1920, 1080))
+    monkeypatch.setattr(rt, "pointer_position", lambda: (0, 0))
     monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fake_run)
 
     rec1 = rt.dispatch(DesktopAction(kind=ActionKind.CLICK, target=NormCoord(0, 0)), "a1")
@@ -1240,6 +1241,7 @@ async def test_x11_post_mousemove_recheck_blocks_click_and_scroll_on_cancel_focu
     from mysky.runtime.base import WindowInfo
 
     screen = VirtualDesktopRuntime()
+    screen.pointer_px = (100, 100)
     trace: list[str] = []
     protected = False
 
@@ -4731,3 +4733,1441 @@ async def test_macos_frontmost_refreshes_across_app_switches_and_worker_threads(
             assert out_fail[0].readable is False
     finally:
         desktop_mod._MAIN_THREAD_LOOP_REF = orig_loop_ref
+
+
+@pytest.mark.asyncio
+async def test_targetless_scroll_moves_cursor_inside_foreground_window_without_takeover() -> None:
+    """Issue #13: scroll without (x, y) moves off the HUD into the foreground window center."""
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime.base import WindowInfo
+
+    cursor_px = [1380, 860]  # hovering over bottom-right floating HUD capsule
+    events: list[tuple[str, Any]] = []
+    screen = VirtualDesktopRuntime()
+
+    class _FakeQuartz:
+        kCGEventMouseMoved = 5
+        kCGMouseButtonLeft = 0
+        kCGHIDEventTap = 0
+        kCGScrollEventUnitLine = 1
+
+        @staticmethod
+        def CGEventCreateMouseEvent(_src: Any, ev_type: int, pt: tuple[float, float], _btn: int):
+            return ("move", ev_type, pt)
+
+        @staticmethod
+        def CGWarpMouseCursorPosition(pt: tuple[float, float]) -> int:
+            cursor_px[0], cursor_px[1] = round(pt[0]), round(pt[1])
+            events.append(("warp", (cursor_px[0], cursor_px[1])))
+            return 0
+
+        @staticmethod
+        def CGAssociateMouseAndMouseCursorPosition(_connected: bool) -> int:
+            return 0
+
+        @staticmethod
+        def CGEventCreateScrollWheelEvent(_src: Any, _unit: int, _cnt: int, dy: int, dx: int):
+            return ("scroll", dx, dy, tuple(cursor_px))
+
+        @staticmethod
+        def CGEventPost(_tap: int, ev: Any) -> None:
+            events.append(("post", ev))
+
+    class _MacScrollRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Long Article",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:200:501",
+                readable=True,
+                bounds=(100, 40, 1000, 800),
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (cursor_px[0], cursor_px[1])
+
+    rt = _MacScrollRt()
+    rt.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    actions = [
+        DesktopAction(kind=ActionKind.SCROLL, delta_y=-3),
+        DesktopAction(kind=ActionKind.SCROLL, delta_y=-3),
+        DesktopAction(kind=ActionKind.DONE, reason="scrolled"),
+    ]
+    # Change frame slightly between steps so loop guard does not fire on same-frame scroll.
+    step_frames = [0]
+    orig_capture = rt.capture_image
+
+    def _varying_capture() -> Any:
+        step_frames[0] += 1
+        img = orig_capture().copy()
+        img.putpixel((step_frames[0] * 10, 10), (255, 0, 0))
+        return img
+
+    rt.capture_image = _varying_capture  # type: ignore[method-assign]
+    srv, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        with patch.dict(sys.modules, {"Quartz": _FakeQuartz}):
+            ctrl = MySkyController(rt, cfg)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("往下滚动列表", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is True
+    assert summary.reason == "scrolled"
+    # Window bounds (100, 40, 1000, 800) center is (600, 440), well away from HUD (1380, 860).
+    scroll_posts = [ev for tag, ev in events if tag == "post" and ev[0] == "scroll"]
+    assert len(scroll_posts) == 2
+    assert scroll_posts[0] == ("scroll", 0, -3, (600, 440))
+    assert scroll_posts[1] == ("scroll", 0, -3, (600, 440))
+
+    # Linux targetless scroll also moves cursor inside X11 window geometry before clicking wheel.
+    linux_cmds: list[list[str]] = []
+
+    def _fake_linux_run(argv: list[str], **_kw: Any) -> Any:
+        linux_cmds.append(list(argv))
+        if argv[:2] == ["xdotool", "getwindowgeometry"]:
+            return SimpleNamespace(returncode=0, stdout="X=80\nY=50\nWIDTH=800\nHEIGHT=600\n")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    from mysky.runtime import desktop as desktop_mod
+
+    rt_x11 = LocalDesktopRuntime()
+    rt_x11.system = "linux"
+    rt_x11.screen_bounds = lambda: (0, 0, 1280, 720)  # type: ignore[method-assign]
+    act_x11 = DesktopAction(kind=ActionKind.SCROLL, delta_y=-2)
+    win_x11 = WindowInfo(title="Docs", app_name="Firefox", window_id="x11:99", readable=True)
+    with (
+        patch.object(
+            desktop_mod, "subprocess", SimpleNamespace(run=_fake_linux_run, PIPE=-1, DEVNULL=-3)
+        ),
+        patch.object(desktop_mod.shutil, "which", lambda _n: "/usr/bin/xdotool"),
+    ):
+        with (
+            rt_x11.pin_screen_bounds((0, 0, 1280, 720)),
+            rt_x11.pin_action_prep({"_expected_window": win_x11}),
+        ):
+            prep = rt_x11.prepare_action(act_x11)
+        assert prep == {"scroll_target_px": (480, 350)}
+        with rt_x11.pin_screen_bounds((0, 0, 1280, 720)), rt_x11.pin_action_prep(prep):
+            assert rt_x11.expected_pointer_after(act_x11) == (480, 350)
+            rec = rt_x11.dispatch(act_x11, "x1")
+    assert rec.ok is True
+    assert ["xdotool", "mousemove", "--sync", "480", "350"] in linux_cmds
+
+
+@pytest.mark.asyncio
+async def test_macos_finder_desktop_localized_open_app_and_lsappinfo_header(
+    tmp_path: Any,
+) -> None:
+    """Issue #14 (+ #8 lsappinfo): Finder Desktop foreground, localized open_app, safe receipt."""
+    import plistlib
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.gateway.server import _sanitize_receipt_detail
+    from mysky.runtime import desktop as desktop_mod
+
+    # 1) #8 lsappinfo fallback parses macOS line-1 `"Finder" ASN:0x0-0x12012:` output.
+    def _fake_lsappinfo_header(argv: list[str], **_kw: Any) -> Any:
+        if argv[1:] == ["front"]:
+            return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x12012:\n")
+        if argv[1:] == ["info", "-only", "pid", "ASN:0x0-0x12012:"]:
+            return SimpleNamespace(returncode=0, stdout='"pid"=659\n')
+        if argv[1:] == ["info", "-only", "name", "ASN:0x0-0x12012:"]:
+            return SimpleNamespace(returncode=0, stdout='"Finder" ASN:0x0-0x12012:\n')
+        return SimpleNamespace(returncode=1, stdout="")
+
+    with patch.object(
+        desktop_mod,
+        "subprocess",
+        SimpleNamespace(run=_fake_lsappinfo_header, PIPE=-1, DEVNULL=-3),
+    ):
+        assert desktop_mod._macos_frontmost_via_lsappinfo() == (659, "Finder")
+
+    # 2) Finder Desktop state (no Finder Layer-0 window) returns readable cgdesktop:<pid>,
+    #    still blocks when 1Password is topmost visible, and fails closed if Finder has a window
+    #    covered by another app.
+    front_state: dict[str, Any] = {
+        "pid": 659,
+        "name": "访达",
+        "bundle_id": "com.apple.finder",
+        "windows": [],
+    }
+
+    class _FakeApp:
+        def processIdentifier(self) -> int:
+            return int(front_state["pid"])
+
+        def localizedName(self) -> str:
+            return str(front_state["name"])
+
+        def bundleIdentifier(self) -> str:
+            return str(front_state["bundle_id"])
+
+    class _FakeWS:
+        @classmethod
+        def sharedWorkspace(cls) -> Any:
+            return cls()
+
+        def frontmostApplication(self) -> Any:
+            return _FakeApp()
+
+    fake_appkit = SimpleNamespace(NSWorkspace=_FakeWS)
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(front_state["windows"]),
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
+        # 2a) Empty desktop (all windows minimized/closed) -> readable cgdesktop:659.
+        w_empty = rt.foreground_window()
+        assert w_empty.readable is True
+        assert w_empty.window_id == "cgdesktop:659"
+        assert w_empty.app_name == "访达"
+
+        # 2b) Desktop focused while unfocused Chrome sits on screen -> readable cgdesktop:659.
+        front_state["windows"] = [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerPID": 200,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "Home",
+                "kCGWindowNumber": 501,
+            }
+        ]
+        w_bg = rt.foreground_window()
+        assert w_bg.readable is True
+        assert w_bg.window_id == "cgdesktop:659"
+        assert w_bg.owner_name == "Google Chrome"
+
+        # 2c) Protected app visible on top while Finder is frontmost -> guard MUST block.
+        front_state["windows"] = [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerPID": 999,
+                "kCGWindowOwnerName": "1Password",
+                "kCGWindowName": "Personal Vault",
+                "kCGWindowNumber": 888,
+            }
+        ]
+        w_prot = rt.foreground_window()
+        assert w_prot.owner_name == "1Password"
+        guard = SafetyGuard(SafetySettings(mode="autonomous"))
+        assert MySkyController._window_is_protected(guard, w_prot) is not None
+
+        # 2d) Finder has its own Layer-0 window underneath another app -> fail closed!
+        front_state["windows"] = [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerPID": 200,
+                "kCGWindowOwnerName": "Editor",
+                "kCGWindowName": "doc.txt",
+                "kCGWindowNumber": 502,
+            },
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerPID": 659,
+                "kCGWindowOwnerName": "Finder",
+                "kCGWindowName": "Downloads",
+                "kCGWindowNumber": 702,
+            },
+        ]
+        w_covered = rt.foreground_window()
+        assert w_covered.readable is False
+
+    # 3) Localized Chinese & short macOS app names resolve to .app bundle paths,
+    #    flag injection is rejected, and missing apps yield allowlisted actionable receipt.
+    apps_dir = tmp_path / "Applications"
+    wechat = apps_dir / "WeChat.app"
+    (wechat / "Contents" / "Resources" / "zh-Hans.lproj").mkdir(parents=True)
+    (wechat / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleName": "WeChat", "CFBundleDisplayName": "WeChat"})
+    )
+    (wechat / "Contents" / "Resources" / "zh-Hans.lproj" / "InfoPlist.strings").write_bytes(
+        '"CFBundleDisplayName" = "微信";\n'.encode("utf-16")
+    )
+
+    notes = apps_dir / "Notes.app"
+    (notes / "Contents" / "Resources" / "zh_CN.lproj").mkdir(parents=True)
+    (notes / "Contents" / "Resources" / "zh_CN.lproj" / "InfoPlist.strings").write_bytes(
+        plistlib.dumps({"CFBundleDisplayName": "备忘录"})
+    )
+
+    chrome = apps_dir / "Google Chrome.app"
+    (chrome / "Contents").mkdir(parents=True)
+    (chrome / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleName": "Google Chrome"})
+    )
+
+    ran_cmds: list[list[str]] = []
+
+    def _fake_open_run(argv: list[str], **_kw: Any) -> Any:
+        ran_cmds.append(list(argv))
+        if argv == ["open", "-a", "小红书"]:
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    with (
+        patch.object(LocalDesktopRuntime, "_macos_app_search_dirs", return_value=(str(apps_dir),)),
+        patch.dict(sys.modules, {"Quartz": SimpleNamespace(), "AppKit": SimpleNamespace()}),
+        patch.object(desktop_mod.subprocess, "run", _fake_open_run),
+    ):
+        assert rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="微信"), "o1").ok is True
+        assert rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="备忘录"), "o2").ok is True
+        assert rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Chrome"), "o3").ok is True
+        rec_miss = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="小红书"), "o4")
+        rec_flag = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="-b com.evil"), "o5")
+
+    assert ran_cmds[:3] == [
+        ["open", str(wechat)],
+        ["open", str(notes)],
+        ["open", str(chrome)],
+    ]
+    assert rec_miss.ok is False
+    assert rec_miss.detail == "app_not_found:try_canonical_name_or_https_url"
+    assert rec_flag.ok is False
+    assert rec_flag.detail == "app_not_found:try_canonical_name_or_https_url"
+    assert (
+        _sanitize_receipt_detail(rec_miss.detail, ok=False, blocked=False, action_kind="open_app")
+        == "app_not_found:try_canonical_name_or_https_url"
+    )
+
+
+@pytest.mark.asyncio
+async def test_macos_chrome_transient_bubble_anchors_main_window_and_blocks_protected_bubble() -> (
+    None
+):
+    """Issue #17: Chrome transient Layer-0 child bubbles anchor to main CGWindowNumber safely."""
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime.base import WindowInfo
+
+    chrome_main = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 300,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "Wikimedia Status",
+        "kCGWindowNumber": 5001,
+        "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 1440.0, "Height": 875.0},
+    }
+    translate_bubble = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 300,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "Translate this page?",
+        "kCGWindowNumber": 5099,
+        "kCGWindowBounds": {"X": 1060.0, "Y": 80.0, "Width": 320.0, "Height": 160.0},
+    }
+    status_strip = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 300,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "",
+        "kCGWindowNumber": 5098,
+        "kCGWindowBounds": {"X": 0.0, "Y": 878.0, "Width": 320.0, "Height": 22.0},
+    }
+    password_bubble = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 300,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "Save password?",
+        "kCGWindowNumber": 5100,
+        "kCGWindowBounds": {"X": 1060.0, "Y": 80.0, "Width": 340.0, "Height": 210.0},
+    }
+    peer_window = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 300,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "Private Banking",
+        "kCGWindowNumber": 5002,
+        "kCGWindowBounds": {"X": 40.0, "Y": 40.0, "Width": 1360.0, "Height": 820.0},
+    }
+    other_app = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 450,
+        "kCGWindowOwnerName": "1Password",
+        "kCGWindowName": "1Password",
+        "kCGWindowNumber": 9001,
+        "kCGWindowBounds": {"X": 500.0, "Y": 200.0, "Width": 300.0, "Height": 180.0},
+    }
+
+    win_list: list[dict[str, Any]] = [chrome_main]
+
+    class _FakeApp:
+        def processIdentifier(self) -> int:
+            return 300
+
+        def localizedName(self) -> str:
+            return "Google Chrome"
+
+        def bundleIdentifier(self) -> str:
+            return "com.google.Chrome"
+
+    class _FakeWS:
+        @classmethod
+        def sharedWorkspace(cls) -> Any:
+            return cls()
+
+        def frontmostApplication(self) -> Any:
+            return _FakeApp()
+
+    fake_appkit = SimpleNamespace(NSWorkspace=_FakeWS)
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(win_list),
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
+        # 1) Untitled link-preview status strip keeps main window_id & unchanged title.
+        win_list[:] = [status_strip, chrome_main]
+        w_strip = rt.foreground_window()
+        assert w_strip.readable is True
+        assert w_strip.window_id == "cgwin:300:5001"
+        assert w_strip.title == "Wikimedia Status"
+        assert w_strip.bounds == (0, 25, 1440, 875)
+
+        # 2) Titled "Translate this page?" bubble keeps main window_id and surfaces bubble title,
+        #    so controller treats it as same-window title update (re-observe) instead of hard abort.
+        win_list[:] = [translate_bubble, chrome_main]
+        w_trans = rt.foreground_window()
+        assert w_trans.readable is True
+        assert w_trans.window_id == "cgwin:300:5001"
+        assert w_trans.title == "Wikimedia Status | Translate this page?"
+        assert w_trans.bounds == (0, 25, 1440, 875)
+
+        # 3) Protected child bubble ("Save password?") MUST surface "password" and trigger block!
+        win_list[:] = [password_bubble, chrome_main]
+        w_pwd = rt.foreground_window()
+        assert w_pwd.window_id == "cgwin:300:5001"
+        assert "password" in w_pwd.title.lower()
+        guard = SafetyGuard(SafetySettings(mode="autonomous"))
+        assert MySkyController._window_is_protected(guard, w_pwd) is not None
+
+        # 4) Distinct peer full-size Chrome window MUST keep its own distinct window_id!
+        win_list[:] = [peer_window, chrome_main]
+        w_peer = rt.foreground_window()
+        assert w_peer.window_id == "cgwin:300:5002"
+        assert w_peer.title == "Private Banking"
+
+        # 5) Another app's Layer-0 window above Chrome MUST NEVER be skipped!
+        win_list[:] = [other_app, chrome_main]
+        w_other = rt.foreground_window()
+        assert w_other.readable is False
+        assert w_other.owner_name == "1Password"
+
+    # 6) Controller E2E: Chrome translate bubble popping up during VLM inference triggers
+    #    safe re-observation and completes instead of hard-aborting as foreground switch.
+    fg_seq = [
+        WindowInfo(
+            title="Wikimedia Status",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:300:5001",
+            readable=True,
+        ),
+        WindowInfo(
+            title="Wikimedia Status",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:300:5001",
+            readable=True,
+        ),
+        # Live check after VLM inference sees translate bubble anchored to same cgwin:300:5001.
+        WindowInfo(
+            title="Wikimedia Status | Translate this page?",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:300:5001",
+            readable=True,
+        ),
+    ]
+    steady_fg = WindowInfo(
+        title="Wikimedia Status | Translate this page?",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:300:5001",
+        readable=True,
+    )
+
+    class _ReobsChromeRt(VirtualDesktopRuntime):
+        def foreground_window(self) -> WindowInfo:
+            return fg_seq.pop(0) if fg_seq else steady_fg
+
+    rt_e2e = _ReobsChromeRt()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    planner = ScriptedPlanner(
+        [
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"),
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"),
+            DesktopAction(kind=ActionKind.DONE, reason="clicked after reobserve"),
+        ]
+    )
+    srv, task, port = await _run_with_server(create_gateway_app(cfg, planner=planner))
+    try:
+        ctrl = MySkyController(rt_e2e, cfg)
+        res = await asyncio.wait_for(
+            ctrl.run_goal("click link", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+            timeout=10.0,
+        )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert res.completed is True
+    assert rt_e2e.buttons[0].clicked_count == 1
+
+
+@pytest.mark.asyncio
+async def test_targetless_scroll_fails_closed_when_window_outside_target_display() -> None:
+    """Issue #13 (P1-B): known disjoint foreground window must fail closed instead of scrolling another app."""
+    import sys
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    # 1) Pure geometry helper distinguishes unknown bounds (screen center) from disjoint bounds (None).
+    compute = LocalDesktopRuntime._compute_fallback_scroll_target
+    assert compute((0, 0, 1280, 720), None) == (640, 360)
+    assert compute((0, 0, 1280, 720), (100, 40, 800, 600)) == (500, 340)
+    assert compute((0, 0, 1280, 720), (1000, 40, 600, 600)) == (1140, 340)
+    assert compute((0, 0, 1280, 720), (1400, 40, 880, 600)) is None
+    assert compute((1280, 0, 1280, 720), (80, 40, 880, 600)) is None
+    assert (
+        MySkyController._wire_rejection_code(
+            "blocked: foreground window outside target display", blocked=True, denied=False
+        )
+        == "blocked:bounds_failed"
+    )
+
+    # 2) macOS E2E: active window on right display while capturing left display emits ZERO move/scroll.
+    mac_events: list[str] = []
+    screen = VirtualDesktopRuntime()
+
+    class _FakeQuartz:
+        kCGEventMouseMoved = 5
+        kCGMouseButtonLeft = 0
+        kCGHIDEventTap = 0
+        kCGScrollEventUnitLine = 1
+
+        @staticmethod
+        def CGEventCreateMouseEvent(*_a: Any) -> str:
+            mac_events.append("move")
+            return "move"
+
+        @staticmethod
+        def CGWarpMouseCursorPosition(*_a: Any) -> int:
+            mac_events.append("warp")
+            return 0
+
+        @staticmethod
+        def CGAssociateMouseAndMouseCursorPosition(*_a: Any) -> int:
+            return 0
+
+        @staticmethod
+        def CGEventCreateScrollWheelEvent(*_a: Any) -> str:
+            mac_events.append("scroll")
+            return "scroll"
+
+        @staticmethod
+        def CGEventPost(*_a: Any) -> None:
+            mac_events.append("post")
+
+    class _MacDisjointRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Browser",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:200:501",
+                readable=True,
+                bounds=(1400, 40, 880, 600),
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (1840, 340)
+
+    rt_mac = _MacDisjointRt()
+    rt_mac.system = "darwin"
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    srv, task, port = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [DesktopAction(kind=ActionKind.SCROLL, delta_y=-3), DesktopAction(ActionKind.DONE)]
+            ),
+        )
+    )
+    try:
+        with patch.dict(sys.modules, {"Quartz": _FakeQuartz}):
+            ctrl = MySkyController(rt_mac, cfg)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("scroll down", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is False
+    assert summary.reason == "blocked: foreground window outside target display"
+    assert mac_events == []
+
+    # 3) Linux X11 E2E (both directions: right Browser on left screen, left Writer on right screen).
+    async def _check_x11_disjoint(
+        disp_bounds: tuple[int, int, int, int],
+        win_geom: str,
+        win_title: str,
+    ) -> None:
+        x11_input_cmds: list[list[str]] = []
+
+        def _fake_x11_run(argv: list[str], **_kw: Any) -> Any:
+            if argv[:2] == ["xdotool", "getwindowgeometry"]:
+                return SimpleNamespace(returncode=0, stdout=win_geom)
+            if argv[:2] == ["xdotool", "getmouselocation"]:
+                return SimpleNamespace(returncode=0, stdout="X=100\nY=100\n")
+            x11_input_cmds.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        class _X11DisjointRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return disp_bounds
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(
+                    title=win_title, app_name=win_title, window_id="x11:77", readable=True
+                )
+
+        rt_x = _X11DisjointRt()
+        rt_x.system = "linux"
+        srv_x, task_x, port_x = await _run_with_server(
+            create_gateway_app(
+                cfg,
+                planner=ScriptedPlanner(
+                    [
+                        DesktopAction(kind=ActionKind.SCROLL, delta_y=-3),
+                        DesktopAction(ActionKind.DONE),
+                    ]
+                ),
+            )
+        )
+        try:
+            with (
+                patch.object(
+                    desktop_mod,
+                    "subprocess",
+                    SimpleNamespace(run=_fake_x11_run, PIPE=-1, DEVNULL=-3),
+                ),
+                patch.object(desktop_mod.shutil, "which", lambda _n: "/usr/bin/xdotool"),
+            ):
+                ctrl_x = MySkyController(rt_x, cfg)
+                summary_x = await asyncio.wait_for(
+                    ctrl_x.run_goal(
+                        "scroll down", gateway_url=f"ws://127.0.0.1:{port_x}/ws/session"
+                    ),
+                    timeout=10.0,
+                )
+        finally:
+            srv_x.should_exit = True
+            await task_x
+
+        assert summary_x.completed is False
+        assert summary_x.reason == "blocked: foreground window outside target display"
+        assert x11_input_cmds == []
+
+    for disp_bounds, win_geom, win_title in [
+        ((0, 0, 1280, 720), "X=1400\nY=40\nWIDTH=880\nHEIGHT=600\n", "Browser"),
+        ((1280, 0, 1280, 720), "X=120\nY=40\nWIDTH=880\nHEIGHT=600\n", "Writer"),
+    ]:
+        await _check_x11_disjoint(disp_bounds, win_geom, win_title)
+
+
+@pytest.mark.asyncio
+async def test_x11_scroll_skips_redundant_mousemove_and_keeps_recheck() -> None:
+    """Issue #13 (P1-C): skip xdotool mousemove --sync when pointer is already at target, keeping recheck."""
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    screen = VirtualDesktopRuntime()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+
+    # 1) Consecutive targetless scrolls (down, down, up): only step 1 runs mousemove; steps 2-3 skip it.
+    cursor = [100, 100]
+    cmds: list[list[str]] = []
+    frame_idx = [0]
+
+    class _X11ScrollRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            frame_idx[0] += 1
+            img = screen.capture_image().copy()
+            img.putpixel((frame_idx[0] * 12, 12), (0, 255, 0))
+            return img
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Browser", app_name="Browser", window_id="x11:88", readable=True
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (cursor[0], cursor[1])
+
+    def _fake_run(argv: list[str], **_kw: Any) -> Any:
+        cmds.append(list(argv))
+        if argv[:2] == ["xdotool", "getwindowgeometry"]:
+            return SimpleNamespace(returncode=0, stdout="X=80\nY=50\nWIDTH=800\nHEIGHT=600\n")
+        if argv[:2] == ["xdotool", "mousemove"]:
+            cursor[0], cursor[1] = int(argv[-2]), int(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="")
+
+    rt = _X11ScrollRt()
+    rt.system = "linux"
+    srv, task, port = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.SCROLL, delta_y=-2),
+                    DesktopAction(kind=ActionKind.SCROLL, delta_y=-2),
+                    DesktopAction(kind=ActionKind.SCROLL, delta_y=2),
+                    DesktopAction(kind=ActionKind.DONE, reason="done_scrolls"),
+                ]
+            ),
+        )
+    )
+    try:
+        with (
+            patch.object(
+                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+            ),
+            patch.object(desktop_mod.shutil, "which", lambda _n: "/usr/bin/xdotool"),
+        ):
+            ctrl = MySkyController(rt, cfg)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("page down and up", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is True
+    assert summary.reason == "done_scrolls"
+    move_cmds = [c for c in cmds if c[:2] == ["xdotool", "mousemove"]]
+    click_cmds = [c for c in cmds if c[:2] == ["xdotool", "click"]]
+    assert move_cmds == [["xdotool", "mousemove", "--sync", "480", "350"]]
+    assert click_cmds == [
+        ["xdotool", "click", "--repeat", "2", "5"],
+        ["xdotool", "click", "--repeat", "2", "5"],
+        ["xdotool", "click", "--repeat", "2", "4"],
+    ]
+
+    # 2) Starting already at window center (480, 350): zero mousemove calls, wheel still fires.
+    cmds.clear()
+    cursor[:] = [480, 350]
+    srv2, task2, port2 = await _run_with_server(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.SCROLL, delta_y=-3),
+                    DesktopAction(kind=ActionKind.DONE, reason="already_centered"),
+                ]
+            ),
+        )
+    )
+    try:
+        with (
+            patch.object(
+                desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+            ),
+            patch.object(desktop_mod.shutil, "which", lambda _n: "/usr/bin/xdotool"),
+        ):
+            ctrl2 = MySkyController(rt, cfg)
+            summary2 = await asyncio.wait_for(
+                ctrl2.run_goal("scroll centered", gateway_url=f"ws://127.0.0.1:{port2}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv2.should_exit = True
+        await task2
+
+    assert summary2.completed is True
+    assert [c for c in cmds if c[:2] == ["xdotool", "mousemove"]] == []
+    assert [c for c in cmds if c[:2] == ["xdotool", "click"]] == [
+        ["xdotool", "click", "--repeat", "3", "5"]
+    ]
+
+    # 3) Even when mousemove is skipped, _recheck_before_input still blocks cancel / focus / takeover.
+    async def _check_skip_move_recheck(mode: str) -> None:
+        mode_cmds: list[list[str]] = []
+        mode_cursor = [480, 350]
+        mode_protected = False
+        recheck_triggered = False
+
+        class _SkipMoveRecheckRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(
+                    title="1Password" if mode_protected else "Browser",
+                    app_name="1Password" if mode_protected else "Browser",
+                    window_id="x11:88",
+                    readable=True,
+                )
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (mode_cursor[0], mode_cursor[1])
+
+            def _recheck_before_input(
+                self, expected_pointer: tuple[int, int] | None = None
+            ) -> None:
+                nonlocal mode_protected, recheck_triggered
+                assert expected_pointer == (480, 350)
+                recheck_triggered = True
+                if mode == "cancel":
+                    ctrl_m.cancel()
+                elif mode == "focus":
+                    mode_protected = True
+                elif mode == "manual":
+                    mode_cursor[:] = [20, 20]
+                super()._recheck_before_input(expected_pointer)
+
+        def _fake_mode_run(argv: list[str], **_kw: Any) -> Any:
+            mode_cmds.append(list(argv))
+            if argv[:2] == ["xdotool", "getwindowgeometry"]:
+                return SimpleNamespace(returncode=0, stdout="X=80\nY=50\nWIDTH=800\nHEIGHT=600\n")
+            return SimpleNamespace(returncode=0, stdout="")
+
+        rt_m = _SkipMoveRecheckRt()
+        rt_m.system = "linux"
+        ctrl_m = MySkyController(rt_m, cfg)
+        srv_m, task_m, port_m = await _run_with_server(
+            create_gateway_app(
+                cfg,
+                planner=ScriptedPlanner(
+                    [
+                        DesktopAction(kind=ActionKind.SCROLL, delta_y=-2),
+                        DesktopAction(ActionKind.DONE),
+                    ]
+                ),
+            )
+        )
+        try:
+            with (
+                patch.object(
+                    desktop_mod,
+                    "subprocess",
+                    SimpleNamespace(run=_fake_mode_run, PIPE=-1, DEVNULL=-3),
+                ),
+                patch.object(desktop_mod.shutil, "which", lambda _n: "/usr/bin/xdotool"),
+            ):
+                summary_m = await asyncio.wait_for(
+                    ctrl_m.run_goal(
+                        f"scroll-{mode}", gateway_url=f"ws://127.0.0.1:{port_m}/ws/session"
+                    ),
+                    timeout=10.0,
+                )
+        finally:
+            srv_m.should_exit = True
+            await task_m
+
+        assert recheck_triggered is True, mode
+        assert summary_m.completed is False, mode
+        assert [c for c in mode_cmds if c[:2] == ["xdotool", "mousemove"]] == [], mode
+        assert [c for c in mode_cmds if c[:2] == ["xdotool", "click"]] == [], mode
+
+    for mode in ("cancel", "focus", "manual"):
+        await _check_skip_move_recheck(mode)
+
+
+@pytest.mark.asyncio
+async def test_macos_same_pid_independent_small_window_switch_blocks_pre_and_post_approval() -> (
+    None
+):
+    """Issue #17 (P1-A): independent same-PID small windows never collapse into the back window."""
+    import sys
+    from types import SimpleNamespace
+
+    def _cg_win(
+        wid: int,
+        title: str | None,
+        bounds: tuple[int, int, int, int],
+        *,
+        pid: int = 340,
+        owner: str = "Google Chrome",
+    ) -> dict[str, Any]:
+        x, y, w, h = bounds
+        return {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowNumber": wid,
+            "kCGWindowBounds": {
+                "X": float(x),
+                "Y": float(y),
+                "Width": float(w),
+                "Height": float(h),
+            },
+        }
+
+    class _FakeApp:
+        def processIdentifier(self) -> int:
+            return 340
+
+        def localizedName(self) -> str:
+            return "Google Chrome"
+
+        def bundleIdentifier(self) -> str:
+            return "com.google.Chrome"
+
+    class _FakeWS:
+        @classmethod
+        def sharedWorkspace(cls) -> Any:
+            return cls()
+
+        def frontmostApplication(self) -> Any:
+            return _FakeApp()
+
+    screen = VirtualDesktopRuntime()
+    cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+        (
+            "same_title_new_tab",
+            _cg_win(701, "新建标签页", (0, 0, 1440, 900)),
+            _cg_win(702, "新建标签页", (240, 110, 850, 560)),
+        ),
+        (
+            "same_title_sheet",
+            _cg_win(701, "项目表", (0, 0, 1280, 720)),
+            _cg_win(702, "项目表", (200, 100, 740, 450)),
+        ),
+        (
+            "untitled_empty",
+            _cg_win(701, "", (0, 0, 1440, 900)),
+            _cg_win(702, "", (240, 110, 850, 560)),
+        ),
+        (
+            "untitled_none",
+            _cg_win(701, None, (0, 0, 1280, 720)),
+            _cg_win(702, None, (220, 100, 680, 470)),
+        ),
+    ]
+
+    class _MacSwapRt(LocalDesktopRuntime):
+        def __init__(self, sink: list[DesktopAction]) -> None:
+            super().__init__()
+            self.system = "darwin"
+            self._sink = sink
+
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (400, 300)
+
+        def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
+            _ = action
+            return None
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            self._sink.append(action)
+            return ExecutionReceipt(action_id=action_id, ok=True, detail="ok")
+
+    class _SwitchDuringPlan(VisionPlanner):
+        model_name = "switch-during-plan"
+
+        def __init__(
+            self, target_list: list[dict[str, Any]], next_rows: list[dict[str, Any]]
+        ) -> None:
+            self._target_list = target_list
+            self._next_rows = next_rows
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            _ = ctx
+            self._target_list[:] = list(self._next_rows)
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                latency_ms=5.0,
+                model=self.model_name,
+                raw_text="{}",
+            )
+
+    for label, win_big, win_small in cases:
+        for direction, before_rows, after_rows in (
+            ("big_to_small", [win_big, win_small], [win_small, win_big]),
+            ("small_to_big", [win_small, win_big], [win_big, win_small]),
+        ):
+            # 1) Switch during confirmation (post-approval check must block with zero inputs).
+            win_list = list(before_rows)
+            dispatched: list[DesktopAction] = []
+            fake_appkit = SimpleNamespace(NSWorkspace=_FakeWS)
+            fake_quartz = SimpleNamespace(
+                kCGWindowListOptionOnScreenOnly=1,
+                kCGWindowListExcludeDesktopElements=16,
+                kCGNullWindowID=0,
+                CGWindowListCopyWindowInfo=lambda _o, _n, wl=win_list: list(wl),
+            )
+
+            confirm_called = [0]
+
+            def _confirm_and_switch(
+                _action: DesktopAction,
+                _reason: str,
+                *,
+                wl: list[dict[str, Any]] = win_list,
+                nxt: list[dict[str, Any]] = after_rows,
+                cc: list[int] = confirm_called,
+            ) -> bool:
+                cc[0] += 1
+                wl[:] = list(nxt)
+                return True
+
+            rt = _MacSwapRt(dispatched)
+            cfg = AppSettings()  # default supervised mode
+            planner = ScriptedPlanner(
+                [
+                    DesktopAction(
+                        kind=ActionKind.TYPE_TEXT,
+                        text="测试",
+                        replace=True,
+                        risk="destructive",
+                    )
+                ]
+            )
+            srv, task, port = await _run_with_server(create_gateway_app(cfg, planner=planner))
+            try:
+                with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
+                    ctrl = MySkyController(rt, cfg, confirm_callback=_confirm_and_switch)
+                    summary = await asyncio.wait_for(
+                        ctrl.run_goal("替换文字", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                        timeout=10.0,
+                    )
+            finally:
+                srv.should_exit = True
+                await task
+
+            assert confirm_called[0] == 1, f"{label}/{direction} confirm callback must run"
+            assert summary.completed is False, f"{label}/{direction} confirm swap must block"
+            assert "foreground window changed during pre-dispatch check" in summary.reason
+            assert dispatched == [], f"{label}/{direction} dispatched inputs after confirm swap"
+
+            # 2) Switch during VLM planning (pre-approval check must block with zero inputs).
+            plan_win_list = list(before_rows)
+            plan_dispatched: list[DesktopAction] = []
+            plan_quartz = SimpleNamespace(
+                kCGWindowListOptionOnScreenOnly=1,
+                kCGWindowListExcludeDesktopElements=16,
+                kCGNullWindowID=0,
+                CGWindowListCopyWindowInfo=lambda _o, _n, wl=plan_win_list: list(wl),
+            )
+
+            rt_plan = _MacSwapRt(plan_dispatched)
+            srv2, task2, port2 = await _run_with_server(
+                create_gateway_app(cfg, planner=_SwitchDuringPlan(plan_win_list, after_rows))
+            )
+            try:
+                with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": plan_quartz}):
+                    ctrl2 = MySkyController(rt_plan, cfg, confirm_callback=lambda _a, _r: True)
+                    summary2 = await asyncio.wait_for(
+                        ctrl2.run_goal(
+                            "点击按钮", gateway_url=f"ws://127.0.0.1:{port2}/ws/session"
+                        ),
+                        timeout=10.0,
+                    )
+            finally:
+                srv2.should_exit = True
+                await task2
+
+            assert summary2.completed is False, f"{label}/{direction} planning swap must block"
+            assert "foreground window changed since screenshot capture" in summary2.reason
+            assert plan_dispatched == [], f"{label}/{direction} dispatched inputs after plan swap"
+
+    # 3) Stable non-switching smaller independent window completes supervised replace normally.
+    stable_big = _cg_win(701, "新建标签页", (0, 0, 1440, 900))
+    stable_small = _cg_win(702, "新建标签页", (240, 110, 850, 560))
+    stable_list = [stable_small, stable_big]
+    stable_dispatched: list[DesktopAction] = []
+    fake_appkit = SimpleNamespace(NSWorkspace=_FakeWS)
+    stable_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(stable_list),
+    )
+
+    rt_stable = _MacSwapRt(stable_dispatched)
+    cfg_sup = AppSettings()
+    stable_confirms = [0]
+
+    def _approve_stable(_action: DesktopAction, _reason: str) -> bool:
+        stable_confirms[0] += 1
+        return True
+
+    planner_stable = ScriptedPlanner(
+        [
+            DesktopAction(
+                kind=ActionKind.TYPE_TEXT,
+                text="测试",
+                replace=True,
+                risk="destructive",
+            ),
+            DesktopAction(kind=ActionKind.DONE, reason="replaced"),
+        ]
+    )
+    srv3, task3, port3 = await _run_with_server(create_gateway_app(cfg_sup, planner=planner_stable))
+    try:
+        with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": stable_quartz}):
+            fg_small = rt_stable.foreground_window()
+            assert fg_small.window_id == "cgwin:340:702"
+            assert fg_small.bounds == (240, 110, 850, 560)
+            ctrl3 = MySkyController(rt_stable, cfg_sup, confirm_callback=_approve_stable)
+            summary3 = await asyncio.wait_for(
+                ctrl3.run_goal("替换文字", gateway_url=f"ws://127.0.0.1:{port3}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv3.should_exit = True
+        await task3
+
+    assert stable_confirms[0] == 1
+    assert summary3.completed is True
+    assert [a.kind for a in stable_dispatched] == [ActionKind.TYPE_TEXT, ActionKind.DONE]
+    assert stable_dispatched[0].text == "测试"
+
+    # 4) Translate bubble appearing during approval invalidates old approval & re-observes safely.
+    main_doc = _cg_win(701, "Wikimedia Status", (0, 25, 1440, 875))
+    trans_pop = _cg_win(799, "Translate this page?", (1060, 80, 320, 160))
+    bubble_list = [main_doc]
+    bubble_dispatched: list[DesktopAction] = []
+    confirm_calls = [0]
+    bubble_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(bubble_list),
+    )
+
+    def _confirm_popup(_action: DesktopAction, _reason: str) -> bool:
+        confirm_calls[0] += 1
+        if confirm_calls[0] == 1:
+            bubble_list[:] = [trans_pop, main_doc]
+            return True
+        return False
+
+    rt_bub = _MacSwapRt(bubble_dispatched)
+    planner_bub = ScriptedPlanner(
+        [
+            DesktopAction(
+                kind=ActionKind.TYPE_TEXT,
+                text="first",
+                replace=True,
+                risk="destructive",
+            ),
+            DesktopAction(
+                kind=ActionKind.TYPE_TEXT,
+                text="second",
+                replace=True,
+                risk="destructive",
+            ),
+        ]
+    )
+    srv4, task4, port4 = await _run_with_server(create_gateway_app(cfg_sup, planner=planner_bub))
+    try:
+        with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": bubble_quartz}):
+            ctrl4 = MySkyController(rt_bub, cfg_sup, confirm_callback=_confirm_popup)
+            summary4 = await asyncio.wait_for(
+                ctrl4.run_goal("替换文字", gateway_url=f"ws://127.0.0.1:{port4}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv4.should_exit = True
+        await task4
+
+    assert confirm_calls[0] == 2
+    assert bubble_dispatched == []
+    assert summary4.completed is False
+
+
+@pytest.mark.asyncio
+async def test_macos_smaller_foreground_window_scroll_bounds_and_transient_bubble_invariants() -> (
+    None
+):
+    """Issue #17 (P1-A): smaller foreground windows keep own bounds; real bubbles keep invariants."""
+    import sys
+    from types import SimpleNamespace
+
+    def _cg_win(
+        wid: int,
+        title: str | None,
+        bounds: tuple[int, int, int, int],
+        *,
+        pid: int = 300,
+        owner: str = "Google Chrome",
+    ) -> dict[str, Any]:
+        x, y, w, h = bounds
+        return {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowNumber": wid,
+            "kCGWindowBounds": {
+                "X": float(x),
+                "Y": float(y),
+                "Width": float(w),
+                "Height": float(h),
+            },
+        }
+
+    class _FakeApp:
+        def processIdentifier(self) -> int:
+            return 300
+
+        def localizedName(self) -> str:
+            return "Google Chrome"
+
+        def bundleIdentifier(self) -> str:
+            return "com.google.Chrome"
+
+    class _FakeWS:
+        @classmethod
+        def sharedWorkspace(cls) -> Any:
+            return cls()
+
+        def frontmostApplication(self) -> Any:
+            return _FakeApp()
+
+    win_list: list[dict[str, Any]] = []
+    fake_appkit = SimpleNamespace(NSWorkspace=_FakeWS)
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(win_list),
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    scroll_action = DesktopAction(kind=ActionKind.SCROLL, delta_y=-3)
+
+    # 1) Smaller independent foreground windows over fullscreen same-PID windows keep own id/bounds.
+    scroll_cases = [
+        (
+            (0, 0, 1280, 720),
+            _cg_win(801, "用户手册", (10, 40, 520, 540)),
+            _cg_win(800, "新闻主页", (0, 0, 1280, 720)),
+            (270, 310),
+        ),
+        (
+            (0, 0, 1280, 720),
+            _cg_win(802, "侧边文档", (750, 110, 510, 525)),
+            _cg_win(800, "新闻主页", (0, 0, 1280, 720)),
+            (1005, 372),
+        ),
+        (
+            (0, 0, 1920, 1080),
+            _cg_win(803, "阅读窗口", (40, 80, 820, 650)),
+            _cg_win(800, "新闻主页", (0, 0, 1920, 1080)),
+            (450, 405),
+        ),
+        (
+            (0, 0, 1920, 1080),
+            _cg_win(804, "工作区", (100, 120, 950, 540)),
+            _cg_win(800, "新闻主页", (0, 0, 1920, 1080)),
+            (575, 390),
+        ),
+    ]
+    with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": fake_quartz}):
+        for screen_b, front_win, back_win, expected_pt in scroll_cases:
+            win_list[:] = [front_win, back_win]
+            fg = rt.foreground_window()
+            exp_wid = f"cgwin:300:{front_win['kCGWindowNumber']}"
+            fb = front_win["kCGWindowBounds"]
+            exp_bounds = (int(fb["X"]), int(fb["Y"]), int(fb["Width"]), int(fb["Height"]))
+            assert fg.readable is True
+            assert fg.window_id == exp_wid
+            assert fg.title == front_win["kCGWindowName"]
+            assert fg.bounds == exp_bounds
+            with rt.pin_screen_bounds(screen_b), rt.pin_action_prep({"_expected_window": fg}):
+                prep = rt.prepare_action(scroll_action)
+            assert prep == {"scroll_target_px": expected_pt}
+
+        # 2) Positive controls: small translate bubbles (320x160 & 220x108), bottom status strip
+        #    (ch <= 36), and two-layer [strip, translate, main] anchor to main and keep titles.
+        main_1280 = _cg_win(900, "Wikimedia Status", (0, 0, 1280, 720))
+        trans_small = _cg_win(901, "Translate this page?", (980, 80, 220, 108))
+        trans_med = _cg_win(902, "Translate this page?", (920, 80, 320, 160))
+        strip_36 = _cg_win(903, "", (0, 684, 400, 36))
+        save_pwd = _cg_win(904, "Save password?", (910, 80, 330, 182))
+        other_pid = _cg_win(950, "Other App", (300, 150, 600, 400), pid=450, owner="Notes")
+
+        for bubble in (trans_small, trans_med):
+            win_list[:] = [bubble, main_1280]
+            fg_t = rt.foreground_window()
+            assert fg_t.window_id == "cgwin:300:900"
+            assert fg_t.title == "Wikimedia Status | Translate this page?"
+            assert fg_t.bounds == (0, 0, 1280, 720)
+
+        win_list[:] = [strip_36, main_1280]
+        fg_s = rt.foreground_window()
+        assert fg_s.window_id == "cgwin:300:900"
+        assert fg_s.title == "Wikimedia Status"
+        assert fg_s.bounds == (0, 0, 1280, 720)
+
+        win_list[:] = [strip_36, trans_small, main_1280]
+        fg_stack = rt.foreground_window()
+        assert fg_stack.window_id == "cgwin:300:900"
+        assert fg_stack.title == "Wikimedia Status | Translate this page?"
+        assert fg_stack.bounds == (0, 0, 1280, 720)
+
+        # 3) Protected bubble ("Save password?", 330x182) alone and stacked triggers hard block.
+        guard = SafetyGuard(SafetySettings(mode="autonomous"))
+        for rows in ([save_pwd, main_1280], [strip_36, save_pwd, main_1280]):
+            win_list[:] = rows
+            fg_p = rt.foreground_window()
+            assert fg_p.window_id == "cgwin:300:900"
+            assert fg_p.title == "Wikimedia Status | Save password?"
+            assert MySkyController._window_is_protected(guard, fg_p) is not None
+
+        # 4) Cross-PID occlusion [translate, other_pid, main] NEVER crosses PID boundary.
+        win_list[:] = [trans_small, other_pid, main_1280]
+        fg_xpid = rt.foreground_window()
+        assert fg_xpid.window_id == "cgwin:300:901"
+        assert fg_xpid.title == "Translate this page?"
+        assert fg_xpid.bounds == (980, 80, 220, 108)
+
+    # 5) Controller E2E: targetless scroll lands inside smaller foreground window (270, 310).
+    cursor_px = [1200, 680]
+    events: list[tuple[str, Any]] = []
+    screen = VirtualDesktopRuntime()
+    front_manual = _cg_win(801, "用户手册", (10, 40, 520, 540))
+    back_news = _cg_win(800, "新闻主页", (0, 0, 1280, 720))
+
+    class _FakeQuartzScroll:
+        kCGWindowListOptionOnScreenOnly = 1
+        kCGWindowListExcludeDesktopElements = 16
+        kCGNullWindowID = 0
+        kCGEventMouseMoved = 5
+        kCGMouseButtonLeft = 0
+        kCGHIDEventTap = 0
+        kCGScrollEventUnitLine = 1
+
+        @staticmethod
+        def CGWindowListCopyWindowInfo(_o: int, _n: int) -> list[dict[str, Any]]:
+            return [front_manual, back_news]
+
+        @staticmethod
+        def CGEventCreateMouseEvent(_src: Any, ev_type: int, pt: tuple[float, float], _btn: int):
+            return ("move", ev_type, pt)
+
+        @staticmethod
+        def CGWarpMouseCursorPosition(pt: tuple[float, float]) -> int:
+            cursor_px[0], cursor_px[1] = round(pt[0]), round(pt[1])
+            events.append(("warp", (cursor_px[0], cursor_px[1])))
+            return 0
+
+        @staticmethod
+        def CGAssociateMouseAndMouseCursorPosition(_connected: bool) -> int:
+            return 0
+
+        @staticmethod
+        def CGEventCreateScrollWheelEvent(_src: Any, _unit: int, _cnt: int, dy: int, dx: int):
+            return ("scroll", dx, dy, tuple(cursor_px))
+
+        @staticmethod
+        def CGEventPost(_tap: int, ev: Any) -> None:
+            events.append(("post", ev))
+
+    class _MacSmallScrollRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            return screen.capture_image()
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1280, 720)
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (cursor_px[0], cursor_px[1])
+
+    rt_scroll = _MacSmallScrollRt()
+    rt_scroll.system = "darwin"
+    cfg_auto = AppSettings(safety=SafetySettings(mode="autonomous"))
+    planner_scroll = ScriptedPlanner(
+        [
+            DesktopAction(kind=ActionKind.SCROLL, delta_y=-3),
+            DesktopAction(kind=ActionKind.DONE, reason="scrolled small window"),
+        ]
+    )
+    srv, task, port = await _run_with_server(create_gateway_app(cfg_auto, planner=planner_scroll))
+    try:
+        with patch.dict(sys.modules, {"AppKit": fake_appkit, "Quartz": _FakeQuartzScroll}):
+            ctrl = MySkyController(rt_scroll, cfg_auto)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("向下滚动", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is True
+    scroll_posts = [ev for tag, ev in events if tag == "post" and ev[0] == "scroll"]
+    assert scroll_posts == [("scroll", 0, -3, (270, 310))]

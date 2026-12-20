@@ -8,7 +8,7 @@ import io
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from PIL import Image
@@ -63,6 +63,7 @@ class WindowInfo:
     readable: bool = True
     owner_name: str = ""
     handoff_target_id: str = ""
+    bounds: tuple[int, int, int, int] | None = field(default=None, compare=False)
 
 
 def compute_frame_digest(image: Image.Image) -> str:
@@ -144,9 +145,10 @@ class DesktopRuntime(ABC):
 
     def resolve_action_bounds(self, action: DesktopAction) -> tuple[int, int, int, int] | None:
         """Query `screen_bounds()` once if `action` uses screen coordinates, else return None."""
-        needs_bounds = _pointer_coord(action) is not None or (
-            action.kind is ActionKind.DRAG and action.target is not None
-        )
+        needs_bounds = _pointer_coord(action) is not None or action.kind in {
+            ActionKind.DRAG,
+            ActionKind.SCROLL,
+        }
         if not needs_bounds:
             return None
         ox, oy, width, height = self.screen_bounds()
@@ -228,6 +230,16 @@ class DesktopRuntime(ABC):
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
         coord = _pointer_coord(action)
         if coord is None:
+            if action.kind is ActionKind.SCROLL:
+                prep = self._get_pinned_prep()
+                scroll_pt = prep.get("scroll_target_px") if prep is not None else None
+                if (
+                    isinstance(scroll_pt, tuple)
+                    and len(scroll_pt) == 2
+                    and isinstance(scroll_pt[0], int)
+                    and isinstance(scroll_pt[1], int)
+                ):
+                    return scroll_pt
             return None
         ox, oy, width, height = self._effective_screen_bounds()
         rx, ry = coord.to_device_px(width, height)

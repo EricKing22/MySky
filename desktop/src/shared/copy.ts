@@ -158,6 +158,9 @@ export function humanizeNoticeText(raw: string): string {
   if (/^blocked:\s*foreground window changed\b/i.test(text)) {
     return "检测到前台窗口已切换，已暂停本次操作。";
   }
+  if (/^blocked:\s*foreground window outside target display\b/i.test(text)) {
+    return "当前前台窗口不在目标屏幕内，已暂停本次操作。";
+  }
   const ptrMoveMatch = text.match(/^blocked:\s*pointer moved\s+(\d+)\s*px\b/i);
   if (ptrMoveMatch) {
     return `检测到鼠标移动（${ptrMoveMatch[1]}px），已自动暂停并交还控制权。`;

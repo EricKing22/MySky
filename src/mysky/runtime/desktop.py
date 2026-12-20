@@ -6,8 +6,10 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -52,6 +54,27 @@ _MAIN_THREAD_LOOP_REF: weakref.ReferenceType[asyncio.AbstractEventLoop] | None =
 _LSAPPINFO_PATH = "/usr/bin/lsappinfo"
 _LSAPPINFO_PID_RE = re.compile(r'(?:"pid"|\bpid)\s*=\s*(\d+)')
 _LSAPPINFO_NAME_RE = re.compile(r'"(?:LSDisplayName|CFBundleName|name)"\s*=\s*"((?:[^"\\]|\\.)*)"')
+_LSAPPINFO_HEADER_NAME_RE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s+ASN:', re.MULTILINE)
+_STRINGS_BUNDLE_NAME_RE = re.compile(r'"?CFBundle(?:Display)?Name"?\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
+_APP_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
+_MACOS_APP_SEARCH_DIRS: tuple[str, ...] = (
+    "/Applications",
+    "/System/Applications",
+    "/System/Applications/Utilities",
+)
+_MACOS_LOCALIZED_LPROJS: tuple[str, ...] = (
+    "zh-Hans",
+    "zh_CN",
+    "zh-Hant",
+    "zh_TW",
+    "Base",
+    "en",
+)
+_APP_NOT_FOUND_DETAIL = "app_not_found:try_canonical_name_or_https_url"
+
+
+class _OpenAppNotFoundError(RuntimeError):
+    """Raised when a macOS application target cannot be resolved or launched."""
 
 
 def register_macos_main_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
@@ -157,7 +180,8 @@ def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
         )
         if proc_name.returncode != 0:
             return None
-        m_name = _LSAPPINFO_NAME_RE.search(proc_name.stdout or "")
+        name_out = proc_name.stdout or ""
+        m_name = _LSAPPINFO_NAME_RE.search(name_out) or _LSAPPINFO_HEADER_NAME_RE.search(name_out)
         if not m_name:
             return None
         raw_name = m_name.group(1)
@@ -173,32 +197,206 @@ def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
         return None
 
 
+def _is_macos_finder_app(app_name: str, bundle_id: str = "") -> bool:
+    if bundle_id:
+        return bundle_id.strip().lower() == "com.apple.finder"
+    return app_name.strip().lower() in {"finder", "访达"}
+
+
+def _parse_cg_window_bounds(raw_bounds: Any) -> tuple[int, int, int, int] | None:
+    """Parse a Quartz `kCGWindowBounds` dict into `(x, y, width, height)` integers, or None."""
+    if raw_bounds is None:
+        return None
+    if isinstance(raw_bounds, dict) or hasattr(raw_bounds, "get"):
+        rx = raw_bounds.get("X")
+        ry = raw_bounds.get("Y")
+        rw = raw_bounds.get("Width")
+        rh = raw_bounds.get("Height")
+    else:
+        return None
+    vals: list[int] = []
+    for raw in (rx, ry, rw, rh):
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            return None
+        fval = float(raw)
+        if not math.isfinite(fval):
+            return None
+        vals.append(round(fval))
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _is_same_pid_transient_child(
+    child_title: str,
+    child_bounds: tuple[int, int, int, int],
+    main_bounds: tuple[int, int, int, int],
+    main_title: str = "",
+) -> bool:
+    """Return True when a smaller same-PID Layer-0 window is a transient child bubble/helper.
+
+    Only two narrow overlay classes qualify to anchor onto an underlying same-PID main window:
+    1. Ultra-thin untitled status/preview strips (e.g. bottom URL preview bar, `ch <= 40`).
+    2. Small transient bubbles with a distinct non-empty title (`cw <= 440`, `ch <= 280`,
+       `< 15%` area), such as translate or save-password popups.
+
+    Independent same-title, untitled regular, or normal-sized secondary windows never qualify and
+    keep their own `window_id`, `title`, and `bounds`.
+    """
+    cx, cy, cw, ch = child_bounds
+    mx, my, mw, mh = main_bounds
+    if cw <= 0 or ch <= 0 or mw < 500 or mh < 350:
+        return False
+    child_area = cw * ch
+    main_area = mw * mh
+    if main_area <= 0 or child_area >= main_area:
+        return False
+    ov_w = max(0, min(cx + cw, mx + mw) - max(cx, mx))
+    ov_h = max(0, min(cy + ch, my + mh) - max(cy, my))
+    if (ov_w * ov_h) * 2 < child_area:
+        return False
+    norm_child = child_title.strip()
+    if not norm_child:
+        return ch <= 40 and child_area * 100 <= main_area * 15
+    if norm_child == main_title.strip():
+        return False
+    return cw <= 440 and ch <= 280 and child_area * 100 < main_area * 15
+
+
+def _decode_strings_value(raw_val: str) -> str:
+    try:
+        decoded = json.loads(f'"{raw_val}"')
+        return decoded.strip() if isinstance(decoded, str) else ""
+    except Exception:
+        return raw_val.replace('\\"', '"').replace("\\\\", "\\").strip()
+
+
+def _read_strings_bundle_names(path: str) -> set[str]:
+    names: set[str] = set()
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(256 * 1024)
+    except OSError:
+        return names
+    if not raw:
+        return names
+    try:
+        parsed = plistlib.loads(raw)
+        if isinstance(parsed, dict):
+            for key in ("CFBundleDisplayName", "CFBundleName"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    names.add(val.strip())
+            return names
+    except Exception:
+        pass
+    text = ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:64]:
+        with contextlib.suppress(UnicodeDecodeError):
+            text = raw.decode("utf-16")
+    if not text:
+        with contextlib.suppress(UnicodeDecodeError):
+            text = raw.decode("utf-8")
+    for m in _STRINGS_BUNDLE_NAME_RE.finditer(text):
+        cleaned = _decode_strings_value(m.group(1))
+        if cleaned:
+            names.add(cleaned)
+    return names
+
+
+def _read_macos_bundle_names(app_path: str, file_manager: Any | None = None) -> set[str]:
+    names: set[str] = set()
+    base = os.path.basename(app_path)
+    if base.lower().endswith(".app"):
+        stem = base[:-4].strip()
+        if stem:
+            names.add(stem)
+    if file_manager is not None:
+        try:
+            disp = str(file_manager.displayNameAtPath_(app_path) or "").strip()
+            if disp.lower().endswith(".app"):
+                disp = disp[:-4].strip()
+            if disp:
+                names.add(disp)
+        except Exception:
+            pass
+    info_plist = os.path.join(app_path, "Contents", "Info.plist")
+    if os.path.isfile(info_plist):
+        try:
+            with open(info_plist, "rb") as fh:
+                plist = plistlib.loads(fh.read(256 * 1024))
+            if isinstance(plist, dict):
+                for key in ("CFBundleDisplayName", "CFBundleName"):
+                    val = plist.get(key)
+                    if isinstance(val, str) and val.strip():
+                        names.add(val.strip())
+        except Exception:
+            pass
+    res_dir = os.path.join(app_path, "Contents", "Resources")
+    if os.path.isdir(res_dir):
+        for loc in _MACOS_LOCALIZED_LPROJS:
+            strings_path = os.path.join(res_dir, f"{loc}.lproj", "InfoPlist.strings")
+            if os.path.isfile(strings_path):
+                names.update(_read_strings_bundle_names(strings_path))
+    return names
+
+
+def _iter_macos_app_bundles(search_dirs: tuple[str, ...]) -> list[str]:
+    bundles: list[str] = []
+    seen: set[str] = set()
+    for root in search_dirs:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.name.lower().endswith(".app") and entry.is_dir():
+                if entry.path not in seen:
+                    seen.add(entry.path)
+                    bundles.append(entry.path)
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                try:
+                    sub_entries = sorted(os.scandir(entry.path), key=lambda e: e.name.lower())
+                except OSError:
+                    continue
+                for sub in sub_entries:
+                    if sub.name.lower().endswith(".app") and sub.is_dir() and sub.path not in seen:
+                        seen.add(sub.path)
+                        bundles.append(sub.path)
+    return bundles
+
+
 def _read_nsworkspace_on_main(
     ws_cls: Any, pump_timeout_s: float
-) -> tuple[bool, int | None, str, bool]:
+) -> tuple[bool, int | None, str, bool, str]:
     used_runloop = _drain_macos_main_runloop(timeout_s=pump_timeout_s)
     with _objc_autorelease_pool():
         ws = ws_cls.sharedWorkspace()
         app = ws.frontmostApplication()
         if app is None:
-            return True, None, "", used_runloop
+            return True, None, "", used_runloop, ""
         pid = _parse_positive_int(app.processIdentifier())
         app_name = str(app.localizedName() or "").strip()
-        return True, pid, app_name, used_runloop
+        bid_fn = getattr(app, "bundleIdentifier", None)
+        bundle_id = str(bid_fn() or "").strip() if callable(bid_fn) else ""
+        return True, pid, app_name, used_runloop, bundle_id
 
 
 def _read_macos_frontmost_app(
     ws_cls: Any,
     *,
     pump_timeout_s: float = 0.0,
-) -> tuple[bool, int | None, str, bool]:
-    """Read live macOS frontmost `(pid, app_name)` across main and worker threads.
+) -> tuple[bool, int | None, str, bool, str]:
+    """Read live macOS frontmost `(pid, app_name, bundle_id)` across main and worker threads.
 
-    Returns `(ok, pid, app_name, used_runloop)`. When running on a worker thread (such as
-    `asyncio.to_thread` inside `mysky ui`), trampolines RunLoop draining and `NSWorkspace`
-    reading onto the registered main-thread asyncio loop. When no responsive main-thread loop
-    exists, falls back to live `/usr/bin/lsappinfo` (or fails closed if CoreFoundation is
-    present and un-pumpable) rather than returning a frozen `NSWorkspace` cache.
+    Returns `(ok, pid, app_name, used_runloop, bundle_id)`. When running on a worker thread
+    (such as `asyncio.to_thread` inside `mysky ui`), trampolines RunLoop draining and
+    `NSWorkspace` reading onto the registered main-thread asyncio loop. When no responsive
+    main-thread loop exists, falls back to live `/usr/bin/lsappinfo` (or fails closed if
+    CoreFoundation is present and un-pumpable) rather than returning a frozen `NSWorkspace` cache.
     """
     if threading.current_thread() is threading.main_thread():
         return _read_nsworkspace_on_main(ws_cls, pump_timeout_s)
@@ -209,7 +407,7 @@ def _read_macos_frontmost_app(
         done = threading.Event()
         state_lock = threading.Lock()
         abandoned = False
-        result_box: list[tuple[bool, int | None, str, bool]] = []
+        result_box: list[tuple[bool, int | None, str, bool, str]] = []
         exc_box: list[Exception] = []
 
         def _run_on_main() -> None:
@@ -245,19 +443,21 @@ def _read_macos_frontmost_app(
     if _lsappinfo_available():
         live = _macos_frontmost_via_lsappinfo()
         if live is None:
-            return True, None, "", False
-        return True, live[0], live[1], False
+            return True, None, "", False, ""
+        return True, live[0], live[1], False, ""
 
     if _has_corefoundation_runloop():
-        return True, None, "", False
+        return True, None, "", False, ""
 
     ws = ws_cls.sharedWorkspace()
     app = ws.frontmostApplication()
     if app is None:
-        return True, None, "", False
+        return True, None, "", False, ""
     pid = _parse_positive_int(app.processIdentifier())
     app_name = str(app.localizedName() or "").strip()
-    return True, pid, app_name, False
+    bid_fn = getattr(app, "bundleIdentifier", None)
+    bundle_id = str(bid_fn() or "").strip() if callable(bid_fn) else ""
+    return True, pid, app_name, False, bundle_id
 
 
 # Standard macOS virtual key codes for non-printable named keys (`System Events`).
@@ -672,8 +872,79 @@ class LocalDesktopRuntime(DesktopRuntime):
             raise DispatchAborted("cancelled", "cancelled")
         self._assert_clipboard_owned(expected_seq, expected_digest)
 
+    @staticmethod
+    def _compute_fallback_scroll_target(
+        screen_bounds: tuple[int, int, int, int],
+        window_bounds: tuple[int, int, int, int] | None,
+    ) -> tuple[int, int] | None:
+        ox, oy, sw, sh = screen_bounds
+        if window_bounds is None:
+            return (ox + sw // 2, oy + sh // 2)
+        wx, wy, ww, wh = window_bounds
+        ix0 = max(ox, wx)
+        iy0 = max(oy, wy)
+        ix1 = min(ox + sw, wx + ww)
+        iy1 = min(oy + sh, wy + wh)
+        if ix1 > ix0 and iy1 > iy0:
+            return (ix0 + (ix1 - ix0) // 2, iy0 + (iy1 - iy0) // 2)
+        return None
+
+    @staticmethod
+    def _linux_window_bounds(window_id: str) -> tuple[int, int, int, int] | None:
+        if not window_id.startswith("x11:") or not shutil.which("xdotool"):
+            return None
+        wid = window_id[4:].strip()
+        if not wid.isdigit():
+            return None
+        try:
+            proc = subprocess.run(
+                ["xdotool", "getwindowgeometry", "--shell", wid],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode != 0:
+                return None
+            vals: dict[str, int] = {}
+            for line in proc.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k in {"X", "Y", "WIDTH", "HEIGHT"} and v.lstrip("-").isdigit():
+                        vals[k] = int(v)
+            if (
+                all(k in vals for k in ("X", "Y", "WIDTH", "HEIGHT"))
+                and vals["WIDTH"] > 0
+                and vals["HEIGHT"] > 0
+            ):
+                return (vals["X"], vals["Y"], vals["WIDTH"], vals["HEIGHT"])
+        except Exception:
+            return None
+        return None
+
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Stage verified text input BEFORE final live safety checks."""
+        """Stage verified text input or targetless scroll anchor BEFORE final live safety checks."""
+        if action.kind is ActionKind.SCROLL and action.target is None:
+            if self.system in {"darwin", "linux"}:
+                pinned = self._get_pinned_prep() or {}
+                exp_win = pinned.get("_expected_window")
+                win_bounds = exp_win.bounds if isinstance(exp_win, WindowInfo) else None
+                if (
+                    win_bounds is None
+                    and self.system == "linux"
+                    and isinstance(exp_win, WindowInfo)
+                ):
+                    win_bounds = self._linux_window_bounds(exp_win.window_id)
+                scroll_pt = self._compute_fallback_scroll_target(
+                    self._effective_screen_bounds(), win_bounds
+                )
+                if scroll_pt is None:
+                    raise DispatchAborted(
+                        "blocked",
+                        "blocked: foreground window outside target display",
+                    )
+                return {"scroll_target_px": scroll_pt}
+            return None
         if action.kind is ActionKind.TYPE_TEXT:
             self._validate_type_text(action.text)
             if self.system == "linux":
@@ -779,7 +1050,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         return self._grab_mss()
 
     @staticmethod
-    def _first_visible_layer0_window(windows: Any) -> dict[str, Any] | None:
+    def _visible_layer0_windows(windows: Any) -> list[dict[str, Any]]:
+        visible: list[dict[str, Any]] = []
         for win in windows:
             layer = win.get("kCGWindowLayer", 0)
             if isinstance(layer, bool) or layer != 0:
@@ -787,8 +1059,77 @@ class LocalDesktopRuntime(DesktopRuntime):
             alpha = win.get("kCGWindowAlpha", 1.0)
             if isinstance(alpha, int | float) and alpha <= 0:
                 continue
-            return win
-        return None
+            raw_bounds = win.get("kCGWindowBounds")
+            if raw_bounds is not None:
+                parsed = _parse_cg_window_bounds(raw_bounds)
+                if parsed is not None and (parsed[2] <= 1 or parsed[3] <= 1):
+                    continue
+            visible.append(win)
+        return visible
+
+    @staticmethod
+    def _first_visible_layer0_window(windows: Any) -> dict[str, Any] | None:
+        visible = LocalDesktopRuntime._visible_layer0_windows(windows)
+        return visible[0] if visible else None
+
+    @staticmethod
+    def _select_macos_primary_window(
+        visible_l0: list[dict[str, Any]], pid: int
+    ) -> tuple[dict[str, Any], str, tuple[int, int, int, int] | None]:
+        """Anchor transient same-PID child bubbles to their underlying main Layer-0 window.
+
+        Scans ONLY the contiguous leading block of Layer-0 windows owned by `pid` (stopping at
+        the first window of any other PID) so another app covering `pid` is never bypassed. Any
+        non-empty titles of skipped same-PID overlays (e.g. 'Translate this page?' or 'Save
+        password?') are preserved in the returned title so protected-window checks always apply.
+        """
+        same_pid_run: list[dict[str, Any]] = []
+        for win in visible_l0:
+            if _parse_positive_int(win.get("kCGWindowOwnerPID")) != pid:
+                break
+            same_pid_run.append(win)
+        top = same_pid_run[0]
+        top_bounds = _parse_cg_window_bounds(top.get("kCGWindowBounds"))
+        if top_bounds is not None and (top_bounds[2] <= 0 or top_bounds[3] <= 0):
+            top_bounds = None
+
+        primary = top
+        primary_bounds = top_bounds
+        skipped_overlays: list[dict[str, Any]] = []
+        if top_bounds is not None and len(same_pid_run) > 1:
+            for idx in range(1, len(same_pid_run)):
+                cand = same_pid_run[idx]
+                if _parse_positive_int(cand.get("kCGWindowNumber")) is None:
+                    continue
+                cand_bounds = _parse_cg_window_bounds(cand.get("kCGWindowBounds"))
+                if cand_bounds is None or cand_bounds[2] <= 0 or cand_bounds[3] <= 0:
+                    continue
+                cand_title = str(cand.get("kCGWindowName") or "").strip()
+                overlays = same_pid_run[:idx]
+                all_transient = True
+                for ov in overlays:
+                    ov_bounds = _parse_cg_window_bounds(ov.get("kCGWindowBounds"))
+                    ov_title = str(ov.get("kCGWindowName") or "").strip()
+                    if ov_bounds is None or not _is_same_pid_transient_child(
+                        ov_title, ov_bounds, cand_bounds, cand_title
+                    ):
+                        all_transient = False
+                        break
+                if all_transient:
+                    primary = cand
+                    primary_bounds = cand_bounds
+                    skipped_overlays = overlays
+                    break
+
+        title_parts: list[str] = []
+        primary_title = str(primary.get("kCGWindowName") or "").strip()
+        if primary_title:
+            title_parts.append(primary_title)
+        for ov in skipped_overlays:
+            ov_title = str(ov.get("kCGWindowName") or "").strip()
+            if ov_title and ov_title not in title_parts:
+                title_parts.append(ov_title)
+        return primary, " | ".join(title_parts), primary_bounds
 
     @staticmethod
     def _macos_foreground_inprocess() -> WindowInfo | None:
@@ -806,14 +1147,16 @@ class LocalDesktopRuntime(DesktopRuntime):
         )
         null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
         try:
-            ok, pid, app_name, used_runloop = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.0)
+            ok, pid, app_name, used_runloop, bundle_id = _read_macos_frontmost_app(
+                ws_cls, pump_timeout_s=0.0
+            )
             if not ok:
                 return None
             if pid is None or not app_name:
                 return WindowInfo(readable=False)
             for attempt in range(2):
                 windows = copy_fn(opts, null_wid) or []
-                ok_after, pid_after, app_name_after, _ = _read_macos_frontmost_app(
+                ok_after, pid_after, app_name_after, _, bundle_after = _read_macos_frontmost_app(
                     ws_cls, pump_timeout_s=0.0
                 )
                 if not ok_after:
@@ -828,28 +1171,52 @@ class LocalDesktopRuntime(DesktopRuntime):
                         window_id="",
                         readable=False,
                     )
-                # First visible layer-0 window unconditionally determines target identity.
-                top = LocalDesktopRuntime._first_visible_layer0_window(windows)
+                if bundle_after and not bundle_id:
+                    bundle_id = bundle_after
+                # First visible layer-0 window unconditionally determines target ownership.
+                visible_l0 = LocalDesktopRuntime._visible_layer0_windows(windows)
+                top = visible_l0[0] if visible_l0 else None
                 if top is None:
+                    if _is_macos_finder_app(app_name, bundle_id):
+                        return WindowInfo(
+                            title="Desktop",
+                            app_name=app_name,
+                            owner_name=app_name,
+                            window_id=f"cgdesktop:{pid}",
+                            readable=True,
+                        )
                     return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
                 owner_pid = _parse_positive_int(top.get("kCGWindowOwnerPID"))
                 win_num = _parse_positive_int(top.get("kCGWindowNumber"))
                 owner_name = str(top.get("kCGWindowOwnerName") or "").strip()
                 title = str(top.get("kCGWindowName") or "").strip()
                 if attempt == 0 and used_runloop and owner_pid is not None and owner_pid != pid:
-                    ok_r, pid_r, name_r, _ = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.01)
+                    ok_r, pid_r, name_r, _, bundle_r = _read_macos_frontmost_app(
+                        ws_cls, pump_timeout_s=0.01
+                    )
                     if not ok_r:
                         return None
                     if pid_r is None or not name_r:
                         return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
                     if pid_r != pid or name_r != app_name:
-                        pid, app_name = pid_r, name_r
+                        pid, app_name, bundle_id = pid_r, name_r, bundle_r
                         continue
-                if owner_pid != pid or win_num is None:
+                if owner_pid != pid:
+                    has_own_l0 = any(
+                        _parse_positive_int(w.get("kCGWindowOwnerPID")) == pid for w in visible_l0
+                    )
+                    if _is_macos_finder_app(app_name, bundle_id) and not has_own_l0:
+                        desk_title = f"Desktop | {title}" if title else "Desktop"
+                        return WindowInfo(
+                            title=desk_title,
+                            app_name=app_name,
+                            owner_name=owner_name or app_name,
+                            window_id=f"cgdesktop:{pid}",
+                            readable=True,
+                        )
                     handoff_wid = (
                         f"cgwin:{owner_pid}:{win_num}"
                         if owner_pid is not None
-                        and owner_pid != pid
                         and win_num is not None
                         and owner_name
                         and owner_name != app_name
@@ -863,12 +1230,26 @@ class LocalDesktopRuntime(DesktopRuntime):
                         readable=False,
                         handoff_target_id=handoff_wid,
                     )
+                primary, combined_title, primary_bounds = (
+                    LocalDesktopRuntime._select_macos_primary_window(visible_l0, pid)
+                )
+                primary_wid = _parse_positive_int(primary.get("kCGWindowNumber"))
+                primary_owner = str(primary.get("kCGWindowOwnerName") or "").strip()
+                if primary_wid is None:
+                    return WindowInfo(
+                        title=combined_title,
+                        app_name=app_name,
+                        owner_name=primary_owner,
+                        window_id="",
+                        readable=False,
+                    )
                 return WindowInfo(
-                    title=title,
+                    title=combined_title,
                     app_name=app_name,
-                    owner_name=owner_name,
-                    window_id=f"cgwin:{pid}:{win_num}",
+                    owner_name=primary_owner,
+                    window_id=f"cgwin:{pid}:{primary_wid}",
                     readable=True,
+                    bounds=primary_bounds,
                 )
             return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
         except Exception:
@@ -1056,6 +1437,13 @@ class LocalDesktopRuntime(DesktopRuntime):
                 detail="aborted before input",
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
+        except _OpenAppNotFoundError:
+            return ExecutionReceipt(
+                action_id=action_id,
+                ok=False,
+                detail=_APP_NOT_FOUND_DETAIL,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
         except _SubprocessTimeoutError:
             return ExecutionReceipt(
                 action_id=action_id,
@@ -1064,10 +1452,15 @@ class LocalDesktopRuntime(DesktopRuntime):
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except _SubprocessCalledProcessError as exc:
+            detail = (
+                _APP_NOT_FOUND_DETAIL
+                if action.kind is ActionKind.OPEN_APP and self.system == "darwin"
+                else f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}"
+            )
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=False,
-                detail=f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}",
+                detail=detail,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except Exception as exc:
@@ -1125,11 +1518,27 @@ class LocalDesktopRuntime(DesktopRuntime):
             )
             return f"x11 drag ({sx},{sy})->({ex},{ey})"
         if action.kind is ActionKind.SCROLL:
+            scroll_pt: tuple[int, int] | None = None
             if action.target is not None:
-                px, py = self._to_screen(action.target)
-                subprocess.run(
-                    ["xdotool", "mousemove", "--sync", str(px), str(py)], check=True, timeout=5
-                )
+                scroll_pt = self._to_screen(action.target)
+            else:
+                prep = self._get_pinned_prep() or {}
+                raw_pt = prep.get("scroll_target_px")
+                if (
+                    isinstance(raw_pt, tuple)
+                    and len(raw_pt) == 2
+                    and isinstance(raw_pt[0], int)
+                    and isinstance(raw_pt[1], int)
+                ):
+                    scroll_pt = raw_pt
+            if scroll_pt is not None:
+                px, py = scroll_pt
+                if self.pointer_position() != (px, py):
+                    subprocess.run(
+                        ["xdotool", "mousemove", "--sync", str(px), str(py)],
+                        check=True,
+                        timeout=5,
+                    )
                 self._recheck_before_input((px, py))
             dx = clamp_scroll(action.delta_x)
             dy = clamp_scroll(action.delta_y)
@@ -1284,8 +1693,21 @@ class LocalDesktopRuntime(DesktopRuntime):
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
             return f"macos drag ({sx},{sy})->({ex},{ey})"
         if action.kind is ActionKind.SCROLL:
+            scroll_pt_mac: tuple[int, int] | None = None
             if action.target is not None:
-                px, py = self._to_screen(action.target)
+                scroll_pt_mac = self._to_screen(action.target)
+            else:
+                prep = self._get_pinned_prep() or {}
+                raw_pt = prep.get("scroll_target_px")
+                if (
+                    isinstance(raw_pt, tuple)
+                    and len(raw_pt) == 2
+                    and isinstance(raw_pt[0], int)
+                    and isinstance(raw_pt[1], int)
+                ):
+                    scroll_pt_mac = raw_pt
+            if scroll_pt_mac is not None:
+                px, py = scroll_pt_mac
                 self._macos_move_cursor(Quartz, (float(px), float(py)))
                 self._recheck_before_input((px, py))
             dx = clamp_scroll(action.delta_x)
@@ -1404,7 +1826,9 @@ class LocalDesktopRuntime(DesktopRuntime):
             verb = "replace" if action.replace else "paste"
             return f"macos {verb} {len(action.text)} chars"
         if action.kind is ActionKind.OPEN_APP:
-            cmd = ["open", action.text] if "://" in action.text else ["open", "-a", action.text]
+            cmd = self._resolve_macos_open_cmd(action.text)
+            if cmd is None:
+                raise _OpenAppNotFoundError("invalid or empty macOS open_app target")
             subprocess.run(cmd, check=True, timeout=5)
             return f"macos open {action.text}"
         if action.kind is ActionKind.HOTKEY:
@@ -1413,6 +1837,71 @@ class LocalDesktopRuntime(DesktopRuntime):
             subprocess.run(["osascript", "-e", script], check=True, timeout=5)
             return f"macos hotkey {'+'.join(canonical)}"
         raise RuntimeError(f"Unhandled macOS action: {action.kind.value}")
+
+    @classmethod
+    def _macos_app_search_dirs(cls) -> tuple[str, ...]:
+        user_apps = os.path.expanduser("~/Applications")
+        return (*_MACOS_APP_SEARCH_DIRS, user_apps)
+
+    @classmethod
+    def _resolve_macos_open_cmd(cls, raw_target: str) -> list[str] | None:
+        cleaned = (raw_target or "").strip()
+        if not cleaned or cleaned.startswith("-"):
+            return None
+        if "://" in cleaned:
+            return ["open", cleaned]
+        query = cleaned[:-4].strip() if cleaned.lower().endswith(".app") else cleaned
+        if not query:
+            return None
+
+        file_manager: Any | None = None
+        try:
+            import AppKit
+
+            ws_cls = getattr(AppKit, "NSWorkspace", None)
+            if ws_cls is not None:
+                ws = ws_cls.sharedWorkspace()
+                full_path_fn = getattr(ws, "fullPathForApplication_", None)
+                if callable(full_path_fn):
+                    direct_path = full_path_fn(query)
+                    if isinstance(direct_path, str) and direct_path.strip():
+                        return ["open", direct_path.strip()]
+            fm_cls = getattr(AppKit, "NSFileManager", None)
+            if fm_cls is not None:
+                file_manager = fm_cls.defaultManager()
+        except Exception:
+            pass
+
+        query_cf = query.casefold()
+        query_tokens = [tok.casefold() for tok in _APP_TOKEN_RE.findall(query)]
+        token_matches: list[str] = []
+        for app_path in _iter_macos_app_bundles(cls._macos_app_search_dirs()):
+            names = _read_macos_bundle_names(app_path, file_manager=file_manager)
+            names_cf = {n.casefold() for n in names}
+            if query_cf in names_cf:
+                return ["open", app_path]
+            if query_tokens:
+                matched_tokens = False
+                for name in names:
+                    name_tokens = [tok.casefold() for tok in _APP_TOKEN_RE.findall(name)]
+                    if len(query_tokens) == 1 and query_tokens[0] in name_tokens:
+                        matched_tokens = True
+                        break
+                    if (
+                        len(query_tokens) > 1
+                        and len(query_tokens) <= len(name_tokens)
+                        and any(
+                            name_tokens[i : i + len(query_tokens)] == query_tokens
+                            for i in range(len(name_tokens) - len(query_tokens) + 1)
+                        )
+                    ):
+                        matched_tokens = True
+                        break
+                if matched_tokens:
+                    token_matches.append(app_path)
+        if len(token_matches) == 1:
+            return ["open", token_matches[0]]
+        return ["open", "-a", query]
 
     @staticmethod
     def _cg_click(
