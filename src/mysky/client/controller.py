@@ -331,7 +331,7 @@ class MySkyController:
             return "blocked:stale_sample"
         if "clipboard" in low:
             return "blocked:clipboard_changed"
-        if "display bounds" in low:
+        if "display bounds" in low or "outside target display" in low:
             return "blocked:bounds_failed"
         if "action preparation" in low:
             return "blocked:prep_failed"
@@ -958,9 +958,12 @@ class MySkyController:
                 None,
                 f"blocked: display bounds query failed ({self._safe_error_code(exc)})",
             )
-        cancel_prep: dict[str, Any] = {"_is_cancelled": token.is_cancelled}
+        cancel_prep: dict[str, Any] = {
+            "_is_cancelled": token.is_cancelled,
+            "_expected_window": bound_window,
+        }
         try:
-            with self.runtime.pin_action_prep(cancel_prep):
+            with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(cancel_prep):
                 prep = self.runtime.prepare_action(action)
         except DispatchAborted as exc:
             outcome = (
@@ -1529,16 +1532,24 @@ class MySkyController:
                             consecutive_noops += 1
                             if consecutive_noops >= self.settings.safety.noop_settle_limit:
                                 made_progress = succeeded_mutating_steps > 0
+                                raw_noop_reason = (action.reason or "").strip()
+                                if made_progress:
+                                    final_reason = raw_noop_reason or "noop_settled"
+                                elif raw_noop_reason.lower() == "duplex_silent_gate":
+                                    final_reason = "duplex_silent_no_progress"
+                                elif not raw_noop_reason or raw_noop_reason.lower() in {
+                                    "noop",
+                                    "noop_settled",
+                                }:
+                                    final_reason = "noop_without_progress"
+                                else:
+                                    final_reason = raw_noop_reason
                                 return ControllerRunSummary(
                                     goal=goal,
                                     completed=made_progress,
                                     steps=step,
                                     revision=active_rev,
-                                    reason=(
-                                        action.reason or "noop_settled"
-                                        if made_progress
-                                        else action.reason or "noop_without_progress"
-                                    ),
+                                    reason=final_reason,
                                     receipts=receipts,
                                 )
                         else:

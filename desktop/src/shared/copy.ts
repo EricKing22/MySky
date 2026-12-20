@@ -128,16 +128,40 @@ export function isIdleVoiceNoise(raw: string): boolean {
 /**
  * Translate technical protocol/safety phrases into concise Chinese UI copy.
  */
-export function humanizeNoticeText(raw: string): string {
+export function humanizeNoticeText(
+  raw: string,
+  opts?: { ok?: boolean; kind?: string },
+): string {
   const text = (raw || "").trim();
   if (!text) return "";
-  if (/^noop$/i.test(text)) return "当前无需操作";
-  if (/^(?:noop_settled|duplex_silent_gate)$/i.test(text)) return "画面已稳定，操作完成";
+  const isErrorNotice = opts?.ok === false || opts?.kind === "error";
+  if (/^noop$/i.test(text)) {
+    return isErrorNotice
+      ? "模型未返回可执行操作，任务未完成，请重试或换种说法。"
+      : "当前无需操作";
+  }
+  if (/^(?:duplex_silent_no_progress|noop_without_progress)$/i.test(text)) {
+    return "模型未返回可执行操作，任务未完成，请重试或换种说法。";
+  }
+  if (/^(?:noop_settled|duplex_silent_gate)$/i.test(text)) {
+    return isErrorNotice
+      ? "模型未返回可执行操作，任务未完成，请重试或换种说法。"
+      : "画面已稳定，操作完成";
+  }
   if (/^done$/i.test(text)) return "已完成";
   if (/^max_steps_reached$/i.test(text)) return "已达到最大执行步数，任务已停止。";
   if (/^human pointer takeover detected/i.test(text)) return "检测到你移动了鼠标，已自动暂停并交还控制权。";
+  if (/loop guard triggered:\s*repeated type_text\b/i.test(text)) {
+    return "检测到连续重复输入相同内容，已自动停止。";
+  }
+  if (/loop guard triggered:\s*repeated scroll\b/i.test(text)) {
+    return "画面未变化，已自动停止重复滚动。";
+  }
   if (/loop guard triggered|repeated identical clicks|repeated click/i.test(text)) {
     return "画面未变化，已自动停止重复点击。";
+  }
+  if (/^app_not_found\b/i.test(text)) {
+    return "未找到对应桌面应用，请确认应用已安装或改用网页地址。";
   }
   const protectedMatch = text.match(/foreground window\s*'(.+?)'\s*is protected|protected foreground window\s*'(.+?)'/i);
   if (protectedMatch) {
@@ -157,6 +181,9 @@ export function humanizeNoticeText(raw: string): string {
   }
   if (/^blocked:\s*foreground window changed\b/i.test(text)) {
     return "检测到前台窗口已切换，已暂停本次操作。";
+  }
+  if (/^blocked:\s*foreground window outside target display\b/i.test(text)) {
+    return "当前前台窗口不在目标屏幕内，已暂停本次操作。";
   }
   const ptrMoveMatch = text.match(/^blocked:\s*pointer moved\s+(\d+)\s*px\b/i);
   if (ptrMoveMatch) {

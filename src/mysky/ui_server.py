@@ -645,6 +645,8 @@ def _classify_end_reason_code(*, completed: bool, has_ask: bool, raw_reason: str
         return "blocked"
     if "loop guard" in low:
         return "loop_guard"
+    if low in {"duplex_silent_no_progress", "noop_without_progress"}:
+        return "no_progress"
     if low.startswith("gateway_error"):
         return "gateway_error"
     return "stopped"

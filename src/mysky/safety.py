@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from .config import SafetySettings
 from .protocol import (
@@ -61,8 +62,8 @@ class SafetyGuard:
         self.settings = settings
         self.confirm_callback = confirm_callback
         self._last_pointer_px: tuple[int, int] | None = None
-        self._last_click_signature: tuple[str, int, int, str] | None = None
-        self._repeat_click_count: int = 0
+        self._last_loop_signature: tuple[Any, ...] | None = None
+        self._repeat_action_count: int = 0
 
     def is_protected_window(self, title: str) -> bool:
         low = (title or "").strip().lower()
@@ -82,14 +83,14 @@ class SafetyGuard:
 
     def reset_task_state(self) -> None:
         self._last_pointer_px = None
-        self._last_click_signature = None
-        self._repeat_click_count = 0
+        self._last_loop_signature = None
+        self._repeat_action_count = 0
 
-    def snapshot_loop_state(self) -> tuple[tuple[str, int, int, str] | None, int]:
-        return (self._last_click_signature, self._repeat_click_count)
+    def snapshot_loop_state(self) -> tuple[tuple[Any, ...] | None, int]:
+        return (self._last_loop_signature, self._repeat_action_count)
 
-    def restore_loop_state(self, state: tuple[tuple[str, int, int, str] | None, int]) -> None:
-        self._last_click_signature, self._repeat_click_count = state
+    def restore_loop_state(self, state: tuple[tuple[Any, ...] | None, int]) -> None:
+        self._last_loop_signature, self._repeat_action_count = state
 
     def check_live_dispatch_invariants(
         self,
@@ -144,29 +145,47 @@ class SafetyGuard:
                 reason=f"Guide mode blocks mutating action '{action.kind.value}'",
             )
 
-        # Loop guard: halt repeated identical clicks on an unchanged screen.
+        # Loop guard: halt repeated clicks/scrolls on an unchanged screen and consecutive
+        # identical type_text payloads (whose text entry changes frame_digest every step).
+        loop_sig: tuple[Any, ...] | None = None
+        loop_limit = self.settings.loop_repeat_limit
+        loop_reason = ""
         if (
             action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}
             and action.target
         ):
-            sig = (action.kind.value, action.target.x, action.target.y, frame_digest)
-            if sig == self._last_click_signature:
-                self._repeat_click_count += 1
+            loop_sig = ("click", action.kind.value, action.target.x, action.target.y, frame_digest)
+            loop_reason = (
+                f"Loop guard triggered: repeated {action.kind.value} at "
+                f"({action.target.x}, {action.target.y}) on unchanged screen"
+            )
+        elif action.kind is ActionKind.TYPE_TEXT:
+            loop_sig = ("type_text", action.text, bool(action.replace))
+            loop_limit = min(2, self.settings.loop_repeat_limit)
+            loop_reason = "Loop guard triggered: repeated type_text payload"
+        elif action.kind is ActionKind.SCROLL:
+            target_xy = (action.target.x, action.target.y) if action.target is not None else None
+            loop_sig = ("scroll", action.delta_x, action.delta_y, target_xy, frame_digest)
+            loop_reason = (
+                f"Loop guard triggered: repeated scroll (dx={action.delta_x}, dy={action.delta_y}) "
+                "on unchanged screen"
+            )
+
+        if loop_sig is not None:
+            if loop_sig == self._last_loop_signature:
+                self._repeat_action_count += 1
             else:
-                self._last_click_signature = sig
-                self._repeat_click_count = 1
-            if self._repeat_click_count >= self.settings.loop_repeat_limit:
+                self._last_loop_signature = loop_sig
+                self._repeat_action_count = 1
+            if self._repeat_action_count >= loop_limit:
                 return SafetyVerdict(
                     allowed=False,
                     blocked=True,
-                    reason=(
-                        f"Loop guard triggered: repeated {action.kind.value} at "
-                        f"({action.target.x}, {action.target.y}) on unchanged screen"
-                    ),
+                    reason=loop_reason,
                 )
         else:
-            self._last_click_signature = None
-            self._repeat_click_count = 0
+            self._last_loop_signature = None
+            self._repeat_action_count = 0
 
         if action.kind is ActionKind.HOTKEY:
             try:

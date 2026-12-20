@@ -167,6 +167,7 @@ _SAFE_RECEIPT_DETAIL_RE = re.compile(
     r"|hotkey [A-Za-z0-9_+.-]{1,48}"
     r"|waited \d+ms"
     r"|aborted before input"
+    r"|app_not_found:try_canonical_name_or_https_url"
     r"|done|ask|noop|annotate|ok|blocked|failed"
     r")$"
 )

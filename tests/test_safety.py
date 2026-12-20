@@ -159,3 +159,50 @@ def test_model_flagged_destructive_risk_and_os_tab_close_hotkeys() -> None:
         assert not v.allowed
         assert v.requires_confirmation
         assert "risky hotkey" in v.reason
+
+
+def test_loop_guard_blocks_repeated_type_text_and_static_scroll() -> None:
+    """Issue #15: block consecutive identical type_text (even as frame changes) & static scrolls."""
+    from mysky.providers.openai_compat import SYSTEM_PROMPT
+
+    guard = SafetyGuard(SafetySettings(mode="autonomous", loop_repeat_limit=3))
+
+    # 1) Identical consecutive type_text blocks on the 2nd attempt even when frame_digest changes.
+    t_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="今天下午三点开会", replace=False)
+    assert guard.check_action(t_act, window_title="TextEdit", frame_digest="f1").allowed
+    second = guard.check_action(t_act, window_title="TextEdit", frame_digest="f2")
+    assert not second.allowed and second.blocked
+    assert "repeated type_text" in second.reason
+    assert "今天下午三点开会" not in second.reason  # never echo user text into loop reason
+
+    # An intervening click/hotkey resets the consecutive type_text guard cleanly.
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",)),
+        window_title="TextEdit",
+        frame_digest="f3",
+    ).allowed
+    assert guard.check_action(t_act, window_title="TextEdit", frame_digest="f4").allowed
+
+    # Replace=True loops are also blocked even when caret blink changes frame_digest.
+    rep_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="明天上午十点开会", replace=True)
+    assert guard.check_action(rep_act, window_title="TextEdit", frame_digest="r1").allowed
+    rep_second = guard.check_action(rep_act, window_title="TextEdit", frame_digest="r2")
+    assert not rep_second.allowed and rep_second.blocked
+
+    # 2) Repeated scroll on an unchanged screen blocks at loop_repeat_limit, while real page
+    #    scrolling (changing frame_digest) continues unobstructed.
+    scroll_down = DesktopAction(kind=ActionKind.SCROLL, delta_y=-3)
+    for idx in range(5):
+        assert guard.check_action(
+            scroll_down, window_title="Browser", frame_digest=f"page-{idx}"
+        ).allowed
+    assert guard.check_action(scroll_down, window_title="Browser", frame_digest="bottom").allowed
+    assert guard.check_action(scroll_down, window_title="Browser", frame_digest="bottom").allowed
+    stuck = guard.check_action(scroll_down, window_title="Browser", frame_digest="bottom")
+    assert not stuck.allowed and stuck.blocked
+    assert "repeated scroll" in stuck.reason
+
+    # 3) SYSTEM_PROMPT explicitly shows both scroll directions, open_app guidance, and done reminder.
+    assert '"delta_y":-3' in SYSTEM_PROMPT and '"delta_y":3' in SYSTEM_PROMPT
+    assert "Recent actions & receipts" in SYSTEM_PROMPT
+    assert "Google Chrome" in SYSTEM_PROMPT

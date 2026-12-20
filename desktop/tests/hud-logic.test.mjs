@@ -76,6 +76,10 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     "检测到前台窗口已切换，已暂停本次操作。",
   );
   assert.equal(
+    humanizeNoticeText("blocked: foreground window outside target display"),
+    "当前前台窗口不在目标屏幕内，已暂停本次操作。",
+  );
+  assert.equal(
     humanizeNoticeText("blocked: pointer moved 45px during pre-dispatch check"),
     "检测到鼠标移动（45px），已自动暂停并交还控制权。",
   );
@@ -94,6 +98,36 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
   assert.equal(
     humanizeNoticeText("blocked: clipboard ownership unverified"),
     "剪贴板在粘贴前发生变化或状态不可确认，已取消本次粘贴以防误输。",
+  );
+  // Issue #16: zero-progress silent-gate or error notices must never claim completion.
+  assert.equal(
+    humanizeNoticeText("duplex_silent_no_progress"),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("noop_without_progress"),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("duplex_silent_gate", { ok: false, kind: "error" }),
+    "模型未返回可执行操作，任务未完成，请重试或换种说法。",
+  );
+  assert.equal(
+    humanizeNoticeText("duplex_silent_gate", { ok: true, kind: "done" }),
+    "画面已稳定，操作完成",
+  );
+  // Issue #15 & #14 distinct Chinese copy for type_text/scroll loop guards and missing app.
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated type_text payload"),
+    "检测到连续重复输入相同内容，已自动停止。",
+  );
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated scroll (dx=0, dy=-3) on unchanged screen"),
+    "画面未变化，已自动停止重复滚动。",
+  );
+  assert.equal(
+    humanizeNoticeText("app_not_found:try_canonical_name_or_https_url"),
+    "未找到对应桌面应用，请确认应用已安装或改用网页地址。",
   );
 });
 

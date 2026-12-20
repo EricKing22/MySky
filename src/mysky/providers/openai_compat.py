@@ -20,9 +20,14 @@ SYSTEM_PROMPT = (
     "Normalized coordinate system: x and y are integers in [0, 1000] where (0,0) is top-left "
     "and (1000,1000) is bottom-right.\n"
     "Canonical scroll convention: delta_y < 0 scrolls DOWN (revealing lower page content), "
-    "delta_y > 0 scrolls UP; delta_x < 0 scrolls LEFT, delta_x > 0 scrolls RIGHT.\n"
+    "delta_y > 0 scrolls UP; delta_x < 0 scrolls LEFT, delta_x > 0 scrolls RIGHT. Include x,y "
+    "inside the scrollable pane when scrolling.\n"
     'Text input convention: set "replace": true on type_text to select-all and clear the '
-    "focused field before pasting; omit or set false to insert at the current caret.\n"
+    "focused field before pasting; omit or set false to insert at the current caret. For "
+    'newline-then-type requests, emit hotkey ["enter"] before type_text.\n'
+    "Completion & receipts: check Recent actions & receipts before acting; once requested text "
+    'has been typed or the goal is visibly complete, immediately emit {"action":"done",...} '
+    "instead of repeating type_text or scroll.\n"
     "Keyboard convention: use standard OS modifiers (`cmd` on macOS/darwin, `ctrl` on Linux/Windows) "
     "and prefer unambiguous shortcuts when safer than clicking small adjacent controls.\n"
     'Risk tagging: set "risk": "destructive" on ANY irreversible or high-impact mutating action '
@@ -36,10 +41,12 @@ SYSTEM_PROMPT = (
     '- {"action":"double_click","x":500,"y":500,"label":"short target name"}\n'
     '- {"action":"right_click","x":500,"y":500}\n'
     '- {"action":"drag","x":100,"y":100,"end_x":400,"end_y":400}\n'
-    '- {"action":"scroll","delta_y":-3}\n'
+    '- {"action":"scroll","x":500,"y":500,"delta_y":-3} (down) or '
+    '{"action":"scroll","x":500,"y":500,"delta_y":3} (up)\n'
     '- {"action":"type_text","text":"...","replace":false}\n'
     '- {"action":"hotkey","keys":["cmd","l"]}\n'
-    '- {"action":"open_app","text":"AppName or https://..."}\n'
+    '- {"action":"open_app","text":"AppName or https://..."} (on macOS prefer canonical English '
+    'app names like "Google Chrome", "Notes", "WeChat", or https://... URLs for web services)\n'
     '- {"action":"wait","duration_ms":500}\n'
     '- {"action":"annotate","x":500,"y":500,"label":"..."}\n'
     '- {"action":"ask","reason":"clarifying question"}\n'
