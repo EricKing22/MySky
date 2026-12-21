@@ -1,4 +1,11 @@
-import type { ConfirmRequest, DuplexMode, HudStatus, NoticeItem, UiSettings } from "./types";
+import type {
+  AudioTranscriptEvent,
+  ConfirmRequest,
+  DuplexMode,
+  HudStatus,
+  NoticeItem,
+  UiSettings,
+} from "./types";
 
 export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
 export const WS_SUBPROTOCOL = "mysky.ui.v1";
@@ -103,12 +110,16 @@ export interface HudClientCallbacks {
 export interface AudioFinalPayload {
   text: string;
   isStop: boolean;
+  suppressed?: boolean;
   bytes?: number;
   chunkTruncated?: boolean;
   chunkReason?: string;
   chunkIndex?: number;
   utteranceId?: string;
   audioIncomplete?: boolean;
+  nativeAudio?: boolean;
+  appliedSteer?: boolean;
+  error?: string;
 }
 
 export interface AudioStreamCallbacks {
@@ -187,10 +198,17 @@ export class AudioStreamHandle {
       }
       const mtype = String(msg.type || "");
       const rawUttId = msg.utterance_id;
-      const utteranceId =
+      const baseUtteranceId =
         typeof rawUttId === "number" || typeof rawUttId === "string"
-          ? String(rawUttId)
+          ? String(rawUttId).trim() || undefined
           : undefined;
+      const utteranceId =
+        baseUtteranceId &&
+        msg.native_audio === true &&
+        !baseUtteranceId.startsWith("native-") &&
+        !baseUtteranceId.startsWith("native:")
+          ? `native:${baseUtteranceId}`
+          : baseUtteranceId;
       if (mtype === "audio.ready") {
         this.cb.onReady();
       } else if (mtype === "speech_start") {
@@ -201,16 +219,26 @@ export class AudioStreamHandle {
         const text = String(msg.text || "").trim();
         if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete));
       } else if (mtype === "transcript.final") {
-        const chunkTruncated = Boolean(msg.chunk_truncated);
+        const finalMsg = msg as Partial<AudioTranscriptEvent>;
+        const chunkTruncated = Boolean(finalMsg.chunk_truncated);
         this.cb.onFinal({
-          text: String(msg.text || "").trim(),
-          isStop: Boolean(msg.is_stop),
-          bytes: typeof msg.bytes === "number" ? msg.bytes : undefined,
+          text: String(finalMsg.text || "").trim(),
+          isStop: Boolean(finalMsg.is_stop),
+          suppressed: typeof finalMsg.suppressed === "boolean" ? finalMsg.suppressed : undefined,
+          bytes: typeof finalMsg.bytes === "number" ? finalMsg.bytes : undefined,
           chunkTruncated,
-          chunkReason: typeof msg.reason === "string" ? msg.reason : undefined,
-          chunkIndex: typeof msg.chunk_index === "number" ? msg.chunk_index : undefined,
+          chunkReason: typeof finalMsg.reason === "string" ? finalMsg.reason : undefined,
+          chunkIndex: typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
           utteranceId,
-          audioIncomplete: Boolean(msg.audio_incomplete),
+          audioIncomplete: Boolean(finalMsg.audio_incomplete),
+          nativeAudio:
+            typeof finalMsg.native_audio === "boolean" ? finalMsg.native_audio : undefined,
+          appliedSteer:
+            typeof finalMsg.applied_steer === "boolean" ? finalMsg.applied_steer : undefined,
+          error:
+            typeof finalMsg.error === "string" && finalMsg.error.trim()
+              ? finalMsg.error.trim()
+              : undefined,
         });
         if (this.drainTimer !== null && !chunkTruncated) {
           this.closeImmediate();

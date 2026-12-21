@@ -20,6 +20,7 @@ import {
   decideTextSubmitRoute,
   deriveBriefText,
   deriveHudMood,
+  formatNativeAvCapability,
   rememberBoundedId,
 } from "./hudHelpers";
 import { HudPill } from "./HudPill";
@@ -458,7 +459,19 @@ export function HudApp() {
 
   useLayoutEffect(() => {
     syncLayout();
-  }, [syncLayout, notice, voiceHint, toastText, dispatchError, status?.state, status?.barge_in, bargeInActive]);
+  }, [
+    syncLayout,
+    notice,
+    voiceHint,
+    toastText,
+    dispatchError,
+    status?.state,
+    status?.barge_in,
+    status?.action_format,
+    status?.native_audio_stream,
+    status?.video_stream_fps,
+    bargeInActive,
+  ]);
 
   useEffect(() => {
     if (!isOpen || !stackRef.current || typeof ResizeObserver === "undefined") return;
@@ -833,10 +846,34 @@ export function HudApp() {
       (!showNoticeSheet || toastText !== noticeText),
   );
   const micDisabled = !connected || (!voiceActive && settings?.voice_channel === "off");
+  const nativeAvCapability = formatNativeAvCapability(status);
 
   return (
     <div className="ms-stage" onContextMenu={openMenu}>
-      <div ref={stackRef} className="ms-stack">
+      <div
+        ref={stackRef}
+        className="ms-stack"
+        title={isOpen && nativeAvCapability ? nativeAvCapability.title : undefined}
+      >
+        {isOpen && !confirmReq && nativeAvCapability && (
+          <div
+            className="ms-sheet whisper"
+            title={nativeAvCapability.title}
+            style={{
+              width: "auto",
+              padding: "3px 10px",
+              borderRadius: 999,
+              fontSize: 11,
+              lineHeight: 1.35,
+              color: "var(--muted)",
+              letterSpacing: "0.01em",
+              userSelect: "none",
+            }}
+          >
+            {nativeAvCapability.label}
+          </div>
+        )}
+
         <HudSheets
           isOpen={isOpen}
           confirmReq={confirmReq}

@@ -5,6 +5,7 @@
 export const BARGE_IN_VOICE_HINT = "打断中，请说纠偏…";
 export const BARGE_IN_DRAFT_HINT = "已打断，确认后回车纠偏";
 export const STEER_SENT_TOAST = "已发送纠偏";
+export const STEER_APPLIED_TOAST = "已接收纠偏";
 
 const ZH_IMMEDIATE_STOP_UNITS = [
   "停止执行",
@@ -157,11 +158,17 @@ export function humanizeNoticeText(
   }
   if (/^max_steps_reached$/i.test(text)) return "已达到最大执行步数，任务已停止。";
   if (/^human pointer takeover detected/i.test(text)) return "检测到你移动了鼠标，已自动暂停并交还控制权。";
+  if (/\brepeated_scroll_no_progress\b/i.test(text)) {
+    return "页面已滚动到底或顶部，画面无变化。";
+  }
   if (/loop guard triggered:\s*repeated type_text\b/i.test(text)) {
     return "检测到连续重复输入相同内容，已自动停止。";
   }
   if (/loop guard triggered:\s*repeated scroll\b/i.test(text)) {
     return "画面未变化，已自动停止重复滚动。";
+  }
+  if (/loop guard triggered:\s*repeated annotate\b/i.test(text)) {
+    return "画面未变化，已自动停止重复标注。";
   }
   if (/loop guard triggered|repeated identical clicks|repeated click/i.test(text)) {
     return "画面未变化，已自动停止重复点击。";

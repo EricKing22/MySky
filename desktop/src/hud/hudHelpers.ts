@@ -23,7 +23,16 @@ export type HudMood = "offline" | "confirm" | "listening" | "waiting" | "running
 
 export type SpeechStartAction = "barge_in" | "listen";
 
-export type VoiceFinalRoute = "stop" | "steer" | "start" | "draft" | "resume" | "ignore";
+export type VoiceFinalRoute =
+  | "stop"
+  | "steer"
+  | "ack_applied"
+  | "start"
+  | "draft"
+  | "resume"
+  | "ignore";
+
+export type BargeInHoldReason = "draft" | "error";
 
 export type TextSubmitRoute = "start" | "steer" | "ignore";
 
@@ -53,10 +62,18 @@ function isMatchingBargeInRun(
  *
  * Priority order:
  * 1. Deterministic emergency stop ALWAYS wins (active or idle).
- * 2. Empty / noise / incomplete / discarded utterances resume a prior active barge-in
+ * 2. Explicit audio transport/chunk/model errors (`audioError`) ALWAYS return `ignore`
+ *    (outranking `suppressed`, `appliedSteer`, and `dropped`) so an audio error can NEVER
+ *    auto-resume a paused barge-in task or dispatch a steer/start.
+ * 3. Gateway-suppressed finals resume a prior active barge-in for the SAME run
+ *    (unless a newer speech onset is already active), even if `appliedSteer` is set.
+ * 4. Native-audio `appliedSteer` finals (already merged on the persistent WS by the gateway)
+ *    return `ack_applied` while active so HUD updates copy and clears local `bargeInActive`
+ *    without duplicating `task.steer` or prematurely sending `task.resume` (and `ignore` if idle).
+ * 5. Empty / noise / incomplete / discarded utterances resume a prior active barge-in
  *    for the SAME run (unless a newer speech onset is already active) so coughs never freeze a task.
- * 3. Valid utterances respect `voiceAutoSend` (`draft` vs immediate dispatch).
- * 4. Immediate dispatch sends `steer` when a task is active (never restarting via `start`),
+ * 6. Valid utterances respect `voiceAutoSend` (`draft` vs immediate dispatch).
+ * 7. Immediate dispatch sends `steer` when a task is active (never restarting via `start`),
  *    and `start` only when idle.
  */
 export function decideVoiceFinalRoute(params: {
@@ -65,15 +82,34 @@ export function decideVoiceFinalRoute(params: {
   bargeInActive: boolean;
   voiceAutoSend: boolean;
   isStop: boolean;
+  audioError?: boolean;
+  suppressed?: boolean;
+  appliedSteer?: boolean;
   isNoise?: boolean;
   audioIncomplete?: boolean;
   discarded?: boolean;
+  holdReason?: BargeInHoldReason | null;
   hasNewerActiveSpeech?: boolean;
   bargeInRunId?: number | null;
   currentRunId?: number | null;
 }): VoiceFinalRoute {
   if (params.isStop) {
     return "stop";
+  }
+  if (params.audioError) {
+    return "ignore";
+  }
+  const canResumeBargeIn =
+    params.statusActive &&
+    params.bargeInActive &&
+    !params.holdReason &&
+    !params.hasNewerActiveSpeech &&
+    isMatchingBargeInRun(params.bargeInRunId, params.currentRunId);
+  if (params.suppressed) {
+    return canResumeBargeIn ? "resume" : "ignore";
+  }
+  if (params.appliedSteer && !params.audioIncomplete && !params.discarded) {
+    return params.statusActive ? "ack_applied" : "ignore";
   }
   const clean = params.text.trim();
   const dropped =
@@ -82,20 +118,29 @@ export function decideVoiceFinalRoute(params: {
     !clean ||
     Boolean(params.isNoise);
   if (dropped) {
-    if (
-      params.statusActive &&
-      params.bargeInActive &&
-      !params.hasNewerActiveSpeech &&
-      isMatchingBargeInRun(params.bargeInRunId, params.currentRunId)
-    ) {
-      return "resume";
-    }
-    return "ignore";
+    return canResumeBargeIn ? "resume" : "ignore";
   }
   if (!params.voiceAutoSend) {
     return "draft";
   }
   return params.statusActive ? "steer" : "start";
+}
+
+/**
+ * Map a `transcript.final` error reason into concise Chinese warning copy without
+ * releasing an active barge-in pause.
+ */
+export function formatAudioFinalErrorToast(
+  error: string,
+  opts: { statusActive: boolean; bargeInActive: boolean },
+): string {
+  if (opts.statusActive && opts.bargeInActive) {
+    return "语音传输异常，任务已保持暂停，请重试或改用文字";
+  }
+  if (error.trim() === "idle_asr_unavailable") {
+    return "当前仅支持任务中语音打断，请先文字输入目标";
+  }
+  return "语音识别异常，请重试";
 }
 
 /**
@@ -123,6 +168,7 @@ export function shouldResumeBargeInOnTeardown(params: {
   bargeInActive: boolean;
   stoppingTask?: boolean;
   gracefulDrainActive?: boolean;
+  holdReason?: BargeInHoldReason | null;
   bargeInRunId?: number | null;
   currentRunId?: number | null;
 }): boolean {
@@ -131,6 +177,7 @@ export function shouldResumeBargeInOnTeardown(params: {
       params.bargeInActive &&
       !params.stoppingTask &&
       !params.gracefulDrainActive &&
+      !params.holdReason &&
       isMatchingBargeInRun(params.bargeInRunId, params.currentRunId),
   );
 }
@@ -323,6 +370,51 @@ export function deriveBriefText(params: {
   if (params.hasPendingStart) return "发送中…";
   if (params.voiceActive) return params.voiceHint || "聆听中";
   return "";
+}
+
+export interface NativeAvCapabilitySummary {
+  label: string;
+  title: string;
+}
+
+/**
+ * Build a minimal read-only label & tooltip when the gateway/daemon advertises
+ * Skydive-17 action protocol or native full-duplex AV streaming capabilities.
+ * Returns `null` for legacy/standard gateways so the HUD stays visually untouched.
+ */
+export function formatNativeAvCapability(
+  status:
+    | Pick<HudStatus, "action_format" | "native_audio_stream" | "video_stream_fps">
+    | null
+    | undefined,
+): NativeAvCapabilitySummary | null {
+  if (!status) return null;
+  const isSkydive17 = status.action_format === "skydive_17";
+  const hasNativeAudio = status.native_audio_stream === true;
+  const rawFps = status.video_stream_fps;
+  const hasVideoFps = typeof rawFps === "number" && Number.isFinite(rawFps) && rawFps > 0;
+  if (!isSkydive17 && !hasNativeAudio && !hasVideoFps) {
+    return null;
+  }
+  const labelParts: string[] = [];
+  const titleParts: string[] = [];
+  if (isSkydive17) {
+    labelParts.push("Skydive-17");
+    titleParts.push("Skydive-17 原生动作协议");
+  }
+  if (hasNativeAudio) {
+    labelParts.push("原生音频");
+    titleParts.push("原生全双工音频直通");
+  }
+  if (hasVideoFps) {
+    const fpsText = Number.isInteger(rawFps) ? String(rawFps) : String(Number(rawFps.toFixed(1)));
+    labelParts.push(`${fpsText}fps`);
+    titleParts.push(`视频流 ${fpsText} FPS`);
+  }
+  return {
+    label: labelParts.join(" · "),
+    title: `全双工能力：${titleParts.join(" · ")}`,
+  };
 }
 
 export function computeHudLayout(params: {

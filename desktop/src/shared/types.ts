@@ -3,6 +3,7 @@ export type DuplexMode = "single" | "dual";
 export type VoiceChannel = "gateway" | "off";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
+export type ActionFormat = "skydive_17" | "json";
 
 export interface ConfirmRequest {
   request_id: string;
@@ -24,6 +25,9 @@ export interface HudStatus {
   run_id?: number;
   status_seq?: number;
   client_req_id?: string | null;
+  readonly action_format?: ActionFormat;
+  readonly native_audio_stream?: boolean;
+  readonly video_stream_fps?: number;
 }
 
 export interface UiSettings {
@@ -74,7 +78,26 @@ export interface GatewayProbeResult {
   duplex_modes?: string[];
   duplex_streaming?: boolean;
   live_steering?: boolean;
+  readonly action_format?: ActionFormat;
+  readonly native_audio_stream?: boolean;
+  readonly video_stream_fps?: number;
   grounding_model?: string;
+  error?: string;
+}
+
+export interface AudioTranscriptEvent {
+  type: "transcript.partial" | "transcript.final";
+  text?: string;
+  is_stop?: boolean;
+  suppressed?: boolean;
+  bytes?: number;
+  reason?: string;
+  chunk_index?: number;
+  chunk_truncated?: boolean;
+  utterance_id?: string | number;
+  audio_incomplete?: boolean;
+  native_audio?: boolean;
+  applied_steer?: boolean;
   error?: string;
 }
 

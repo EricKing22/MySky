@@ -349,6 +349,12 @@ function createHudWindow() {
   if (process.platform === "darwin") {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
+  if (typeof win.setContentProtection === "function") {
+    // Exclude the floating HUD overlay (and its running spinner) from OS screen captures
+    // (macOS NSWindow.sharingType = .none; Windows WDA_EXCLUDEFROMCAPTURE) so screen
+    // capture / frame_digest / VLM grounding observe only the underlying desktop.
+    win.setContentProtection(true);
+  }
   win.setAlwaysOnTop(true, "screen-saver");
   lockWindowNavigation(win);
 
