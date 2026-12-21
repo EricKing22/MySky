@@ -1,6 +1,14 @@
 import type React from "react";
 import type { ConfirmRequest, DuplexMode, EngineState } from "../shared/types";
-import { DismissGlyph, HaltGlyph, LevelBars, MenuGlyph, SubmitGlyph, VoiceGlyph } from "./Glyphs";
+import {
+  DismissGlyph,
+  HaltGlyph,
+  LevelBars,
+  MenuGlyph,
+  SubmitGlyph,
+  TraceGlyph,
+  VoiceGlyph,
+} from "./Glyphs";
 import type { HudMood } from "./hudHelpers";
 
 export interface HudPillProps {
@@ -133,12 +141,22 @@ export function HudPill(props: HudPillProps) {
             </button>
           ) : (
             <>
+              {window.myskyDesktop && (
+                <button
+                  type="button"
+                  className="ms-icon-btn subtle"
+                  onClick={() => window.myskyDesktop?.openTrace()}
+                  title="模型返回日志"
+                >
+                  <TraceGlyph size={14} />
+                </button>
+              )}
               <button
                 type="button"
                 className="ms-icon-btn subtle"
                 onClick={onOpenMenu}
                 onContextMenu={onOpenMenu}
-                title="更多选项（设置 / 置顶 / 录制 / 退出）"
+                title="更多选项（日志 / 设置 / 置顶 / 录制 / 退出）"
               >
                 <MenuGlyph size={14} />
               </button>

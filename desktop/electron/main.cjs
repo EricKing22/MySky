@@ -39,12 +39,14 @@ app.setPath("sessionData", DATA_DIR);
 const shell = {
   hud: null,
   settings: null,
+  trace: null,
   daemonChild: null,
   daemonOrigin: "",
   daemonWs: "",
   uiToken: "",
   runtimeKind: "desktop",
   pinned: true,
+  tracePinned: true,
   expanded: false,
   stoleAppFocus: false,
   clientFocusEpoch: 0,
@@ -278,12 +280,16 @@ function isAuthorizedIpc(event, expectedWin) {
 }
 
 function isAnyShellWindow(event) {
-  return isAuthorizedIpc(event, shell.hud) || isAuthorizedIpc(event, shell.settings);
+  return (
+    isAuthorizedIpc(event, shell.hud) ||
+    isAuthorizedIpc(event, shell.settings) ||
+    isAuthorizedIpc(event, shell.trace)
+  );
 }
 
 function currentWorkArea() {
   const display =
-    shell.hud && !shell.hud.isDestroyed()
+    shell.hud && !shell.hud.isDestroyed() && typeof shell.hud.getBounds === "function"
       ? screen.getDisplayMatching(shell.hud.getBounds())
       : screen.getPrimaryDisplay();
   return display.workArea;
@@ -419,6 +425,89 @@ function openPreferencesWindow() {
   win.loadURL(`${shell.daemonOrigin}/settings.html`);
 }
 
+function applyTracePinState(nextPinned) {
+  shell.tracePinned = Boolean(nextPinned);
+  if (shell.trace && !shell.trace.isDestroyed() && typeof shell.trace.setAlwaysOnTop === "function") {
+    shell.trace.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
+  }
+}
+
+function showTraceWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  if (
+    process.platform === "darwin" &&
+    shell.tracePinned &&
+    typeof win.showInactive === "function"
+  ) {
+    win.showInactive();
+    return;
+  }
+  win.show();
+  win.focus();
+}
+
+function openTraceWindow() {
+  if (shell.trace && !shell.trace.isDestroyed()) {
+    if (typeof shell.trace.isMinimized === "function" && shell.trace.isMinimized()) {
+      shell.trace.restore();
+    }
+    showTraceWindow(shell.trace);
+    return;
+  }
+
+  const area = currentWorkArea();
+  const width = Math.min(480, Math.max(400, area.width - 80));
+  const height = Math.min(600, Math.max(400, area.height - 96));
+  const win = new BrowserWindow({
+    width,
+    height,
+    minWidth: 400,
+    minHeight: 340,
+    x: area.x + area.width - width - 20,
+    y: area.y + 44,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: true,
+    resizable: true,
+    alwaysOnTop: shell.tracePinned,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_ENTRY,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+  if (typeof win.setContentProtection === "function") {
+    win.setContentProtection(true);
+  }
+  if (typeof win.setAlwaysOnTop === "function") {
+    win.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
+  }
+  lockWindowNavigation(win);
+  win.once("ready-to-show", () => {
+    showTraceWindow(win);
+  });
+  win.on("close", (ev) => {
+    if (!shell.shuttingDown) {
+      ev.preventDefault();
+      win.hide();
+    }
+  });
+  win.on("closed", () => {
+    shell.trace = null;
+  });
+
+  shell.trace = win;
+  win.loadURL(`${shell.daemonOrigin}/trace.html`);
+}
+
 function configurePermissions() {
   if (!session || !session.defaultSession) return;
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
@@ -452,7 +541,11 @@ function releaseHudFocus() {
   if (!shell.hud || shell.hud.isDestroyed()) return;
   const wasFocused = Boolean(
     shell.stoleAppFocus ||
-      (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()),
+      (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()) ||
+      (shell.trace &&
+        !shell.trace.isDestroyed() &&
+        typeof shell.trace.isFocused === "function" &&
+        shell.trace.isFocused()),
   );
   if (typeof shell.hud.blur === "function") shell.hud.blur();
   if (!shell.expanded) {
@@ -466,9 +559,24 @@ function releaseHudFocus() {
           shell.settings.isVisible(),
       );
       if (!settingsVisible && typeof app.hide === "function") {
+        const traceVisible = Boolean(
+          shell.trace &&
+            !shell.trace.isDestroyed() &&
+            typeof shell.trace.isVisible === "function" &&
+            shell.trace.isVisible(),
+        );
         app.hide();
         if (typeof shell.hud.showInactive === "function") {
           shell.hud.showInactive();
+        }
+        if (
+          traceVisible &&
+          shell.tracePinned &&
+          shell.trace &&
+          !shell.trace.isDestroyed() &&
+          typeof shell.trace.showInactive === "function"
+        ) {
+          shell.trace.showInactive();
         }
       }
     }
@@ -599,6 +707,10 @@ function registerIpcEndpoints() {
       },
       { type: "separator" },
       {
+        label: "模型返回日志…",
+        click: () => openTraceWindow(),
+      },
+      {
         label: "偏好设置…",
         click: () => openPreferencesWindow(),
       },
@@ -614,6 +726,11 @@ function registerIpcEndpoints() {
     Menu.buildFromTemplate(items).popup({ window: shell.hud });
   });
 
+  ipcMain.on("hud:open-trace", (event) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    openTraceWindow();
+  });
+
   ipcMain.on("settings:close", (event) => {
     if (!isAuthorizedIpc(event, shell.settings)) return;
     shell.settings.hide();
@@ -622,6 +739,24 @@ function registerIpcEndpoints() {
   ipcMain.on("settings:minimize", (event) => {
     if (!isAuthorizedIpc(event, shell.settings)) return;
     shell.settings.minimize();
+  });
+
+  ipcMain.on("trace:close", (event) => {
+    if (!isAuthorizedIpc(event, shell.trace)) return;
+    shell.trace.hide();
+  });
+
+  ipcMain.on("trace:minimize", (event) => {
+    if (!isAuthorizedIpc(event, shell.trace)) return;
+    shell.trace.minimize();
+  });
+
+  ipcMain.handle("trace:set-pinned", (event, nextPinned) => {
+    if (!isAuthorizedIpc(event, shell.trace)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    applyTracePinState(nextPinned);
+    return shell.tracePinned;
   });
 }
 

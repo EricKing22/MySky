@@ -56,6 +56,21 @@ export function MenuGlyph({ size = 14 }: { size?: number }) {
   );
 }
 
+export function TraceGlyph({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <rect x="3" y="4" width="14" height="12" rx="2.4" stroke="currentColor" strokeWidth="1.6" />
+      <path
+        d="M6.5 8.5 8.7 10.5 6.5 12.5M10.5 12.5h3"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function LevelBars({ level, connecting }: { level: number; connecting?: boolean }) {
   const weights = [0.5, 0.9, 1.0, 0.72, 0.48];
   const base = connecting ? 0.14 : Math.max(0.16, Math.min(1, level * 5.2));

@@ -359,6 +359,7 @@ class MySkyController:
         on_barge_in_change: Callable[[bool], None] | None = None,
         on_transcript: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         on_capabilities_change: Callable[[dict[str, Any]], None] | None = None,
+        on_trace: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.runtime = runtime
         self.settings = settings
@@ -367,6 +368,7 @@ class MySkyController:
         self._on_barge_in_change = on_barge_in_change
         self.on_transcript = on_transcript
         self._on_capabilities_change = on_capabilities_change
+        self._on_trace = on_trace
         self.guard = self._new_guard()
         self.monitor = self._new_monitor()
         self.revision = 0
@@ -374,6 +376,11 @@ class MySkyController:
         self._active_token: _RunToken | None = None
         self._active_ws: Any = None
         self._active_state: _GoalLoopState | None = None
+
+    def _emit_trace(self, event: dict[str, Any]) -> None:
+        if self._on_trace is not None:
+            with contextlib.suppress(Exception):
+                self._on_trace(event)
 
     @property
     def has_active_session(self) -> bool:
@@ -958,6 +965,7 @@ class MySkyController:
         ws: Any,
         state: _GoalLoopState,
         *,
+        step: int | None = None,
         action_id: str,
         reason: str,
         wire_detail: str,
@@ -971,6 +979,17 @@ class MySkyController:
             action_id=action_id, ok=False, detail=wire_detail, blocked=blocked, denied=denied
         )
         state.receipts.append(local_receipt)
+        self._emit_trace(
+            {
+                "kind": "step.result",
+                **({"step": step} if step is not None else {}),
+                "action_id": action_id,
+                "ok": False,
+                "blocked": blocked,
+                "denied": denied,
+                "detail": reason,
+            }
+        )
         await self._ws_send_json(ws, state, {"type": "action.receipt", **wire_receipt.to_dict()})
 
     async def _reject_action(
@@ -987,6 +1006,7 @@ class MySkyController:
         await self._emit_rejected_receipt(
             ws,
             state,
+            step=step,
             action_id=action_id,
             reason=reason,
             wire_detail=self._wire_rejection_code(reason, blocked=blocked, denied=denied),
@@ -2659,7 +2679,38 @@ class MySkyController:
             reply, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step}"
         )
         if prop_err is not None:
+            self._emit_trace(
+                {
+                    "kind": "step.error",
+                    "step": step,
+                    "detail": f"gateway_error: {prop_err}",
+                    "raw": {
+                        k: reply.get(k)
+                        for k in ("type", "detail", "error", "model", "action")
+                        if k in reply
+                    },
+                }
+            )
             return None, state.fail(step, f"gateway_error: {prop_err}"), False
+        assert proposal is not None
+        raw_lat = reply.get("latency_ms")
+        model_latency_ms = (
+            round(float(raw_lat), 1)
+            if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
+            else None
+        )
+        self._emit_trace(
+            {
+                "kind": "step.proposal",
+                "step": step,
+                "action_id": proposal[0],
+                "model": str(reply.get("model") or ""),
+                "model_latency_ms": model_latency_ms,
+                "action": proposal[1].to_dict(),
+                "window_app": frame.window_app or frame.window_owner,
+                "window_title": frame.window_title,
+            }
+        )
         return proposal, None, False
 
     async def _handle_reobserve_on_title_change(
@@ -2738,8 +2789,38 @@ class MySkyController:
                     msg, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step + 1}"
                 )
                 if prop_err is not None:
+                    self._emit_trace(
+                        {
+                            "kind": "step.error",
+                            "step": step + 1,
+                            "detail": f"gateway_error: {prop_err}",
+                            "raw": {
+                                k: msg.get(k)
+                                for k in ("type", "detail", "error", "model", "action")
+                                if k in msg
+                            },
+                        }
+                    )
                     return state.fail(step, f"gateway_error: {prop_err}")
                 assert proposal is not None
+                raw_lat = msg.get("latency_ms")
+                model_latency_ms = (
+                    round(float(raw_lat), 1)
+                    if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
+                    else None
+                )
+                self._emit_trace(
+                    {
+                        "kind": "step.proposal",
+                        "step": step + 1,
+                        "action_id": proposal[0],
+                        "model": str(msg.get("model") or ""),
+                        "model_latency_ms": model_latency_ms,
+                        "action": proposal[1].to_dict(),
+                        "window_app": frame.window_app or frame.window_owner,
+                        "window_title": frame.window_title,
+                    }
+                )
                 state.prefetched_proposal = (frame, proposal[0], proposal[1])
                 return "proposal"
             if mtype == "turn.ignored":
@@ -3015,6 +3096,19 @@ class MySkyController:
         if action.kind is ActionKind.OPEN_APP and receipt.ok:
             state.post_open_app_settle = True
         state.receipts.append(receipt)
+        self._emit_trace(
+            {
+                "kind": "step.result",
+                "step": step,
+                "action_id": receipt.action_id,
+                "action": action.to_dict(),
+                "ok": receipt.ok,
+                "blocked": receipt.blocked,
+                "denied": receipt.denied,
+                "detail": receipt.detail,
+                "exec_latency_ms": round(receipt.latency_ms, 1),
+            }
+        )
         if self._on_step is not None:
             with contextlib.suppress(Exception):
                 self._on_step(step, action, receipt)

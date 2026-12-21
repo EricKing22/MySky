@@ -109,6 +109,34 @@ export interface NoticeItem {
   step?: number;
 }
 
+export interface TraceEvent {
+  id: number;
+  ts_ms: number;
+  kind: "run.start" | "step.proposal" | "step.result" | "step.error" | "run.end";
+  run_id: number;
+  goal?: string;
+  duplex_mode?: DuplexMode;
+  work_mode?: WorkMode;
+  gateway_url?: string;
+  step?: number;
+  action_id?: string;
+  model?: string;
+  model_latency_ms?: number | null;
+  exec_latency_ms?: number | null;
+  action?: Record<string, unknown>;
+  window_app?: string;
+  window_title?: string;
+  ok?: boolean;
+  blocked?: boolean;
+  denied?: boolean;
+  detail?: string;
+  raw?: unknown;
+  completed?: boolean;
+  steps?: number;
+  reason?: string;
+  elapsed_ms?: number | null;
+}
+
 export interface ShellConfig {
   daemonHttp: string;
   daemonWs: string;
@@ -136,8 +164,12 @@ export interface MySkyDesktopBridge {
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
   releaseFocus: (opts?: { ifCollapsed?: boolean; epoch?: number }) => void;
+  openTrace: () => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
+  closeTrace: () => void;
+  minimizeTrace: () => void;
+  setTracePinned: (pinned: boolean) => Promise<boolean>;
   onToggleRecording: (cb: () => void) => () => void;
   onSetDuplexMode: (cb: (mode: DuplexMode) => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;

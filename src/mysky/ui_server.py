@@ -747,6 +747,50 @@ class UiControlHub:
         self._cached_native_audio_stream: bool = False
         self._cached_video_stream_fps: float = 0.0
         self._cached_external_asr_configured: bool | None = None
+        self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=250)
+        self._trace_lock = threading.Lock()
+        self._trace_seq: int = 0
+
+    def traces_list(self) -> list[dict[str, Any]]:
+        with self._trace_lock:
+            return list(self._traces)
+
+    def _append_trace(self, event: dict[str, Any]) -> dict[str, Any]:
+        with self._trace_lock:
+            self._trace_seq += 1
+            entry: dict[str, Any] = {
+                "id": self._trace_seq,
+                "ts_ms": int(time.time() * 1000),
+                **event,
+            }
+            self._traces.append(entry)
+            return entry
+
+    def record_trace_sync(
+        self,
+        event: dict[str, Any],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> dict[str, Any]:
+        entry = self._append_trace(event)
+        payload = {"type": "trace.event", "event": entry}
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                asyncio.run_coroutine_threadsafe(self.broadcast(payload), loop)
+        else:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self.broadcast(payload))
+        return entry
+
+    async def record_trace_async(self, event: dict[str, Any]) -> dict[str, Any]:
+        entry = self._append_trace(event)
+        await self.broadcast({"type": "trace.event", "event": entry})
+        return entry
+
+    async def clear_traces(self) -> None:
+        with self._trace_lock:
+            self._traces.clear()
+        await self.broadcast({"type": "trace.cleared"})
 
     @property
     def audio_settings(self) -> AudioSettings:
@@ -1212,6 +1256,21 @@ class UiControlHub:
                         }
                     )
 
+        def _on_trace(ev: dict[str, Any]) -> None:
+            self.record_trace_sync({"run_id": run_id, **ev}, loop=loop)
+
+        self.record_trace_sync(
+            {
+                "kind": "run.start",
+                "run_id": run_id,
+                "goal": clean_goal,
+                "duplex_mode": ui_cfg.duplex_mode,
+                "work_mode": ui_cfg.work_mode,
+                "gateway_url": ui_cfg.gateway_url,
+            },
+            loop=loop,
+        )
+
         controller = MySkyController(
             self._make_runtime(),
             app_cfg,
@@ -1220,6 +1279,7 @@ class UiControlHub:
             on_barge_in_change=_on_barge_in_change,
             on_transcript=_on_transcript,
             on_capabilities_change=_on_capabilities_change,
+            on_trace=_on_trace,
         )
         ready_event = asyncio.Event()
         task = asyncio.create_task(
@@ -1416,6 +1476,8 @@ class UiControlHub:
         end_completed = False
         end_steps = 0
         end_reason = "cancelled"
+        end_reason_detail = "cancelled"
+        t_run_start = time.perf_counter()
         try:
             if prev_task is not None and not prev_task.done():
                 with contextlib.suppress(BaseException):
@@ -1426,6 +1488,7 @@ class UiControlHub:
             summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
             end_completed = summary.completed
             end_steps = summary.steps
+            end_reason_detail = summary.reason or ("done" if summary.completed else "failed")
             end_reason = _classify_end_reason_code(
                 completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
             )
@@ -1434,9 +1497,11 @@ class UiControlHub:
         except asyncio.CancelledError:
             controller.cancel()
             end_reason = "cancelled"
+            end_reason_detail = "cancelled"
             raise
         except Exception as exc:
             end_reason = f"error:{type(exc).__name__}"
+            end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
             if run_id == self._run_id:
                 await self.broadcast(
                     {
@@ -1447,6 +1512,17 @@ class UiControlHub:
                     }
                 )
         finally:
+            with contextlib.suppress(Exception):
+                await self.record_trace_async(
+                    {
+                        "kind": "run.end",
+                        "run_id": run_id,
+                        "completed": end_completed,
+                        "steps": end_steps,
+                        "reason": end_reason_detail,
+                        "elapsed_ms": round((time.perf_counter() - t_run_start) * 1000.0, 1),
+                    }
+                )
             await self._finalize_worker_run(
                 run_id,
                 recorder,
@@ -1668,6 +1744,15 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
         return ctx.hub.status_dict()
+
+    @app.get("/api/traces")
+    async def api_get_traces() -> dict[str, Any]:
+        return {"events": ctx.hub.traces_list(), "status": ctx.hub.status_dict()}
+
+    @app.delete("/api/traces")
+    async def api_clear_traces() -> dict[str, Any]:
+        await ctx.hub.clear_traces()
+        return {"ok": True}
 
     @app.post("/api/stop")
     async def api_stop() -> dict[str, Any]:
@@ -2146,6 +2231,10 @@ def _register_static_routes(app: FastAPI, dist_dir: pathlib.Path) -> None:
     @app.get("/settings.html", response_class=HTMLResponse)
     async def ui_settings_page() -> Response:
         return _serve_page(dist_dir, "settings.html")
+
+    @app.get("/trace.html", response_class=HTMLResponse)
+    async def ui_trace_page() -> Response:
+        return _serve_page(dist_dir, "trace.html")
 
     @app.get("/assets/{asset_path:path}")
     async def ui_assets(asset_path: str) -> Response:

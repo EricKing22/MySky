@@ -4,6 +4,7 @@ import type {
   DuplexMode,
   HudStatus,
   NoticeItem,
+  TraceEvent,
   UiSettings,
 } from "./types";
 
@@ -105,6 +106,8 @@ export interface HudClientCallbacks {
   onConfirmRequest: (req: ConfirmRequest | null, status?: HudStatus) => void;
   onConfirmResolved: (requestId: string, approved: boolean, status?: HudStatus) => void;
   onNotice: (item: NoticeItem) => void;
+  onTraceEvent?: (event: TraceEvent) => void;
+  onTraceCleared?: () => void;
 }
 
 export interface AudioFinalPayload {
@@ -496,6 +499,12 @@ export class MySkyHudClient {
           ok: msg.ok === undefined ? undefined : Boolean(msg.ok),
           step: typeof msg.step === "number" ? msg.step : undefined,
         });
+      } else if (mtype === "trace.event") {
+        if (msg.event && typeof msg.event === "object") {
+          this.cb.onTraceEvent?.(msg.event as TraceEvent);
+        }
+      } else if (mtype === "trace.cleared") {
+        this.cb.onTraceCleared?.();
       }
     };
 
