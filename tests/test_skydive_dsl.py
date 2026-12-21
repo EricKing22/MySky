@@ -275,6 +275,7 @@ def test_roundtrip_and_zero_json_prompts() -> None:
         DesktopAction(kind=ActionKind.DOUBLE_CLICK, target=NormCoord(200, 300)),
         DesktopAction(kind=ActionKind.RIGHT_CLICK, target=NormCoord(800, 150)),
         DesktopAction(kind=ActionKind.DRAG, target=NormCoord(10, 20), end_target=NormCoord(90, 80)),
+        DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=5, delta_x=-2),
         DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=-4, delta_x=1),
         DesktopAction(kind=ActionKind.TYPE_TEXT, text="MySky search", replace=True),
         DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "l")),
@@ -289,17 +290,35 @@ def test_roundtrip_and_zero_json_prompts() -> None:
         assert parsed.kind is action.kind
         assert parsed.target == action.target
         assert parsed.end_target == action.end_target
+        assert parsed.delta_x == action.delta_x
+        assert parsed.delta_y == action.delta_y
         assert parsed.text == action.text
         assert parsed.keys == action.keys
         assert parsed.replace == action.replace
 
-    # System prompt contains concise examples, zero JSON braces, and only lossless mouse buttons
+    # System prompt contains explicit scroll sign guidance, concise examples, zero JSON braces,
+    # and only lossless mouse buttons
+    assert (
+        "Scroll sign (CRITICAL — wheel delta, NOT CSS scrollY): "
+        "POSITIVE DY (`scroll 5` or `scroll +5`) scrolls UP toward the TOP of the page; "
+        "NEGATIVE DY (`scroll -5`) scrolls DOWN toward the BOTTOM of the page.\n"
+    ) in SKYDIVE_17_SYSTEM_PROMPT
     assert "move 420,310\nclick" in SKYDIVE_17_SYSTEM_PROMPT
     assert "hotkey spotlight\nsleep 300\ntext Safari\npress enter" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "\nscroll 5\n" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "\nscroll -5\n" in SKYDIVE_17_SYSTEM_PROMPT
     assert "\nstop" in SKYDIVE_17_SYSTEM_PROMPT
     assert "{" not in SKYDIVE_17_SYSTEM_PROMPT and "}" not in SKYDIVE_17_SYSTEM_PROMPT
     assert "middle" not in SKYDIVE_17_SYSTEM_PROMPT
     assert "drag [" not in SKYDIVE_17_SYSTEM_PROMPT
+
+    examples_section = SKYDIVE_17_SYSTEM_PROMPT.split("Examples:\n", maxsplit=1)[1]
+    example_blocks = [blk.strip() for blk in examples_section.split("\n---\n") if blk.strip()]
+    assert "scroll 5" in example_blocks
+    assert "scroll -5" in example_blocks
+    for block in example_blocks:
+        parsed_example = parse_skydive_to_desktop_action(block, platform_os="Darwin")
+        assert isinstance(parsed_example, DesktopAction)
 
     # History & user prompt contain zero JSON
     hist_entry = {
@@ -382,3 +401,52 @@ def test_strict_mouse_button_fidelity_multiclick_and_full_sequence_validation() 
     # Overflow wait timestamp rejected
     with pytest.raises(ProtocolError, match="valid finite range"):
         parse_skydive_to_desktop_action("wait 1e308")
+
+
+def test_scroll_sign_parsing_and_desktop_action_roundtrip() -> None:
+    cases = [
+        ("scroll +5", 5, 0, "scroll 5"),
+        ("scroll 5", 5, 0, "scroll 5"),
+        ("scroll -5", -5, 0, "scroll -5"),
+        ("scroll +5,-2", 5, -2, "scroll 5,-2"),
+        ("scroll +5, +2", 5, 2, "scroll 5,2"),
+        ("scroll+5", 5, 0, "scroll 5"),
+        ("scroll+5,-2", 5, -2, "scroll 5,-2"),
+        ("scroll +5.0", 5, 0, "scroll 5"),
+    ]
+    for raw, expected_dy, expected_dx, canonical_line in cases:
+        cmd = parse_skydive_line(raw)
+        assert cmd.verb is SkydiveVerb.SCROLL
+        assert (cmd.dy, cmd.dx) == (expected_dy, expected_dx)
+        assert cmd.to_line() == canonical_line
+
+        action = parse_skydive_to_desktop_action(raw)
+        assert action == DesktopAction(
+            kind=ActionKind.SCROLL,
+            delta_y=expected_dy,
+            delta_x=expected_dx,
+        )
+        roundtrip_dsl = desktop_action_to_skydive_program(action).to_text()
+        assert roundtrip_dsl == canonical_line
+        assert parse_skydive_to_desktop_action(roundtrip_dsl) == action
+
+    # Positive scroll clamping preserves upward sign (> 0); negative preserves downward (< 0)
+    up_clamped = parse_skydive_to_desktop_action("move 500,500\nscroll +50")
+    assert up_clamped == DesktopAction(
+        kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=20, delta_x=0
+    )
+    up_dsl = desktop_action_to_skydive_program(up_clamped).to_text()
+    assert up_dsl == "move 500,500\nscroll 20"
+    assert parse_skydive_to_desktop_action(up_dsl) == up_clamped
+
+    down_clamped = parse_skydive_to_desktop_action("move 500,500\nscroll -50")
+    assert down_clamped == DesktopAction(
+        kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=-20, delta_x=0
+    )
+    down_dsl = desktop_action_to_skydive_program(down_clamped).to_text()
+    assert down_dsl == "move 500,500\nscroll -20"
+    assert parse_skydive_to_desktop_action(down_dsl) == down_clamped
+
+    for bad in ("scroll +", "scroll +101", "scroll -101", "scroll +inf", "scroll +NaN"):
+        with pytest.raises(ProtocolError):
+            parse_skydive_line(bad)
