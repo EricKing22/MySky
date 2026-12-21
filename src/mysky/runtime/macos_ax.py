@@ -7,8 +7,10 @@ element tree for the verified foreground application window.
 Security and stability invariants:
 - Strictly read-only: never mutates target application accessibility attributes.
 - Strict window binding: verifies `CGWindowID` (via optional `_AXUIElementGetWindow`) and
-  exact `expected_window_title` before emitting any nodes; fails closed (`""`) on mismatch
-  or title-query IPC errors so another window of the same PID is never leaked.
+  `expected_window_title` before emitting any nodes (exact match when `CGWindowID` is absent;
+  verified `CGWindowID` also permits browser/app title suffixes and primary transient-overlay
+  segments); fails closed (`""`) on mismatch or title-query IPC errors so another window of
+  the same PID is never leaked.
 - Strict coordinate alignment: normalizes global Quartz logical-point rectangles
   (`AXFrame` or `AXPosition` + `AXSize`) against the active monitor's `CGDisplayBounds`,
   clipping off-screen and zero-area elements.
@@ -45,11 +47,13 @@ _K_CF_NUMBER_SINT64_TYPE = 4
 
 _K_AX_ERROR_SUCCESS = 0
 _K_AX_ERROR_ATTR_UNSUPPORTED = -25205
+_K_AX_ERROR_NOT_IMPLEMENTED = -25208
 _K_AX_ERROR_NO_VALUE = -25212
 _K_AX_ERROR_PARAM_ATTR_UNSUPPORTED = -25213
 _MISSING_AX_ERRORS: frozenset[int] = frozenset(
     {
         _K_AX_ERROR_ATTR_UNSUPPORTED,
+        _K_AX_ERROR_NOT_IMPLEMENTED,
         _K_AX_ERROR_NO_VALUE,
         _K_AX_ERROR_PARAM_ATTR_UNSUPPORTED,
     }
@@ -70,6 +74,7 @@ _MACOS_WINDOW_ID_RE = re.compile(
     r"^(?:(?:cgwin|macos):([1-9]\d*):([1-9]\d*)|cgdesktop:([1-9]\d*))$"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_TITLE_APP_SEPARATORS: tuple[str, ...] = (" - ", " \u2014 ", " \u2013 ")
 
 # Roles whose text/value/children must NEVER be read under any circumstance.
 _SECURE_ROLES: frozenset[str] = frozenset({"AXSecureTextField"})
@@ -358,6 +363,39 @@ def _box_contains_center(outer: NormalizedBox, inner: NormalizedBox) -> bool:
     return outer.x1 <= inner.cx <= outer.x2 and outer.y1 <= inner.cy <= outer.y2
 
 
+def _title_matches_expected(
+    ax_title: str,
+    expected_title: str,
+    *,
+    allow_app_suffix: bool = False,
+) -> bool:
+    """Match an AX window title against `expected_title`.
+
+    Requires strict exact equality unless `allow_app_suffix=True` (only after `CGWindowID`
+    is verified), in which case browser/app suffixes (`" - "`, `" \u2014 "`, `" \u2013 "`) and the
+    primary segment of `desktop.py`'s same-PID transient-overlay join (`"Main | Overlay"`)
+    are also accepted.
+    """
+    actual = ax_title.strip()
+    expected = expected_title.strip()
+    if not expected or not actual:
+        return False
+    if actual == expected:
+        return True
+    if not allow_app_suffix:
+        return False
+    if any(actual.startswith(f"{expected}{sep}") for sep in _TITLE_APP_SEPARATORS):
+        return True
+    if " | " in expected:
+        primary = expected.split(" | ", 1)[0].strip()
+        if primary and (
+            actual == primary
+            or any(actual.startswith(f"{primary}{sep}") for sep in _TITLE_APP_SEPARATORS)
+        ):
+            return True
+    return False
+
+
 class _AXTreeCollector:
     """Stateful single-pass accessibility tree collector enforcing safety, binding, and budgets."""
 
@@ -370,7 +408,7 @@ class _AXTreeCollector:
         expected_window_id: int | None = None,
         expected_window_title: str = "",
         max_nodes: int = 120,
-        max_depth: int = 8,
+        max_depth: int = 14,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
@@ -422,15 +460,21 @@ class _AXTreeCollector:
         return title_res, desc_res
 
     def _window_matches_expected(self, win: Any, title_res: AttrResult) -> bool:
+        wid_matched = False
         if self._expected_window_id is not None:
             if not self._provider.supports_window_id():
                 return False
             actual_wid = self._provider.window_id(win)
             if self._is_timed_out() or actual_wid != self._expected_window_id:
                 return False
+            wid_matched = True
         if not self._expected_window_title:
             return True
-        return title_res.ok and title_res.value.strip() == self._expected_window_title
+        return title_res.ok and _title_matches_expected(
+            title_res.value,
+            self._expected_window_title,
+            allow_app_suffix=wid_matched,
+        )
 
     def _select_root_window(self, app_node: Any) -> Any | None:
         """Select the exact window matching `expected_window_id` / `expected_window_title`, or fail closed."""
@@ -828,7 +872,7 @@ def extract_ax_tree_from_provider(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 8,
+    max_depth: int = 14,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,
@@ -865,6 +909,9 @@ class _MacOSCTypesAXProvider:
         self._cf_array_type_id = int(self._cf.CFArrayGetTypeID())
         self._cf_bool_type_id = int(self._cf.CFBooleanGetTypeID())
         self._cf_number_type_id = int(self._cf.CFNumberGetTypeID())
+        self._cf_null_type_id: int | None = (
+            int(self._cf.CFNullGetTypeID()) if hasattr(self._cf, "CFNullGetTypeID") else None
+        )
         self._ax_element_type_id = int(self._as.AXUIElementGetTypeID())
         self._ax_value_type_id = int(self._as.AXValueGetTypeID())
         self._attr_lock = threading.Lock()
@@ -890,6 +937,9 @@ class _MacOSCTypesAXProvider:
         cf.CFBooleanGetTypeID.restype = ctypes.c_size_t
         cf.CFNumberGetTypeID.argtypes = []
         cf.CFNumberGetTypeID.restype = ctypes.c_size_t
+        if hasattr(cf, "CFNullGetTypeID"):
+            cf.CFNullGetTypeID.argtypes = []
+            cf.CFNullGetTypeID.restype = ctypes.c_size_t
 
         cf.CFStringCreateWithCString.argtypes = [
             ctypes.c_void_p,
@@ -1041,6 +1091,11 @@ class _MacOSCTypesAXProvider:
         if ref is None:
             return AttrResult(value="", ok=False, missing=True)
         try:
+            if (
+                self._cf_null_type_id is not None
+                and int(self._cf.CFGetTypeID(ref)) == self._cf_null_type_id
+            ):
+                return AttrResult(value="", ok=False, missing=True)
             ok, text = self._cf_to_str(ref)
             return AttrResult(value=text, ok=ok, missing=False)
         finally:
@@ -1266,7 +1321,7 @@ def extract_macos_ax_tree(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 8,
+    max_depth: int = 14,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,

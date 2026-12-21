@@ -50,6 +50,7 @@ from mysky.runtime import (
 )
 from mysky.runtime.macos_ax import (
     _K_AX_ERROR_NO_VALUE,
+    _K_AX_ERROR_NOT_IMPLEMENTED,
     _K_AX_ERROR_SUCCESS,
     _K_AX_VALUE_CGPOINT,
     _K_AX_VALUE_CGRECT,
@@ -596,6 +597,7 @@ def test_same_pid_cross_window_binding_and_desktop_6_field_protection() -> None:
         assert kwargs["pid"] == 500
         assert kwargs["expected_window_id"] == 1001
         assert kwargs["expected_window_title"] == "Normal"
+        assert kwargs["max_depth"] == 14
         return '[e1] button "OK" @(500,500) [450,480,550,520]'
 
     with (
@@ -1189,7 +1191,7 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
         monkeypatch.delenv(key, raising=False)
     default_ax = AxTreeSettings.from_env()
     assert default_ax == AxTreeSettings(
-        enabled=True, max_nodes=120, max_depth=8, timeout_ms=80, max_chars=3200
+        enabled=True, max_nodes=120, max_depth=14, timeout_ms=80, max_chars=3200
     )
 
     monkeypatch.setenv("MYSKY_AX_TREE_ENABLED", "false")
@@ -1525,3 +1527,566 @@ def test_bench_ax_tree_ab_virtual_mock_modes(
     e2e_rows = json.loads(out_e2e.read_text(encoding="utf-8"))
     assert len(e2e_rows) == 6
     assert all(r["completed"] is True for r in e2e_rows)
+
+
+def test_chrome_app_suffix_and_overlay_joined_title_binding_and_fail_closed() -> None:
+    guard = SafetyGuard(SafetySettings())
+
+    def _make_chrome_win(
+        title: str,
+        *,
+        window_id: int | None = 26299,
+        description: str = "",
+        title_missing: bool = False,
+        title_error: bool = False,
+    ) -> _FakeNode:
+        return _FakeNode(
+            role="AXWindow",
+            title=title,
+            description=description,
+            title_missing=title_missing,
+            title_error=title_error,
+            window_id=window_id,
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(role="AXButton", title="Submit Probe", frame=(400.0, 400.0, 200.0, 60.0))
+            ],
+        )
+
+    # 1. Verified CGWindowID accepts Chromium/browser app suffixes (hyphen, em-dash, en-dash).
+    for ax_title in (
+        "MySky Probe - Google Chrome",
+        "MySky Probe \u2014 Safari",
+        "MySky Probe \u2013 Arc",
+    ):
+        prov = _FakeAXProvider(root_win=_make_chrome_win(ax_title), supports_wid=True)
+        tree = extract_ax_tree_from_provider(
+            prov,
+            pid=700,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=26299,
+            expected_window_title="MySky Probe",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert prov.live_handles == {}
+        assert 'button "Submit Probe" @(500,430) [400,400,600,460]' in tree
+
+    # 2. Verified CGWindowID accepts desktop.py transient-overlay joined titles ("Main | Overlay").
+    for ax_title in (
+        "MySky Probe",
+        "MySky Probe - Google Chrome",
+        "MySky Probe \u2014 Firefox",
+    ):
+        prov = _FakeAXProvider(root_win=_make_chrome_win(ax_title), supports_wid=True)
+        tree = extract_ax_tree_from_provider(
+            prov,
+            pid=700,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=26299,
+            expected_window_title="MySky Probe | Translate this page?",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert prov.live_handles == {}
+        assert 'button "Submit Probe"' in tree
+
+    # 3. Fail-closed cases even when CGWindowID matches (unrelated tab, protected tab/desc, bad title).
+    for ax_title, exp_title, desc, title_missing, title_error in (
+        ("Other Tab - Google Chrome", "MySky Probe", "", False, False),
+        ("1Password - Google Chrome", "MySky Probe", "", False, False),
+        ("MySky Probe - Google Chrome", "MySky Probe", "1Password Autofill", False, False),
+        ("MySky Probe - ", "MySky Probe", "", False, False),
+        ("MySky Probe Extra", "MySky Probe", "", False, False),
+        ("Translate this page? - Google Chrome", " | Translate this page?", "", False, False),
+        ("MySky Probe - Google Chrome", "MySky Probe | Save password?", "", False, False),
+        ("", "MySky Probe", "", True, False),
+        ("MySky Probe - Google Chrome", "MySky Probe", "", False, True),
+    ):
+        prov = _FakeAXProvider(
+            root_win=_make_chrome_win(
+                ax_title,
+                window_id=26299,
+                description=desc,
+                title_missing=title_missing,
+                title_error=title_error,
+            ),
+            supports_wid=True,
+        )
+        assert (
+            extract_ax_tree_from_provider(
+                prov,
+                pid=700,
+                screen_bounds=(0, 0, 1000, 1000),
+                expected_window_id=26299,
+                expected_window_title=exp_title,
+                is_protected_title=guard.is_protected_window,
+            )
+            == ""
+        )
+        assert prov.live_handles == {}
+
+    # 4. Without CGWindowID (expected_window_id=None), suffix & overlay relaxation MUST NOT apply.
+    for ax_title, exp_title in (
+        ("MySky Probe - Google Chrome", "MySky Probe"),
+        ("MySky Probe", "MySky Probe | Translate this page?"),
+    ):
+        prov_no_wid = _FakeAXProvider(
+            root_win=_make_chrome_win(ax_title, window_id=26299), supports_wid=True
+        )
+        assert (
+            extract_ax_tree_from_provider(
+                prov_no_wid,
+                pid=700,
+                screen_bounds=(0, 0, 1000, 1000),
+                expected_window_id=None,
+                expected_window_title=exp_title,
+                is_protected_title=guard.is_protected_window,
+            )
+            == ""
+        )
+        assert prov_no_wid.live_handles == {}
+
+    # 5. Missing _AXUIElementGetWindow or mismatched CGWindowID remains strictly fail-closed.
+    prov_unsupported = _FakeAXProvider(
+        root_win=_make_chrome_win("MySky Probe - Google Chrome", window_id=26299),
+        supports_wid=False,
+    )
+    assert (
+        extract_ax_tree_from_provider(
+            prov_unsupported,
+            pid=700,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=26299,
+            expected_window_title="MySky Probe",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+    assert prov_unsupported.live_handles == {}
+
+    prov_wrong_wid = _FakeAXProvider(
+        root_win=_make_chrome_win("MySky Probe - Google Chrome", window_id=99999),
+        supports_wid=True,
+    )
+    assert (
+        extract_ax_tree_from_provider(
+            prov_wrong_wid,
+            pid=700,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=26299,
+            expected_window_title="MySky Probe",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+    assert prov_wrong_wid.live_handles == {}
+
+    # 6. Multi-window Chrome: focused window is another tab/window, target found in AXWindows.
+    other_chrome_win = _make_chrome_win("Other Tab - Google Chrome", window_id=11111)
+    target_chrome_win = _make_chrome_win("MySky Probe - Google Chrome", window_id=26299)
+    prov_multi = _FakeAXProvider(
+        root_win=other_chrome_win,
+        all_windows=[other_chrome_win, target_chrome_win],
+        supports_wid=True,
+    )
+    multi_tree = extract_ax_tree_from_provider(
+        prov_multi,
+        pid=700,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=26299,
+        expected_window_title="MySky Probe",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov_multi.live_handles == {}
+    assert 'button "Submit Probe" @(500,430) [400,400,600,460]' in multi_tree
+
+
+def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
+    # Chrome AXWebArea typically sits beneath 9-11 nested AXGroup containers.
+    web_controls = [
+        _FakeNode(role="AXButton", title="Run Probe", frame=(100.0, 200.0, 160.0, 40.0)),
+        _FakeNode(
+            role="AXTextField",
+            placeholder="Query",
+            value_text="MustNeverReadValue",
+            frame=(300.0, 200.0, 240.0, 40.0),
+        ),
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(role="AXLink", title="Nested Depth 14", frame=(600.0, 200.0, 160.0, 40.0))
+            ],
+        ),
+    ]
+    web_area = _FakeNode(
+        role="AXWebArea",
+        frame=(0.0, 80.0, 1000.0, 920.0),
+        children=web_controls,
+    )
+    cur = web_area
+    for _ in range(11):
+        cur = _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0), children=[cur])
+    chrome_win = _FakeNode(
+        role="AXWindow",
+        title="MySky Probe - Google Chrome",
+        window_id=26299,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[cur],
+    )
+
+    # Zero-config default max_depth=14 reaches depth 12 AXWebArea + depth 13/14 DOM controls.
+    prov_default = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
+    tree_default = extract_ax_tree_from_provider(
+        prov_default,
+        pid=701,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=26299,
+        expected_window_title="MySky Probe",
+    )
+    assert prov_default.live_handles == {}
+    assert 'button "Run Probe" @(180,220) [100,200,260,240]' in tree_default
+    assert 'text_field "Query" @(420,220) [300,200,540,240]' in tree_default
+    assert 'link "Nested Depth 14" @(680,220) [600,200,760,240]' in tree_default
+    assert "MustNeverReadValue" not in tree_default
+
+    # Legacy max_depth=8 truncated the entire AXWebArea subtree.
+    prov_shallow = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
+    assert (
+        extract_ax_tree_from_provider(
+            prov_shallow,
+            pid=701,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=26299,
+            expected_window_title="MySky Probe",
+            max_depth=8,
+        )
+        == ""
+    )
+    assert prov_shallow.live_handles == {}
+
+    # Chains strictly deeper than default max_depth=14 remain capped cleanly.
+    too_deep: _FakeNode = _FakeNode(
+        role="AXButton", title="Depth16Leaf", frame=(100.0, 100.0, 80.0, 30.0)
+    )
+    for _ in range(15):
+        too_deep = _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep])
+    deep_win = _FakeNode(
+        role="AXWindow", title="TooDeep", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep]
+    )
+    prov_cap = _FakeAXProvider(root_win=deep_win)
+    assert (
+        extract_ax_tree_from_provider(
+            prov_cap, pid=702, screen_bounds=(0, 0, 1000, 1000), expected_window_title="TooDeep"
+        )
+        == ""
+    )
+    assert prov_cap.live_handles == {}
+
+
+def test_ctypes_provider_text_area_cfnull_and_not_implemented_vs_ipc_fail_closed() -> None:
+    """AppKit AXTextArea returning CFNull or kAXErrorNotImplemented emits text_area; IPC errors stay fail-closed."""
+    type_ids = {
+        "str": 1,
+        "arr": 2,
+        "bool": 3,
+        "num": 4,
+        "elem": 5,
+        "val": 6,
+        "null": 7,
+    }
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+    next_id = 500
+    copied_attrs: list[tuple[int, str]] = []
+    win_ids: dict[int, int] = {}
+
+    def alloc(kind: str, payload: Any) -> int:
+        nonlocal next_id
+        next_id += 1
+        objects[next_id] = (kind, payload)
+        refcounts[next_id] = 1
+        return next_id
+
+    ta_cfnull = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("null", None),
+            "AXTitle": ("null", None),
+            "AXDescription": ("null", None),
+            "AXPlaceholderValue": ("null", None),
+            "AXValue": ("str", "PrivateTextEditDraft1"),
+            "AXFrame": ("rect", (100.0, 100.0, 400.0, 200.0)),
+            "AXFocused": ("bool", True),
+        },
+    )
+    ta_not_impl = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXTitle": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXDescription": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXValue": ("str", "PrivateTextEditDraft2"),
+            "AXFrame": ("rect", (100.0, 320.0, 400.0, 200.0)),
+        },
+    )
+    ta_ipc_subrole_err = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", -25204),
+            "AXTitle": ("str", "MustNotReadOnSubroleIPC"),
+            "AXValue": ("str", "SecretOnIPC"),
+            "AXFrame": ("rect", (100.0, 540.0, 400.0, 100.0)),
+        },
+    )
+    ta_ipc_title_err = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXTitle": ("err", -25204),
+            "AXDescription": ("null", None),
+            "AXValue": ("str", "SecretOnTitleIPC"),
+            "AXFrame": ("rect", (100.0, 660.0, 400.0, 100.0)),
+        },
+    )
+    ta_bad_type = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("null", None),
+            "AXTitle": ("num", 42),
+            "AXDescription": ("null", None),
+            "AXFrame": ("rect", (100.0, 780.0, 400.0, 100.0)),
+        },
+    )
+    root_win = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("str", "Untitled.txt"),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": (
+                "arr",
+                [ta_cfnull, ta_not_impl, ta_ipc_subrole_err, ta_ipc_title_err, ta_bad_type],
+            ),
+        },
+    )
+    null_title_win = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("null", None),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": ("arr", [ta_cfnull]),
+        },
+    )
+    err_probe_elem = alloc(
+        "elem",
+        {
+            "AXTitle": ("err", -25200),
+            "AXDescription": ("err", -25201),
+            "AXSubrole": ("err", -25202),
+            "AXPlaceholderValue": ("err", -25204),
+            "AXValue": ("num", 99),
+        },
+    )
+    win_ids[root_win] = 888
+    win_ids[null_title_win] = 889
+    focused_win_box = [root_win]
+    app_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXApplication"),
+            "AXTitle": ("str", "TextEdit"),
+        },
+    )
+    initial_live = dict(refcounts)
+
+    class _Fn:
+        def __init__(self, impl: Any) -> None:
+            self.impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    def _cf_retain(ptr: int) -> int:
+        assert ptr in refcounts and refcounts[ptr] > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def _cf_release(ptr: int) -> None:
+        assert ptr in refcounts and refcounts[ptr] > 0, f"Invalid CFRelease({ptr})"
+        refcounts[ptr] -= 1
+
+    def _cf_str_create(_alloc: Any, cstr: bytes, _enc: int) -> int:
+        return alloc("str", cstr.decode("utf-8"))
+
+    def _cf_str_get_cstring(ptr: int, buf: Any, buf_len: int, _enc: int) -> int:
+        raw = objects[ptr][1].encode("utf-8")
+        if len(raw) + 1 > buf_len:
+            return 0
+        buf.value = raw
+        return 1
+
+    def _cf_num_get_value(ptr: int, _ntype: int, out_ptr: Any) -> int:
+        out_ptr._obj.value = int(objects[ptr][1])
+        return 1
+
+    def _ax_get_window(ptr: int, out_wid: Any) -> int:
+        if ptr in win_ids:
+            out_wid._obj.value = win_ids[ptr]
+            return _K_AX_ERROR_SUCCESS
+        return _K_AX_ERROR_NO_VALUE
+
+    def _ax_copy_attr(node_ptr: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        copied_attrs.append((node_ptr, attr_name))
+        if node_ptr == app_elem and attr_name == "AXFocusedWindow":
+            out_ref._obj.value = _cf_retain(focused_win_box[0])
+            return _K_AX_ERROR_SUCCESS
+        node_map = objects[node_ptr][1]
+        if attr_name not in node_map:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = node_map[attr_name]
+        if kind == "err":
+            return int(val)
+        if kind == "elem_ref":
+            out_ref._obj.value = _cf_retain(val)
+            return _K_AX_ERROR_SUCCESS
+        if kind == "arr":
+            out_ref._obj.value = alloc("arr", list(val))
+            return _K_AX_ERROR_SUCCESS
+        if kind in {"rect", "point", "size"}:
+            out_ref._obj.value = alloc("val", (kind, val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def _ax_val_type(ptr: int) -> int:
+        vkind = objects[ptr][1][0]
+        return {
+            "point": _K_AX_VALUE_CGPOINT,
+            "size": _K_AX_VALUE_CGSIZE,
+            "rect": _K_AX_VALUE_CGRECT,
+        }[vkind]
+
+    def _ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        target = out_ptr._obj
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        return 0
+
+    cf_lib = type(
+        "FakeCFWithNull",
+        (),
+        {
+            "CFRetain": _Fn(_cf_retain),
+            "CFRelease": _Fn(_cf_release),
+            "CFGetTypeID": _Fn(lambda ptr: type_ids[objects[ptr][0]]),
+            "CFEqual": _Fn(lambda a, b: 1 if a == b else 0),
+            "CFStringGetTypeID": _Fn(lambda: type_ids["str"]),
+            "CFArrayGetTypeID": _Fn(lambda: type_ids["arr"]),
+            "CFBooleanGetTypeID": _Fn(lambda: type_ids["bool"]),
+            "CFNumberGetTypeID": _Fn(lambda: type_ids["num"]),
+            "CFNullGetTypeID": _Fn(lambda: type_ids["null"]),
+            "CFStringCreateWithCString": _Fn(_cf_str_create),
+            "CFStringGetLength": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFStringGetMaximumSizeForEncoding": _Fn(lambda n, _enc: n * 4),
+            "CFStringGetCString": _Fn(_cf_str_get_cstring),
+            "CFArrayGetCount": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFArrayGetValueAtIndex": _Fn(lambda ptr, idx: objects[ptr][1][idx]),
+            "CFBooleanGetValue": _Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+            "CFNumberGetValue": _Fn(_cf_num_get_value),
+        },
+    )()
+    as_lib = type(
+        "FakeASWithNull",
+        (),
+        {
+            "AXIsProcessTrusted": _Fn(lambda: 1),
+            "AXUIElementGetTypeID": _Fn(lambda: type_ids["elem"]),
+            "AXValueGetTypeID": _Fn(lambda: type_ids["val"]),
+            "AXUIElementCreateApplication": _Fn(lambda _pid: _cf_retain(app_elem)),
+            "AXUIElementSetMessagingTimeout": _Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+            "AXUIElementCopyAttributeValue": _Fn(_ax_copy_attr),
+            "AXValueGetType": _Fn(_ax_val_type),
+            "AXValueGetValue": _Fn(_ax_val_get),
+            "_AXUIElementGetWindow": _Fn(_ax_get_window),
+        },
+    )()
+
+    provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    assert cf_lib.CFNullGetTypeID.argtypes == []
+    assert cf_lib.CFNullGetTypeID.restype is ctypes.c_size_t
+
+    tree = extract_ax_tree_from_provider(
+        provider,
+        pid=808,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=888,
+        expected_window_title="Untitled.txt",
+    )
+    # 1. CFNull and kAXErrorNotImplemented (-25208) emit normal text_area with zero AXValue read.
+    assert "[e1] text_area @(300,200) [100,100,500,300] focused" in tree
+    assert "[e2] text_area @(300,420) [100,320,500,520]" in tree
+    # 2. -25204 IPC errors & unexpected CFNumber type remain strictly fail-closed -> secure_field.
+    assert "[e3] secure_field @(300,590) [100,540,500,640]" in tree
+    assert "[e4] secure_field @(300,710) [100,660,500,760]" in tree
+    assert "[e5] secure_field @(300,830) [100,780,500,880]" in tree
+    for secret in (
+        "PrivateTextEditDraft1",
+        "PrivateTextEditDraft2",
+        "MustNotReadOnSubroleIPC",
+        "SecretOnIPC",
+        "SecretOnTitleIPC",
+    ):
+        assert secret not in tree
+    for ta_ptr in (ta_cfnull, ta_not_impl, ta_ipc_subrole_err, ta_ipc_title_err, ta_bad_type):
+        attrs = {attr for ptr, attr in copied_attrs if ptr == ta_ptr}
+        assert attrs.isdisjoint({"AXValue", "AXChildren", "AXVisibleChildren"})
+    assert {attr for ptr, attr in copied_attrs if ptr == ta_ipc_subrole_err}.isdisjoint(
+        {"AXTitle", "AXDescription", "AXPlaceholderValue"}
+    )
+
+    # 3. Direct status checks: -25200/-25201/-25202/-25204 & CFNumber MUST stay failed=True.
+    for attr_name in ("AXTitle", "AXDescription", "AXSubrole", "AXPlaceholderValue", "AXValue"):
+        res = provider._copy_str_status(err_probe_elem, attr_name)
+        assert res == AttrResult(value="", ok=False, missing=False)
+        assert res.failed is True
+    assert provider._copy_str_status(ta_cfnull, "AXTitle") == AttrResult(
+        value="", ok=False, missing=True
+    )
+    assert provider._copy_str_status(ta_not_impl, "AXSubrole") == AttrResult(
+        value="", ok=False, missing=True
+    )
+
+    # 4. Window with CFNull AXTitle still fails closed when expected_window_title is required.
+    focused_win_box[0] = null_title_win
+    assert (
+        extract_ax_tree_from_provider(
+            provider,
+            pid=808,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=889,
+            expected_window_title="Untitled.txt",
+        )
+        == ""
+    )
+
+    # 5. Every temporary CoreFoundation allocation (including CFNull refs) was released cleanly.
+    cached_ptrs = set(provider._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
+        else:
+            assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
