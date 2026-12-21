@@ -1,4 +1,4 @@
-"""Cross-platform local desktop runtime for macOS (Quartz/AppKit) and Linux X11 (mss/xdotool)."""
+"""Cross-platform local desktop runtime for macOS (Quartz/screencapture/lsappinfo/AppKit) and Linux X11 (mss/xdotool)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -43,9 +44,18 @@ _MAIN_THREAD_LOOP_LOCK = threading.Lock()
 _MAIN_THREAD_LOOP_REF: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
 _MAX_RUNLOOP_DRAIN_ITERATIONS = 16
 _LSAPPINFO_PATH = "/usr/bin/lsappinfo"
+_SCREENCAPTURE_PATH = "/usr/sbin/screencapture"
+_MACOS_MODERN_MAJOR_VERSION = 15
+_MACOS_MSS_SLOW_FALLBACK_S = 2.0
+_MACOS_SCREENCAPTURE_TIMEOUT_S = 5
 _LSAPPINFO_PID_RE = re.compile(r'(?:"pid"|\bpid)\s*=\s*(\d+)')
-_LSAPPINFO_NAME_RE = re.compile(r'"(?:LSDisplayName|CFBundleName|name)"\s*=\s*"((?:[^"\\]|\\.)*)"')
+_LSAPPINFO_NAME_RE = re.compile(
+    r'(?:"(?:LSDisplayName|CFBundleName|name)"|\b(?:LSDisplayName|CFBundleName|name))\s*=\s*"((?:[^"\\]|\\.)*)"'
+)
 _LSAPPINFO_HEADER_NAME_RE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s+ASN:', re.MULTILINE)
+_LSAPPINFO_BUNDLE_ID_RE = re.compile(
+    r'(?:"(?:CFBundleIdentifier|bundleid|bundleID)"|\b(?:CFBundleIdentifier|bundleid|bundleID))\s*=\s*"((?:[^"\\]|\\.)*)"'
+)
 _STRINGS_BUNDLE_NAME_RE = re.compile(r'"?CFBundle(?:Display)?Name"?\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
 _APP_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
 _MACOS_APP_SEARCH_DIRS: tuple[str, ...] = (
@@ -156,8 +166,123 @@ def _unescape_quoted_string(raw_val: str) -> str:
         return raw_val.replace('\\"', '"').replace("\\\\", "\\").strip()
 
 
+def _macos_major_version() -> int | None:
+    """Parse the macOS major version from `platform.mac_ver()[0]`, or None outside macOS."""
+    if sys.platform != "darwin" and platform.system().lower() != "darwin":
+        return None
+    try:
+        raw_ver = platform.mac_ver()[0]
+    except Exception:
+        return None
+    if not isinstance(raw_ver, str):
+        return None
+    head = raw_ver.strip().split(".", 1)[0]
+    if head.isascii() and head.isdigit():
+        major = int(head)
+        return major if major > 0 else None
+    return None
+
+
+def _screencapture_path() -> str | None:
+    """Locate macOS `screencapture` CLI, preferring `/usr/sbin/screencapture`."""
+    if os.path.isfile(_SCREENCAPTURE_PATH) and os.access(_SCREENCAPTURE_PATH, os.X_OK):
+        return _SCREENCAPTURE_PATH
+    return shutil.which("screencapture")
+
+
+def _macos_capture_backend_choice(*, prefer_screencapture: bool = False) -> str:
+    """Resolve active macOS screen-capture backend (`screencapture` or `mss`)."""
+    raw = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
+    if raw == "screencapture":
+        return "screencapture"
+    if raw == "mss":
+        return "mss"
+    if prefer_screencapture:
+        return "screencapture"
+    major = _macos_major_version()
+    if major is not None and major >= _MACOS_MODERN_MAJOR_VERSION and _screencapture_path():
+        return "screencapture"
+    return "mss"
+
+
+def _should_avoid_macos_appkit() -> bool:
+    """Avoid `AppKit.NSWorkspace` on macOS 15+ unless explicitly opted in via env var."""
+    if sys.platform != "darwin":
+        return False
+    mode = os.environ.get("MYSKY_MACOS_FRONTMOST_BACKEND", "auto").strip().lower()
+    if mode == "nsworkspace":
+        return False
+    if mode == "lsappinfo":
+        return True
+    major = _macos_major_version()
+    return major is not None and major >= _MACOS_MODERN_MAJOR_VERSION
+
+
+def _use_macos_lsappinfo_frontmost() -> bool:
+    return _should_avoid_macos_appkit() and _lsappinfo_available()
+
+
 def _lsappinfo_available() -> bool:
     return os.path.isfile(_LSAPPINFO_PATH) and os.access(_LSAPPINFO_PATH, os.X_OK)
+
+
+def _parse_lsappinfo_name(output: str) -> str:
+    for pat in (_LSAPPINFO_NAME_RE, _LSAPPINFO_HEADER_NAME_RE):
+        match = pat.search(output)
+        if match:
+            name = _unescape_quoted_string(match.group(1))
+            if name:
+                return name
+    return ""
+
+
+def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
+    """Query live LaunchServices frontmost `(pid, app_name, bundle_id)` without AppKit."""
+    try:
+        proc_front = subprocess.run(
+            [_LSAPPINFO_PATH, "front"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_front.returncode != 0:
+            return None
+        asn = (proc_front.stdout or "").strip()
+        if not asn or not asn.startswith("ASN:") or len(asn.split()) != 1:
+            return None
+        proc_info = subprocess.run(
+            [
+                _LSAPPINFO_PATH,
+                "info",
+                "-only",
+                "pid",
+                "-only",
+                "name",
+                "-only",
+                "bundleid",
+                asn,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_info.returncode != 0:
+            return None
+        info_out = proc_info.stdout or ""
+        m_pid = _LSAPPINFO_PID_RE.search(info_out)
+        pid = _parse_positive_int(m_pid.group(1)) if m_pid else None
+        if pid is None:
+            return None
+        app_name = _parse_lsappinfo_name(info_out)
+        if not app_name:
+            return None
+        m_bid = _LSAPPINFO_BUNDLE_ID_RE.search(info_out)
+        bundle_id = _unescape_quoted_string(m_bid.group(1)) if m_bid else ""
+        return (pid, app_name, bundle_id)
+    except Exception:
+        return None
 
 
 def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
@@ -503,6 +628,8 @@ def doctor_checks() -> dict[str, Any]:
         checks["quartz_installed"] = _has_module("Quartz")
         checks["appkit_installed"] = _has_module("AppKit")
         checks["open_cli"] = bool(shutil.which("open"))
+        checks["screencapture_cli"] = bool(_screencapture_path())
+        checks["macos_capture_backend"] = _macos_capture_backend_choice()
         if not checks["quartz_installed"]:
             warnings.append(
                 "Quartz (pyobjc-framework-Quartz) missing; macOS window/pointer/Unicode text "
@@ -512,6 +639,10 @@ def doctor_checks() -> dict[str, Any]:
             warnings.append(
                 "AppKit (pyobjc-framework-Cocoa) missing; macOS foreground window verification "
                 "requires `pip install 'mysky[desktop]'`"
+            )
+        if checks["macos_capture_backend"] == "screencapture" and not checks["screencapture_cli"]:
+            warnings.append(
+                "screencapture CLI missing; macOS screen capture backend 'screencapture' will fail"
             )
     checks["warnings"] = warnings
     return checks
@@ -571,6 +702,7 @@ class LocalDesktopRuntime(DesktopRuntime):
     def __init__(self, monitor_index: int = 1) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
+        self._macos_prefer_screencapture = False
         register_macos_main_loop()
 
     def requires_stable_window_id(self) -> bool:
@@ -706,6 +838,68 @@ class LocalDesktopRuntime(DesktopRuntime):
             shot = sct.grab(mon)
             return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
+    def _grab_macos_screencapture(self) -> Image.Image:
+        sc_bin = _screencapture_path()
+        if not sc_bin:
+            raise RuntimeError("macOS screencapture binary not found")
+        display_idx = max(1, int(self.monitor_index))
+        fd, tmp_path = tempfile.mkstemp(prefix="mysky-cap-", suffix=".bmp")
+        try:
+            os.close(fd)
+            cmd = [sc_bin, "-x", "-D", str(display_idx), "-t", "bmp", tmp_path]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=_MACOS_SCREENCAPTURE_TIMEOUT_S,
+                    check=False,
+                )
+            except _SubprocessTimeoutError as exc:
+                raise RuntimeError(
+                    f"macOS screencapture timed out after {_MACOS_SCREENCAPTURE_TIMEOUT_S}s "
+                    f"(display={display_idx})"
+                ) from exc
+            except OSError as exc:
+                raise RuntimeError(f"macOS screencapture failed to execute: {exc}") from exc
+
+            if proc.returncode != 0:
+                raw_err = proc.stderr
+                if isinstance(raw_err, bytes):
+                    err_msg = raw_err.decode("utf-8", errors="replace").strip()
+                else:
+                    err_msg = str(raw_err or "").strip()
+                detail = f": {err_msg}" if err_msg else ""
+                raise RuntimeError(
+                    f"macOS screencapture failed (rc={proc.returncode}, display={display_idx})"
+                    f"{detail}"
+                )
+
+            try:
+                file_size = os.path.getsize(tmp_path)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"macOS screencapture produced no readable output (display={display_idx})"
+                ) from exc
+            if file_size <= 0:
+                raise RuntimeError(
+                    f"macOS screencapture produced an empty capture (display={display_idx}; "
+                    "check macOS Screen Recording permission)"
+                )
+
+            try:
+                with Image.open(tmp_path) as im:
+                    rgb = im.convert("RGB")
+                    rgb.load()
+                    return rgb
+            except Exception as exc:
+                raise RuntimeError(
+                    f"macOS screencapture output could not be decoded as an image: {exc}"
+                ) from exc
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
     def screen_bounds(self) -> tuple[int, int, int, int]:
         """Return `(origin_x, origin_y, width, height)` for the target monitor."""
         if self.system == "darwin" and _has_module("Quartz"):
@@ -755,7 +949,27 @@ class LocalDesktopRuntime(DesktopRuntime):
         return (width, height)
 
     def capture_image(self) -> Image.Image:
-        return self._grab_mss()
+        if self.system != "darwin":
+            return self._grab_mss()
+        backend = _macos_capture_backend_choice(
+            prefer_screencapture=self._macos_prefer_screencapture
+        )
+        if backend == "screencapture":
+            return self._grab_macos_screencapture()
+        raw_mode = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
+        if raw_mode == "mss":
+            return self._grab_mss()
+        t0 = time.monotonic()
+        try:
+            img = self._grab_mss()
+        except Exception:
+            if _screencapture_path():
+                self._macos_prefer_screencapture = True
+                return self._grab_macos_screencapture()
+            raise
+        if time.monotonic() - t0 > _MACOS_MSS_SLOW_FALLBACK_S and _screencapture_path():
+            self._macos_prefer_screencapture = True
+        return img
 
     @staticmethod
     def _visible_layer0_windows(windows: Any) -> list[dict[str, Any]]:
@@ -910,26 +1124,44 @@ class LocalDesktopRuntime(DesktopRuntime):
     @classmethod
     def _macos_foreground_inprocess(cls) -> WindowInfo | None:
         try:
-            import AppKit
             import Quartz
         except Exception:
             return None
-        ws_cls = getattr(AppKit, "NSWorkspace", None)
         copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
-        if ws_cls is None or not callable(copy_fn):
+        if not callable(copy_fn):
             return None
+
+        use_lsappinfo = _use_macos_lsappinfo_frontmost()
+        ws_cls: Any | None = None
+        if not use_lsappinfo:
+            try:
+                import AppKit
+            except Exception:
+                return None
+            ws_cls = getattr(AppKit, "NSWorkspace", None)
+            if ws_cls is None:
+                return None
+
+        def _read_front(pump_timeout_s: float = 0.0) -> _MacFrontmostApp:
+            if use_lsappinfo:
+                live = _macos_frontmost_info_via_lsappinfo()
+                if live is None:
+                    return _MacFrontmostApp(None, "", False, "")
+                return _MacFrontmostApp(live[0], live[1], False, live[2])
+            return _read_macos_frontmost_app(ws_cls, pump_timeout_s=pump_timeout_s)
+
         opts = int(getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1)) | int(
             getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
         )
         null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
         try:
-            front = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.0)
+            front = _read_front(0.0)
             if front.pid is None or not front.app_name:
                 return WindowInfo(readable=False)
             used_runloop = front.used_runloop
             for attempt in range(2):
                 windows = copy_fn(opts, null_wid) or []
-                after = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.0)
+                after = _read_front(0.0)
                 if after.pid is None or not after.app_name:
                     return WindowInfo(
                         title="", app_name=front.app_name, window_id="", readable=False
@@ -955,7 +1187,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     and owner_pid is not None
                     and owner_pid != front.pid
                 ):
-                    refreshed = _read_macos_frontmost_app(ws_cls, pump_timeout_s=0.01)
+                    refreshed = _read_front(0.01)
                     if refreshed.pid is None or not refreshed.app_name:
                         return WindowInfo(
                             title="", app_name=front.app_name, window_id="", readable=False
@@ -1463,22 +1695,23 @@ class LocalDesktopRuntime(DesktopRuntime):
             return None
 
         file_manager: Any | None = None
-        try:
-            import AppKit
+        if not _should_avoid_macos_appkit():
+            try:
+                import AppKit
 
-            ws_cls = getattr(AppKit, "NSWorkspace", None)
-            if ws_cls is not None:
-                ws = ws_cls.sharedWorkspace()
-                full_path_fn = getattr(ws, "fullPathForApplication_", None)
-                if callable(full_path_fn):
-                    direct_path = full_path_fn(query)
-                    if isinstance(direct_path, str) and direct_path.strip():
-                        return ["open", direct_path.strip()]
-            fm_cls = getattr(AppKit, "NSFileManager", None)
-            if fm_cls is not None:
-                file_manager = fm_cls.defaultManager()
-        except Exception:
-            pass
+                ws_cls = getattr(AppKit, "NSWorkspace", None)
+                if ws_cls is not None:
+                    ws = ws_cls.sharedWorkspace()
+                    full_path_fn = getattr(ws, "fullPathForApplication_", None)
+                    if callable(full_path_fn):
+                        direct_path = full_path_fn(query)
+                        if isinstance(direct_path, str) and direct_path.strip():
+                            return ["open", direct_path.strip()]
+                fm_cls = getattr(AppKit, "NSFileManager", None)
+                if fm_cls is not None:
+                    file_manager = fm_cls.defaultManager()
+            except Exception:
+                pass
 
         query_cf = query.casefold()
         query_tokens = [tok.casefold() for tok in _APP_TOKEN_RE.findall(query)]
