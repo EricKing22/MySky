@@ -152,18 +152,31 @@ class SafetyGuard:
                 "Loop guard triggered: repeated type_text payload",
             )
         if action.kind is ActionKind.SCROLL:
-            target_xy = (action.target.x, action.target.y) if action.target is not None else None
+            dir_x = 0 if action.delta_x == 0 else (1 if action.delta_x > 0 else -1)
+            dir_y = 0 if action.delta_y == 0 else (1 if action.delta_y > 0 else -1)
             return (
-                ("scroll", action.delta_x, action.delta_y, target_xy, frame_digest),
+                ("scroll", dir_x, dir_y, frame_digest),
                 self.settings.loop_repeat_limit,
                 (
                     f"Loop guard triggered: repeated scroll "
                     f"(dx={action.delta_x}, dy={action.delta_y}) on unchanged screen"
                 ),
             )
+        if action.kind is ActionKind.ANNOTATE:
+            return (
+                ("annotate",),
+                self.settings.loop_repeat_limit,
+                "Loop guard triggered: repeated annotate without progress",
+            )
         return None
 
-    def _check_loop_guard(self, action: DesktopAction, frame_digest: str) -> SafetyVerdict | None:
+    def _check_loop_guard(
+        self,
+        action: DesktopAction,
+        frame_digest: str,
+        *,
+        screen_changed: bool | None = None,
+    ) -> SafetyVerdict | None:
         """Halt repeated clicks/scrolls on an unchanged screen and consecutive identical type_text."""
         spec = self._loop_guard_spec(action, frame_digest)
         if spec is None:
@@ -171,7 +184,16 @@ class SafetyGuard:
             self._repeat_action_count = 0
             return None
         loop_sig, loop_limit, loop_reason = spec
-        if loop_sig == self._last_loop_signature:
+        if action.kind is ActionKind.SCROLL and screen_changed is not None:
+            same_sig = (
+                not screen_changed
+                and self._last_loop_signature is not None
+                and self._last_loop_signature[:3] == loop_sig[:3]
+            )
+        else:
+            same_sig = loop_sig == self._last_loop_signature
+        if same_sig:
+            self._last_loop_signature = loop_sig
             self._repeat_action_count += 1
         else:
             self._last_loop_signature = loop_sig
@@ -187,6 +209,7 @@ class SafetyGuard:
         window_title: str,
         frame_digest: str,
         current_pointer_px: tuple[int, int] | None = None,
+        screen_changed: bool | None = None,
     ) -> SafetyVerdict:
         """Evaluate all local safety invariants before physical dispatch.
 
@@ -212,7 +235,7 @@ class SafetyGuard:
                 reason=f"Guide mode blocks mutating action '{action.kind.value}'",
             )
 
-        loop_verdict = self._check_loop_guard(action, frame_digest)
+        loop_verdict = self._check_loop_guard(action, frame_digest, screen_changed=screen_changed)
         if loop_verdict is not None:
             return loop_verdict
 

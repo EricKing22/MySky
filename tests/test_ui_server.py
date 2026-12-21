@@ -1579,3 +1579,515 @@ async def test_ui_hub_barge_in_resume_steer_confirm_yield_idle_fallback_and_prob
         finally:
             ui_server.should_exit = True
             await ui_task
+
+
+@pytest.mark.asyncio
+async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallback(
+    tmp_path: pathlib.Path,
+) -> None:
+    """UI server exposes AV capabilities on /api/status & /ws/hud and routes active mic PCM natively."""
+    import websockets as ws_lib
+
+    from mysky.config import GatewaySettings, SafetySettings
+
+    # 1. /api/gateway/probe caches action_format, native_audio_stream, video_stream_fps onto /api/status.
+    probe_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "av_probe")
+
+    def _av_probe_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "protocol": "mysky.v1",
+                "duplex_streaming": True,
+                "live_steering": True,
+                "action_format": "compact",
+                "native_audio_stream": True,
+                "external_asr_configured": True,
+                "video_stream_fps": 6.0,  # clamped to 4.0
+            },
+        )
+
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_probe_client(**kwargs: Any) -> httpx.AsyncClient:
+        return orig_async_client(
+            **kwargs, transport=httpx.MockTransport(_av_probe_handler), trust_env=False
+        )
+
+    with (
+        patch("mysky.ui_server.httpx.AsyncClient", _mock_probe_client),
+        TestClient(probe_app) as client,
+    ):
+        st_before = client.get("/api/status", headers=_auth_headers(probe_app)).json()
+        assert st_before["action_format"] == "json"
+        assert st_before["native_audio_stream"] is False
+        assert st_before["video_stream_fps"] == 0.0
+
+        r_probe = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(probe_app),
+            json={"gateway_url": "ws://127.0.0.1:8000/ws/session"},
+        )
+        assert r_probe.status_code == 200
+        pj = r_probe.json()
+        assert pj["action_format"] == "compact"
+        assert pj["native_audio_stream"] is True
+        assert pj["external_asr_configured"] is True
+        assert pj["video_stream_fps"] == 4.0
+
+        st_after = client.get("/api/status", headers=_auth_headers(probe_app)).json()
+        assert st_after["action_format"] == "compact"
+        assert st_after["native_audio_stream"] is True
+        assert st_after["external_asr_configured"] is True
+        assert st_after["video_stream_fps"] == 4.0
+
+    # 2. Live /ws/hud-audio routes active tasks natively and seamlessly falls back to upstream
+    #    /ws/audio on the SAME socket once the task ends (Neon B4).
+    wait_started = asyncio.Event()
+    audio_chunks_seen: list[dict[str, Any]] = []
+    audio_commits_seen: list[dict[str, Any]] = []
+    upstream_idle_bytes: list[int] = []
+
+    async def _native_gw(ws: Any) -> None:
+        req = getattr(ws, "request", None)
+        path = str(getattr(req, "path", "/ws/session") or "/ws/session")
+        if path.endswith("/ws/audio"):
+            buf_len = 0
+            async for raw in ws:
+                if isinstance(raw, bytes):
+                    buf_len += len(raw)
+                else:
+                    ctrl = json.loads(raw)
+                    if ctrl.get("type") == "reset":
+                        buf_len = 0
+                    elif ctrl.get("type") == "flush":
+                        upstream_idle_bytes.append(buf_len)
+                        buf_len = 0
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "transcript.final",
+                                    "text": "空闲语音指令",
+                                    "is_stop": False,
+                                    "suppressed": False,
+                                    "utterance_id": 1,
+                                }
+                            )
+                        )
+            return
+
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "ui-native-sess",
+                    "duplex_streaming": True,
+                    "live_steering": True,
+                    "action_format": "compact",
+                    "native_audio_stream": True,
+                    "video_stream_fps": 2.0,
+                }
+            )
+        )
+        seq = 0
+        turn_n = 0
+        steered = False
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "ui-native-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.barge_in":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.barge_in.ack",
+                            "session_id": "ui-native-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "audio.chunk":
+                assert "pcm16_b64" in msg and "audio_b64" not in msg
+                audio_chunks_seen.append(msg)
+            elif mtype == "audio.commit":
+                assert msg.get("auto_steer") is True
+                assert msg.get("auto_plan") is False
+                audio_commits_seen.append(msg)
+                steered = True
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "transcript.final",
+                            "text": "请点击确认",
+                            "is_stop": False,
+                            "native_audio": True,
+                            "applied_steer": True,
+                            "utterance_id": msg.get("utterance_id", ""),
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                trig = msg.get("trigger")
+                if trig == "stream":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "frame.ack",
+                                "frame_seq": msg["frame_seq"],
+                                "trigger": "stream",
+                            }
+                        )
+                    )
+                else:
+                    seq = msg["frame_seq"]
+                    await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+            elif mtype == "turn.request":
+                assert msg.get("frame_seq") == seq
+                turn_n += 1
+                if not steered:
+                    wait_started.set()
+                    act: dict[str, Any] = {"action": "wait", "duration_ms": 5000}
+                elif turn_n == 2:
+                    act = {"action": "click", "x": 500, "y": 500}
+                else:
+                    act = {"action": "done", "reason": "ui_native_done"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "ui-native-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"ui-na-{turn_n}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    runtime = VirtualDesktopRuntime()
+    async with ws_lib.serve(_native_gw, "127.0.0.1", 0) as gw_srv:
+        gw_port = gw_srv.sockets[0].getsockname()[1]
+        ui_cfg = replace(
+            AppSettings(),
+            gateway=GatewaySettings(max_fps=15.0),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=SafetySettings(mode="autonomous", max_steps=6),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: runtime,
+            state_dir=tmp_path / "ui_native_state",
+        )
+        ui_server = uvicorn.Server(
+            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        ui_task = asyncio.create_task(ui_server.serve())
+        while not ui_server.started:
+            await asyncio.sleep(0.01)
+        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+        token = ui_app.state.mysky_ui_token
+
+        try:
+            async with ws_lib.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud",
+                additional_headers={UI_TOKEN_HEADER: token},
+            ) as hud_ws:
+                snap = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
+                assert snap["type"] == "snapshot"
+                assert snap["status"]["native_audio_stream"] is False
+
+                await hud_ws.send(json.dumps({"type": "task.start", "goal": "等待语音纠偏"}))
+                await asyncio.wait_for(wait_started.wait(), timeout=3.0)
+
+                # Wait for HUD status to advertise welcome capabilities.
+                cap_status: dict[str, Any] = {}
+                for _ in range(15):
+                    ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
+                    if ev.get("type") == "status" and ev["status"].get("native_audio_stream"):
+                        cap_status = ev["status"]
+                        break
+                assert cap_status.get("action_format") == "compact"
+                assert cap_status.get("native_audio_stream") is True
+                assert cap_status.get("video_stream_fps") == 2.0
+
+                # Open /ws/hud-audio while active and keep it open across task completion -> idle!
+                async with ws_lib.connect(
+                    f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
+                    additional_headers={UI_TOKEN_HEADER: token},
+                ) as audio_ws:
+                    ready = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert ready["type"] == "audio.ready"
+                    assert ready.get("native_audio") is True
+
+                    pcm = (
+                        (np.sin(2 * np.pi * 440 * np.arange(5600) / 16000) * 6500)
+                        .astype("<i2")
+                        .tobytes()
+                    )
+                    await audio_ws.send(pcm)
+                    first_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert first_ev["type"] in {"speech_start", "barge_in"}
+                    native_utt_id = str(first_ev.get("utterance_id") or "")
+                    assert native_utt_id.startswith("native-")
+                    assert native_utt_id.endswith("-1")
+
+                    await audio_ws.send(json.dumps({"type": "flush"}))
+                    final_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert final_ev["type"] == "transcript.final"
+                    assert final_ev["native_audio"] is True
+                    assert final_ev["applied_steer"] is True
+                    assert final_ev["text"] == "请点击确认"
+                    assert final_ev["utterance_id"] == native_utt_id
+
+                    # Wait for task completion and return to idle on HUD.
+                    done_notice: dict[str, Any] = {}
+                    for _ in range(25):
+                        ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
+                        if ev.get("type") == "notice" and ev.get("kind") == "done":
+                            done_notice = ev
+                        if ev.get("type") == "status" and ev["status"].get("state") == "idle":
+                            break
+                    assert done_notice.get("text") == "ui_native_done"
+
+                    # Now idle on the EXACT SAME /ws/hud-audio socket -> routes to upstream /ws/audio
+                    # with numeric utterance_id=1 which never collides with native-<hex>-1!
+                    await audio_ws.send(pcm)
+                    await audio_ws.send(json.dumps({"type": "flush"}))
+                    idle_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert idle_ev["type"] == "transcript.final"
+                    assert idle_ev["text"] == "空闲语音指令"
+                    assert idle_ev.get("suppressed") is False
+                    assert str(idle_ev.get("utterance_id")) == "1"
+                    assert str(idle_ev.get("utterance_id")) != native_utt_id
+
+                assert runtime.buttons[0].clicked_count == 1
+                assert len(audio_chunks_seen) >= 1
+                assert len(audio_commits_seen) == 1
+                assert upstream_idle_bytes and upstream_idle_bytes[0] > 0
+        finally:
+            ui_server.should_exit = True
+            await ui_task
+
+
+@pytest.mark.asyncio
+async def test_ui_stop_goal_broadcasts_info_notice_not_done(tmp_path: pathlib.Path) -> None:
+    """P2-1: manual stop_goal broadcasts kind='info', ok=False so HUD never flashes green done."""
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "stop_notice")
+    hub = app.state.mysky_ui_hub
+    received: list[dict[str, Any]] = []
+
+    class _Sink:
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            received.append(payload)
+
+    await hub.register(_Sink())
+    assert await hub.start_goal("Long running task") is True
+    assert await hub.stop_goal("emergency_stop") is True
+    await hub.close()
+
+    stop_notices = [
+        m
+        for m in received
+        if m.get("type") == "notice" and "已停止当前操作（emergency_stop）" in str(m.get("text"))
+    ]
+    assert len(stop_notices) == 1
+    assert stop_notices[0]["kind"] == "info"
+    assert stop_notices[0]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Astra P1-C + Neon B4: voice_auto_send=False sends auto_steer=False; missing upstream /ws/audio reports explicit error."""
+    import websockets as ws_lib
+
+    from mysky.config import GatewaySettings, SafetySettings
+
+    wait_started = asyncio.Event()
+    commits_seen: list[dict[str, Any]] = []
+
+    async def _session_only_gw(ws: Any) -> None:
+        req = getattr(ws, "request", None)
+        path = str(getattr(req, "path", "/ws/session") or "/ws/session")
+        if not path.endswith("/ws/session"):
+            await ws.close(code=1008)
+            return
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "draft-only-sess",
+                    "duplex_streaming": True,
+                    "live_steering": True,
+                    "native_audio_stream": True,
+                }
+            )
+        )
+        seq = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "draft-only-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.barge_in":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.barge_in.ack",
+                            "session_id": "draft-only-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "audio.commit":
+                commits_seen.append(msg)
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "transcript.final",
+                            "text": "草稿测试",
+                            "is_stop": False,
+                            "native_audio": True,
+                            "applied_steer": False,
+                            "utterance_id": msg.get("utterance_id", ""),
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+            elif mtype == "turn.request":
+                wait_started.set()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "draft-only-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": "d-1",
+                            "action": {"action": "wait", "duration_ms": 5000},
+                        }
+                    )
+                )
+
+    def _reject_audio_http(_conn: Any, req: Any) -> Any:
+        if getattr(req, "path", "").endswith("/ws/audio"):
+            from websockets.http11 import Response as WsResponse
+
+            return WsResponse(404, "Not Found", ws_lib.Headers())
+        return None
+
+    runtime = VirtualDesktopRuntime()
+    async with ws_lib.serve(
+        _session_only_gw, "127.0.0.1", 0, process_request=_reject_audio_http
+    ) as gw_srv:
+        gw_port = gw_srv.sockets[0].getsockname()[1]
+        ui_cfg = replace(
+            AppSettings(),
+            gateway=GatewaySettings(max_fps=15.0),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=SafetySettings(mode="autonomous", max_steps=6),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: runtime,
+            state_dir=tmp_path / "draft_unavail_state",
+        )
+        cur_rev = ui_app.state.mysky_ui_store.get().revision
+        ui_app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur_rev, voice_auto_send=False)
+        )
+        ui_server = uvicorn.Server(
+            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        ui_task = asyncio.create_task(ui_server.serve())
+        while not ui_server.started:
+            await asyncio.sleep(0.01)
+        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+        token = ui_app.state.mysky_ui_token
+
+        try:
+            async with ws_lib.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud",
+                additional_headers={UI_TOKEN_HEADER: token},
+            ) as hud_ws:
+                await asyncio.wait_for(hud_ws.recv(), timeout=3.0)
+                await hud_ws.send(json.dumps({"type": "task.start", "goal": "草稿模式测试"}))
+                await asyncio.wait_for(wait_started.wait(), timeout=3.0)
+
+                # Wait for capabilities broadcast.
+                for _ in range(15):
+                    ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
+                    if ev.get("type") == "status" and ev["status"].get("native_audio_stream"):
+                        break
+
+                # Upstream /ws/audio returns 404 -> falls into resilient native loop.
+                async with ws_lib.connect(
+                    f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
+                    additional_headers={UI_TOKEN_HEADER: token},
+                ) as audio_ws:
+                    ready = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert ready["type"] == "audio.ready"
+                    assert ready["native_audio"] is True
+
+                    pcm = (
+                        (np.sin(2 * np.pi * 440 * np.arange(5600) / 16000) * 6500)
+                        .astype("<i2")
+                        .tobytes()
+                    )
+                    await audio_ws.send(pcm)
+                    first_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert first_ev["type"] in {"speech_start", "barge_in"}
+                    await audio_ws.send(json.dumps({"type": "flush"}))
+                    draft_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert draft_ev["type"] == "transcript.final"
+                    assert draft_ev["text"] == "草稿测试"
+                    assert draft_ev["applied_steer"] is False
+
+                    # Verify draft mode sent auto_steer=False and controller stayed paused (0 clicks).
+                    assert len(commits_seen) == 1
+                    assert commits_seen[0]["auto_steer"] is False
+                    assert commits_seen[0]["auto_plan"] is False
+                    assert runtime.buttons[0].clicked_count == 0
+
+                    # Stop the task -> speak again while idle -> reconnect fails -> explicit error!
+                    await hud_ws.send(json.dumps({"type": "task.stop", "reason": "done_draft"}))
+                    for _ in range(15):
+                        ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
+                        if ev.get("type") == "status" and ev["status"].get("state") == "idle":
+                            break
+
+                    await audio_ws.send(pcm)
+                    ev2 = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert ev2["type"] in {"speech_start", "barge_in"}
+                    await audio_ws.send(json.dumps({"type": "flush"}))
+                    err_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
+                    assert err_ev["type"] == "transcript.final"
+                    assert err_ev["suppressed"] is False
+                    assert err_ev["error"] == "idle_asr_unavailable"
+                    assert str(err_ev.get("utterance_id") or "").startswith("native-")
+        finally:
+            ui_server.should_exit = True
+            await ui_task
