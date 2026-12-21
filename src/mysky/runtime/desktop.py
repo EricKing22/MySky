@@ -974,6 +974,13 @@ class LocalDesktopRuntime(DesktopRuntime):
         if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
             return ""
         if is_protected_title is not None:
+            bundle_checker = getattr(
+                getattr(is_protected_title, "__self__", None), "is_protected_bundle_id", None
+            )
+            if callable(bundle_checker):
+                for bid in (frame.pre_window_bundle_id, frame.window_bundle_id):
+                    if bid and bundle_checker(bid):
+                        return ""
             for cand in (
                 frame.pre_window_app,
                 frame.pre_window_owner,

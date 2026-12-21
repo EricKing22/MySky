@@ -2732,3 +2732,77 @@ def test_ctypes_provider_textedit_textarea_desc_failure_narrow_carveout() -> Non
             assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
         else:
             assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
+
+
+def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct capture_ax_tree calls with guard.is_protected_window enforce bundle_id protection."""
+    import mysky.runtime.desktop as desktop_mod
+    from mysky.config import SafetySettings
+    from mysky.protocol import FrameRecord
+    from mysky.runtime.desktop import LocalDesktopRuntime
+    from mysky.safety import SafetyGuard
+
+    extract_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(desktop_mod, "macos_ax_is_trusted", lambda: True)
+    monkeypatch.setattr(
+        desktop_mod,
+        "extract_macos_ax_tree",
+        lambda **kwargs: (
+            extract_calls.append(kwargs),
+            '[e1] button "OK" @(100,100) [50,80,150,120]',
+        )[1],
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    monkeypatch.setattr(rt, "_effective_screen_bounds", lambda: (0, 0, 1440, 900))
+    guard = SafetyGuard(SafetySettings(mode="autonomous"))
+
+    # Localized German System Settings (only bundle_id identifies it) MUST return "" before AX IPC.
+    for pre_bid, post_bid in (
+        ("com.apple.systempreferences", "com.google.Chrome"),
+        ("com.google.Chrome", "com.apple.systempreferences"),
+        ("com.apple.Passwords", "com.apple.Passwords"),
+    ):
+        frame = FrameRecord(
+            frame_seq=1,
+            captured_ms=1000,
+            width=1440,
+            height=900,
+            jpeg_bytes=b"jpg",
+            digest="d1",
+            window_title="Allgemein",
+            window_app="Systemeinstellungen",
+            window_owner="Systemeinstellungen",
+            window_id="cgwin:401:901",
+            window_readable=True,
+            window_stable=True,
+            pre_window_bundle_id=pre_bid,
+            window_bundle_id=post_bid,
+        )
+        assert rt.capture_ax_tree(frame, is_protected_title=guard.is_protected_window) == ""
+    assert extract_calls == []
+
+    # Non-protected Chrome bundle proceeds normally with default max_depth=20.
+    ok_frame = FrameRecord(
+        frame_seq=2,
+        captured_ms=1001,
+        width=1440,
+        height=900,
+        jpeg_bytes=b"jpg",
+        digest="d2",
+        window_title="GitHub",
+        window_app="Google Chrome",
+        window_owner="Google Chrome",
+        window_id="cgwin:300:700",
+        window_readable=True,
+        window_stable=True,
+        pre_window_bundle_id="com.google.Chrome",
+        window_bundle_id="com.google.Chrome",
+    )
+    out = rt.capture_ax_tree(ok_frame, is_protected_title=guard.is_protected_window)
+    assert '[e1] button "OK"' in out
+    assert len(extract_calls) == 1
+    assert extract_calls[0]["max_depth"] == 20
