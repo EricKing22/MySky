@@ -9,7 +9,7 @@ import json
 import math
 import struct
 import time
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import websockets
@@ -21,11 +21,14 @@ from ..providers.openai_compat import SYSTEM_PROMPT
 from .gating import UtteranceCache, is_silent_output, strip_duplex_control_tags
 
 _SILENT_MODALITIES: tuple[str, ...] = ("text",)
+_AURA_ALLOWED_MODALITIES: frozenset[str] = frozenset({"text", "audio"})
 _AURA_SAMPLE_RATE_HZ = 16000
 _AURA_SILENT_PAD_BYTES = int(_AURA_SAMPLE_RATE_HZ * 0.12) * 2  # 120ms PCM16 silence (3840 bytes)
 _AURA_SILENT_PAD_B64 = base64.b64encode(b"\x00" * _AURA_SILENT_PAD_BYTES).decode("ascii")
 _AURA_MIN_SPEECH_BYTES = 320
 _AURA_MIN_SPEECH_RMS = 0.002
+_CANCEL_DRAIN_TIMEOUT_S = 0.5
+_MAX_RETIRED_RESPONSE_IDS = 256
 
 _TEXT_DELTA_EVENTS: frozenset[str] = frozenset(
     {
@@ -60,6 +63,14 @@ _PREMATURE_RESPONSE_EVENTS: frozenset[str] = (
     | _DONE_EVENTS
     | _FAILED_EVENTS
 )
+_RESPONSE_BOUND_EVENTS: frozenset[str] = (
+    frozenset({"response.created"})
+    | _TEXT_DELTA_EVENTS
+    | _TEXT_DONE_EVENTS
+    | _LISTEN_EVENTS
+    | _DONE_EVENTS
+    | _FAILED_EVENTS
+)
 
 _SILENT_RETRY_NOTE = (
     "Previous turn returned silence while this explicit user goal still has "
@@ -79,6 +90,30 @@ DUPLEX_DUAL_PROMPT = (
 )
 
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
+
+
+class _TurnCancelledByClient(Exception):
+    """Internal signal that a turn terminated cleanly after `cancel_inflight()`."""
+
+
+@dataclass
+class _TurnReceiveState:
+    saw_response_event: bool = False
+    turn_response_ids: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _PersistentDuplexSession:
+    ws: Any
+    revision: int
+    mode: DuplexMode
+    turns_used: int = 0
+    last_goal: str = ""
+    closed: bool = False
+    in_flight: bool = False
+    cancel_requested: bool = False
+    retired_response_ids: set[str] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
@@ -108,24 +143,30 @@ def _pcm16_rms(pcm16: bytes) -> float:
     return math.sqrt(mean_sq) / 32768.0
 
 
+def _has_speech_audio(audio: bytes | None) -> bool:
+    return bool(
+        audio and len(audio) >= _AURA_MIN_SPEECH_BYTES and _pcm16_rms(audio) > _AURA_MIN_SPEECH_RMS
+    )
+
+
+async def _close_ws(ws: Any, *, timeout: float = 2.0) -> None:
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(ws.close(code=1000), timeout=timeout)
+
+
 class RealtimeDuplexPlanner(VisionPlanner):
-    """Per-turn adapter targeting an external OpenAI-Realtime / vLLM-Omni `/v1/realtime?duplex=1` server.
+    """Persistent Realtime WebSocket adapter targeting an external `/v1/realtime?duplex=1` server.
 
-    Supports two clean protocol profiles:
-      - `aura_silent`: Silent text-only CUA compatible with AURA / vLLM-Omni Realtime servers:
-        passes `auto_response`, `aura_system_prompt`, `disable_tts=True`, `aura_force_respond`,
-        `aura_user_text`, and `aura_temperature` in `session.update.session.extra_body`, verifies
-        returned `session.modalities == ["text"]`, submits latest frame + PCM16 audio (or 120ms
-        silence pad) via `input_audio_buffer.append` + `input_audio_buffer.commit(create_response=True)`,
-        accepts `response.output_audio_transcript.delta` / `response.audio_transcript.delta`,
-        handles `<|respond|>` / `<|silent|>` / `response.listen`, and rejects unexpected audio.
-      - `minicpm_tdm`: Standard Realtime `conversation.item.create` text turns plus audio/video
-        slices with cognitive `<|listen|>` / `<|silent|>` gating mapped to `ActionKind.NOOP`.
+    Supports two protocol profiles:
+      - `aura_silent`: Text-only CUA compatible with AURA / vLLM-Omni Realtime servers. Sends a
+        full `session.update` on Turn 1 and lightweight incremental `session.update` payloads on
+        reused turns so backend `SessionHistory` and prefix KV caching stay warm.
+      - `minicpm_tdm`: Standard Realtime `conversation.item.create` + audio/video slices reusing
+        the established session without repeating `session.update`.
 
-    Supports dynamic per-turn switching between two execution modes:
-      - `single` (default): Duplex model emits canonical MySky JSON actions directly.
-      - `dual`: Duplex model handles silent gating/intent extraction and delegates
-        precision `0..1000` coordinate grounding to `grounding_planner`.
+    Supports dynamic per-turn switching between `single` (direct JSON actions) and `dual`
+    (delegating `0..1000` coordinate grounding to `grounding_planner`), native passive
+    `<|silent|>` gating, live user steering, and in-flight `response.cancel` interruption.
     """
 
     def __init__(
@@ -138,6 +179,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self.model_name = settings.model
         self.grounding_planner = grounding_planner
         self.utterance_cache = UtteranceCache()
+        self._sessions: dict[str, _PersistentDuplexSession] = {}
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     def supported_duplex_modes(self) -> tuple[str, ...]:
         if self.grounding_planner is not None:
@@ -147,13 +190,64 @@ class RealtimeDuplexPlanner(VisionPlanner):
     def default_duplex_mode(self) -> str:
         return self.settings.mode
 
+    def supports_persistent_stream(self) -> bool:
+        return bool(self.settings.persistent_session)
+
+    def _schedule_close(self, ws: Any) -> None:
+        if ws is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(_close_ws(ws))
+        self._bg_close_tasks.add(task)
+        task.add_done_callback(self._bg_close_tasks.discard)
+
+    def _evict_session_sync(self, session_id: str) -> None:
+        sess = self._sessions.pop(session_id, None)
+        if sess is None:
+            return
+        sess.closed = True
+        sess.in_flight = False
+        ws = sess.ws
+        sess.ws = None
+        self._schedule_close(ws)
+
     def on_revision_reset(self, session_id: str, revision: int) -> None:
         self.utterance_cache.invalidate_session(session_id)
+        self._evict_session_sync(session_id)
 
     def on_session_close(self, session_id: str) -> None:
         self.utterance_cache.invalidate_session(session_id)
+        self._evict_session_sync(session_id)
+
+    async def cancel_inflight(self, session_id: str) -> None:
+        sess = self._sessions.get(session_id)
+        if sess is None or sess.closed or not sess.in_flight or sess.ws is None:
+            return
+        if sess.cancel_requested:
+            return
+        sess.cancel_requested = True
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(_send_json(sess.ws, {"type": "response.cancel"}), timeout=0.5)
 
     async def close(self) -> None:
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        close_coros = []
+        for sess in sessions:
+            sess.closed = True
+            sess.in_flight = False
+            ws = sess.ws
+            sess.ws = None
+            if ws is not None:
+                close_coros.append(_close_ws(ws))
+        if close_coros:
+            await asyncio.gather(*close_coros, return_exceptions=True)
+        pending = list(self._bg_close_tasks)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if self.grounding_planner is not None:
             await self.grounding_planner.close()
 
@@ -168,20 +262,36 @@ class RealtimeDuplexPlanner(VisionPlanner):
             raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
         return cast(DuplexMode, effective)
 
+    def _is_persistent_eligible(self, ctx: TurnContext) -> bool:
+        sid = (ctx.session_id or "").strip()
+        return bool(self.settings.persistent_session and sid and sid != "stateless")
+
     def _build_session_update(
         self,
         *,
         mode: DuplexMode | None = None,
         user_text: str = "",
         force_respond: bool | None = None,
+        incremental: bool = False,
     ) -> dict[str, Any]:
-        instructions = (
-            DUPLEX_DUAL_PROMPT if (mode or self.settings.mode) == "dual" else SYSTEM_PROMPT
-        )
         effective_force_respond = (
             self.settings.force_respond if force_respond is None else bool(force_respond)
         )
         if self.settings.profile == "aura_silent":
+            if incremental:
+                return {
+                    "type": "session.update",
+                    "session": {
+                        "modalities": list(_SILENT_MODALITIES),
+                        "extra_body": {
+                            "aura_user_text": user_text,
+                            "aura_force_respond": bool(effective_force_respond),
+                        },
+                    },
+                }
+            instructions = (
+                DUPLEX_DUAL_PROMPT if (mode or self.settings.mode) == "dual" else SYSTEM_PROMPT
+            )
             session: dict[str, Any] = {
                 "modalities": list(_SILENT_MODALITIES),
                 "instructions": instructions,
@@ -194,14 +304,18 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     "aura_temperature": float(self.settings.temperature),
                 },
             }
-        else:
-            session = {
-                "model": self.settings.model,
-                "modalities": list(_SILENT_MODALITIES),
-                "temperature": self.settings.temperature,
-                "max_response_output_tokens": self.settings.max_tokens,
-                "instructions": instructions,
-            }
+            return {"type": "session.update", "session": session}
+
+        instructions = (
+            DUPLEX_DUAL_PROMPT if (mode or self.settings.mode) == "dual" else SYSTEM_PROMPT
+        )
+        session = {
+            "model": self.settings.model,
+            "modalities": list(_SILENT_MODALITIES),
+            "temperature": self.settings.temperature,
+            "max_response_output_tokens": self.settings.max_tokens,
+            "instructions": instructions,
+        }
         return {"type": "session.update", "session": session}
 
     def _resolve_turn_text(self, ctx: TurnContext) -> tuple[str, bool]:
@@ -212,6 +326,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         return ctx.goal, bool(ctx.audio_pcm16)
 
     def _format_user_turn(self, ctx: TurnContext, effective_goal: str) -> str:
+        steering = ctx.steering_text.strip()
         lines = [
             f"Goal: {effective_goal}",
             f"Step: {ctx.step}",
@@ -219,14 +334,22 @@ class RealtimeDuplexPlanner(VisionPlanner):
         ]
         if ctx.platform_os:
             lines.append(f"Target OS: {ctx.platform_os}")
+        if steering:
+            lines.append(f"[Live user steering]: {steering}")
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
             lines.append(
                 f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
             )
-        if ctx.step >= 1 and effective_goal.strip():
-            if not _has_succeeded_mutating_history(ctx.history):
+        is_passive_only = ctx.passive_frame and not steering
+        if not is_passive_only and (steering or (ctx.step >= 1 and effective_goal.strip())):
+            if steering:
+                lines.append(
+                    "Action required: follow the [Live user steering] instruction immediately. "
+                    "Do NOT output <|silent|>."
+                )
+            elif not _has_succeeded_mutating_history(ctx.history):
                 lines.append(
                     "Action required: no mutating action has succeeded yet for this explicit user "
                     "goal. Do NOT output <|silent|>. If the target app or website is not visible "
@@ -240,15 +363,36 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
         return "\n".join(lines)
 
+    def _format_delta_turn(
+        self,
+        ctx: TurnContext,
+        effective_goal: str,
+        *,
+        last_goal: str,
+        has_speech: bool,
+    ) -> str:
+        steering = ctx.steering_text.strip()
+        if ctx.passive_frame and not steering and not has_speech:
+            return ""
+        lines: list[str] = []
+        cleaned_goal = effective_goal.strip()
+        if cleaned_goal and cleaned_goal != last_goal.strip():
+            lines.append(f"Goal: {effective_goal}")
+        lines.append(f"Step: {ctx.step}")
+        lines.append(f"Foreground window: {ctx.frame.window_title or 'unknown'}")
+        if steering:
+            lines.append(f"[Live user steering]: {steering}")
+        if ctx.extra_instructions:
+            lines.append(f"Constraints: {ctx.extra_instructions}")
+        if ctx.history:
+            lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
+        return "\n".join(lines)
+
     async def _send_aura_inputs(
         self, ws: Any, ctx: TurnContext, *, frame_b64: str, upload_audio: bool
     ) -> None:
         audio = ctx.audio_pcm16 if upload_audio else None
-        has_speech = bool(
-            audio
-            and len(audio) >= _AURA_MIN_SPEECH_BYTES
-            and _pcm16_rms(audio) > _AURA_MIN_SPEECH_RMS
-        )
+        has_speech = _has_speech_audio(audio)
         audio_b64 = (
             base64.b64encode(audio).decode("ascii")
             if has_speech and audio
@@ -313,79 +457,374 @@ class RealtimeDuplexPlanner(VisionPlanner):
             },
         )
 
-    async def _run_realtime_turn(
-        self, ctx: TurnContext, *, mode: DuplexMode, force_respond: bool | None = None
-    ) -> tuple[str, str]:
-        """Execute one Realtime WS turn and return `(raw_text, asr_text)` with clean 1000 close."""
+    async def _open_ws(self) -> Any:
         headers: dict[str, str] = {}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
-        effective_goal, upload_audio = self._resolve_turn_text(ctx)
-        user_text = self._format_user_turn(ctx, effective_goal)
-        frame_b64 = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
-        turn_deadline = time.monotonic() + self.settings.turn_timeout_s
+        ws_conn = websockets.connect(
+            self.settings.ws_url,
+            additional_headers=headers,
+            open_timeout=self.settings.connect_timeout_s,
+        )
+        if hasattr(ws_conn, "process_redirect"):
+            ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+        return await ws_conn
 
+    async def _evict_and_close(self, session_id: str, sess: _PersistentDuplexSession) -> None:
+        sess.closed = True
+        sess.in_flight = False
+        sess.cancel_requested = False
+        if session_id and self._sessions.get(session_id) is sess:
+            self._sessions.pop(session_id, None)
+        ws = sess.ws
+        sess.ws = None
+        if ws is not None:
+            await _close_ws(ws)
+
+    async def _get_or_create_session(
+        self, session_id: str, revision: int, mode: DuplexMode
+    ) -> _PersistentDuplexSession:
+        existing = self._sessions.get(session_id)
+        max_turns = max(1, self.settings.max_session_turns)
+        if (
+            existing is not None
+            and not existing.closed
+            and existing.revision == revision
+            and existing.mode == mode
+            and existing.turns_used < max_turns
+        ):
+            return existing
+        sess = _PersistentDuplexSession(ws=None, revision=revision, mode=mode)
+        self._sessions[session_id] = sess
+        if existing is not None:
+            existing.closed = True
+            existing.in_flight = False
+            old_ws = existing.ws
+            existing.ws = None
+            if old_ws is not None:
+                await _close_ws(old_ws)
+        return sess
+
+    async def _ensure_session_ws(self, session_id: str, sess: _PersistentDuplexSession) -> Any:
+        if sess.ws is not None:
+            return sess.ws
         try:
-            ws_conn = websockets.connect(
-                self.settings.ws_url,
-                additional_headers=headers,
-                open_timeout=self.settings.connect_timeout_s,
-            )
-            if hasattr(ws_conn, "process_redirect"):
-                ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
-            async with ws_conn as ws:
+            ws = await self._open_ws()
+        except asyncio.CancelledError:
+            await self._evict_and_close(session_id, sess)
+            raise
+        except asyncio.TimeoutError as exc:
+            await self._evict_and_close(session_id, sess)
+            raise PlannerError("Duplex realtime turn timed out") from exc
+        except Exception as exc:
+            await self._evict_and_close(session_id, sess)
+            raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+        if sess.closed or self._sessions.get(session_id) is not sess:
+            await _close_ws(ws)
+            raise PlannerError("Duplex session closed while connecting")
+        sess.ws = ws
+        return ws
+
+    async def _cancel_and_drain(
+        self, sess: _PersistentDuplexSession, state: _TurnReceiveState
+    ) -> bool:
+        """Best-effort `response.cancel` + short drain until a clean terminal event."""
+        if sess.closed or sess.ws is None:
+            return False
+        if not sess.cancel_requested:
+            sess.cancel_requested = True
+            try:
+                await asyncio.wait_for(
+                    _send_json(sess.ws, {"type": "response.cancel"}), timeout=0.2
+                )
+            except Exception:
+                return False
+        deadline = time.monotonic() + _CANCEL_DRAIN_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if sess.closed:
+                return False
+            remaining = max(0.02, deadline - time.monotonic())
+            try:
+                raw = await asyncio.wait_for(sess.ws.recv(), timeout=remaining)
+                msg = _decode_ws_json(raw)
+                mtype = _extract_event_type(msg)
+                rid = _extract_response_id(msg)
+            except Exception:
+                return False
+            if rid is not None:
+                if rid in sess.retired_response_ids:
+                    return False
+                state.turn_response_ids.add(rid)
+            if mtype in _AUDIO_DELTA_EVENTS or mtype == "error":
+                return False
+            if mtype in _TEXT_DELTA_EVENTS:
+                if not isinstance(msg.get("delta"), str):
+                    return False
+                continue
+            if mtype in _TEXT_DONE_EVENTS:
                 try:
-                    await _send_json(
-                        ws,
-                        self._build_session_update(
-                            mode=mode, user_text=user_text, force_respond=force_respond
-                        ),
-                    )
-                    await self._await_session_updated(ws, deadline=turn_deadline)
-                    if self.settings.profile == "aura_silent":
-                        await self._send_aura_inputs(
-                            ws, ctx, frame_b64=frame_b64, upload_audio=upload_audio
-                        )
-                    else:
-                        await self._send_tdm_inputs(
-                            ws,
-                            ctx,
-                            user_text=user_text,
-                            frame_b64=frame_b64,
-                            upload_audio=upload_audio,
-                        )
-                    return await self._collect_turn_response(ws, deadline=turn_deadline)
-                finally:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(ws.close(code=1000), timeout=2.0)
+                    _extract_text_done_payload(msg, mtype)
+                except PlannerError:
+                    return False
+                continue
+            if mtype in _ASR_EVENTS:
+                try:
+                    _extract_asr_transcript(msg)
+                except PlannerError:
+                    return False
+                continue
+            if mtype in _LISTEN_EVENTS or mtype == "response.cancelled":
+                return not sess.closed
+            if mtype in _DONE_EVENTS:
+                resp = msg.get("response")
+                raw_status = resp.get("status") if isinstance(resp, dict) else None
+                status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+                return status in {"cancelled", "completed"} and not sess.closed
+            if mtype in _FAILED_EVENTS:
+                return False
+        return False
+
+    async def _finish_session_turn(
+        self,
+        session_id: str,
+        sess: _PersistentDuplexSession,
+        effective_goal: str,
+        *,
+        retired_ids: set[str] | None = None,
+    ) -> None:
+        if retired_ids:
+            sess.retired_response_ids.update(retired_ids)
+        sess.turns_used += 1
+        if effective_goal.strip():
+            sess.last_goal = effective_goal.strip()
+        sess.in_flight = False
+        sess.cancel_requested = False
+        if (
+            sess.closed
+            or self._sessions.get(session_id) is not sess
+            or len(sess.retired_response_ids) > _MAX_RETIRED_RESPONSE_IDS
+        ):
+            await self._evict_and_close(session_id, sess)
+
+    async def _handle_turn_cancelled(
+        self,
+        session_id: str,
+        sess: _PersistentDuplexSession,
+        state: _TurnReceiveState,
+    ) -> None:
+        if sess.in_flight and not sess.closed and sess.ws is not None:
+            drained = False
+            try:
+                drained = await self._cancel_and_drain(sess, state)
+            except BaseException:
+                drained = False
+            if drained and not sess.closed and self._sessions.get(session_id) is sess:
+                await self._finish_session_turn(
+                    session_id, sess, "", retired_ids=state.turn_response_ids
+                )
+                return
+        await self._evict_and_close(session_id, sess)
+
+    async def _execute_ws_turn(
+        self,
+        ws: Any,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        effective_goal: str,
+        upload_audio: bool,
+        force_respond: bool | None,
+        incremental: bool,
+        last_goal: str,
+        state: _TurnReceiveState,
+        deadline: float,
+        sess: _PersistentDuplexSession | None = None,
+    ) -> tuple[str, str]:
+        is_aura = self.settings.profile == "aura_silent"
+        has_speech = (
+            bool(upload_audio and _has_speech_audio(ctx.audio_pcm16))
+            if is_aura
+            else bool(upload_audio and ctx.audio_pcm16)
+        )
+        user_text = (
+            self._format_delta_turn(ctx, effective_goal, last_goal=last_goal, has_speech=has_speech)
+            if incremental
+            else self._format_user_turn(ctx, effective_goal)
+        )
+        effective_force_respond = (
+            False
+            if (ctx.passive_frame and not ctx.steering_text.strip() and not has_speech)
+            else force_respond
+        )
+        frame_b64 = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
+        if is_aura or not incremental:
+            await _send_json(
+                ws,
+                self._build_session_update(
+                    mode=mode,
+                    user_text=user_text,
+                    force_respond=effective_force_respond,
+                    incremental=incremental and is_aura,
+                ),
+            )
+            await self._await_session_updated(ws, deadline=deadline)
+        if is_aura:
+            await self._send_aura_inputs(ws, ctx, frame_b64=frame_b64, upload_audio=upload_audio)
+        else:
+            await self._send_tdm_inputs(
+                ws, ctx, user_text=user_text, frame_b64=frame_b64, upload_audio=upload_audio
+            )
+        if sess is not None:
+            sess.in_flight = True
+        return await self._collect_turn_response(ws, deadline=deadline, state=state, sess=sess)
+
+    async def _run_ephemeral_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        effective_goal: str,
+        upload_audio: bool,
+        force_respond: bool | None,
+        deadline: float,
+    ) -> tuple[str, str]:
+        ws: Any = None
+        try:
+            ws = await self._open_ws()
+            return await self._execute_ws_turn(
+                ws,
+                ctx,
+                mode=mode,
+                effective_goal=effective_goal,
+                upload_audio=upload_audio,
+                force_respond=force_respond,
+                incremental=False,
+                last_goal="",
+                state=_TurnReceiveState(),
+                deadline=deadline,
+            )
         except asyncio.TimeoutError as exc:
             raise PlannerError("Duplex realtime turn timed out") from exc
         except PlannerError:
             raise
         except Exception as exc:
             raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+        finally:
+            if ws is not None:
+                await _close_ws(ws)
+
+    async def _run_persistent_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        effective_goal: str,
+        upload_audio: bool,
+        force_respond: bool | None,
+        deadline: float,
+    ) -> tuple[str, str]:
+        rebuilt = False
+        max_turns = max(1, self.settings.max_session_turns)
+        while True:
+            sess = await self._get_or_create_session(ctx.session_id, ctx.revision, mode)
+            async with sess.lock:
+                if sess.closed or self._sessions.get(ctx.session_id) is not sess:
+                    continue
+                if (
+                    sess.revision != ctx.revision
+                    or sess.mode != mode
+                    or sess.turns_used >= max_turns
+                ):
+                    await self._evict_and_close(ctx.session_id, sess)
+                    continue
+                ws = await self._ensure_session_ws(ctx.session_id, sess)
+                reusing = sess.turns_used >= 1
+                state = _TurnReceiveState()
+                try:
+                    raw_text, asr_text = await self._execute_ws_turn(
+                        ws,
+                        ctx,
+                        mode=mode,
+                        effective_goal=effective_goal,
+                        upload_audio=upload_audio,
+                        force_respond=force_respond,
+                        incremental=reusing,
+                        last_goal=sess.last_goal,
+                        state=state,
+                        deadline=deadline,
+                        sess=sess,
+                    )
+                except asyncio.CancelledError:
+                    await self._handle_turn_cancelled(ctx.session_id, sess, state)
+                    raise
+                except _TurnCancelledByClient as exc:
+                    await self._finish_session_turn(
+                        ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                    )
+                    raise PlannerError("Duplex turn cancelled") from exc
+                except asyncio.TimeoutError as exc:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise PlannerError("Duplex realtime turn timed out") from exc
+                except (websockets.ConnectionClosed, OSError) as exc:
+                    was_closed = sess.closed
+                    await self._evict_and_close(ctx.session_id, sess)
+                    if not was_closed and reusing and not rebuilt and not state.saw_response_event:
+                        rebuilt = True
+                        continue
+                    raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+                except PlannerError:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise
+                except Exception as exc:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+
+                await self._finish_session_turn(
+                    ctx.session_id, sess, effective_goal, retired_ids=state.turn_response_ids
+                )
+                return raw_text, asr_text
+
+    async def _run_realtime_turn(
+        self, ctx: TurnContext, *, mode: DuplexMode, force_respond: bool | None = None
+    ) -> tuple[str, str]:
+        """Execute one Realtime WS turn and return `(raw_text, asr_text)`."""
+        effective_goal, upload_audio = self._resolve_turn_text(ctx)
+        deadline = time.monotonic() + self.settings.turn_timeout_s
+        if self._is_persistent_eligible(ctx):
+            return await self._run_persistent_turn(
+                ctx,
+                mode=mode,
+                effective_goal=effective_goal,
+                upload_audio=upload_audio,
+                force_respond=force_respond,
+                deadline=deadline,
+            )
+        return await self._run_ephemeral_turn(
+            ctx,
+            mode=mode,
+            effective_goal=effective_goal,
+            upload_audio=upload_audio,
+            force_respond=force_respond,
+            deadline=deadline,
+        )
 
     async def _await_session_updated(self, ws: Any, *, deadline: float) -> None:
-        """Wait for `session.updated` while skipping initial `session.created` notices.
+        """Wait for `session.updated` while skipping benign notices (`session.created`, `rate_limits.updated`).
 
-        For `aura_silent`, immediately fails fast if `session.updated` returns non-text-only
-        modalities (e.g. audio enabled). Any premature response output or failure notice
-        before session confirmation is rejected immediately before uploading frame/audio.
+        For `aura_silent`, validates that `session.modalities` includes `"text"` within
+        `{"text", "audio"}` (compatible with backends that echo static `["text", "audio"]`
+        capabilities while suppressing TTS via `disable_tts=True`) and rejects explicit
+        `extra_body.disable_tts is False`. Any invalid handshake or premature response output
+        fails fast before uploading frame/audio.
         """
         update_deadline = min(deadline, time.monotonic() + min(5.0, self.settings.turn_timeout_s))
         while time.monotonic() < update_deadline:
             remaining = max(0.05, update_deadline - time.monotonic())
-            msg = _decode_ws_json(await asyncio.wait_for(ws.recv(), timeout=remaining))
+            msg = _decode_ws_json(await _recv_ws_frame(ws, timeout=remaining))
             mtype = _extract_event_type(msg)
             if mtype == "session.updated":
                 if self.settings.profile == "aura_silent":
-                    sess_obj = msg.get("session")
-                    mods = sess_obj.get("modalities") if isinstance(sess_obj, dict) else None
-                    if not (isinstance(mods, list) and mods == list(_SILENT_MODALITIES)):
-                        raise PlannerError(
-                            "Duplex session.updated returned non-text-only modalities "
-                            f"{mods!r} for aura_silent (expected {list(_SILENT_MODALITIES)!r})"
-                        )
+                    _validate_aura_session_updated(msg.get("session"))
                 return
             if mtype in _PREMATURE_RESPONSE_EVENTS:
                 raise PlannerError(
@@ -395,17 +834,42 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 raise PlannerError(f"Duplex session.update failed: {msg}")
         raise PlannerError("Timed out waiting for duplex session.updated acknowledgement")
 
-    async def _collect_turn_response(self, ws: Any, *, deadline: float) -> tuple[str, str]:
+    async def _collect_turn_response(
+        self,
+        ws: Any,
+        *,
+        deadline: float,
+        state: _TurnReceiveState | None = None,
+        sess: _PersistentDuplexSession | None = None,
+    ) -> tuple[str, str]:
         chunks_by_id: dict[str | None, list[str]] = {}
         seen_text_ids: set[str] = set()
+        retired_ids = sess.retired_response_ids if sess is not None else set()
+        active_response_id: str | None = None
         asr_text = ""
 
         while time.monotonic() < deadline:
             remaining = max(0.05, deadline - time.monotonic())
-            msg = _decode_ws_json(await asyncio.wait_for(ws.recv(), timeout=remaining))
+            raw = await _recv_ws_frame(ws, timeout=remaining, state=state)
+            if state is not None:
+                state.saw_response_event = True
+            msg = _decode_ws_json(raw)
             mtype = _extract_event_type(msg)
 
-            if mtype in _ASR_EVENTS:
+            rid: str | None = None
+            if mtype in _RESPONSE_BOUND_EVENTS:
+                rid = _record_event_response_id(
+                    msg,
+                    mtype=mtype,
+                    active_response_id=active_response_id,
+                    retired_ids=retired_ids,
+                    state=state,
+                )
+
+            if mtype == "response.created":
+                if rid is not None:
+                    active_response_id = rid
+            elif mtype in _ASR_EVENTS:
                 asr_text = _extract_asr_transcript(msg) or asr_text
             elif mtype in _AUDIO_DELTA_EVENTS:
                 raise PlannerError(
@@ -420,15 +884,21 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 if not isinstance(delta, str):
                     raise PlannerError(f"Duplex text event {mtype!r} missing string 'delta'")
                 if delta:
-                    rid = _extract_response_id(msg)
                     if rid is not None:
                         seen_text_ids.add(rid)
                     chunks_by_id.setdefault(rid, []).append(delta)
             elif mtype in _TEXT_DONE_EVENTS:
                 _apply_text_done_event(msg, mtype, chunks_by_id, seen_text_ids)
             elif mtype in _DONE_EVENTS:
+                if sess is not None and sess.cancel_requested:
+                    resp_obj = msg.get("response")
+                    raw_status = resp_obj.get("status") if isinstance(resp_obj, dict) else None
+                    if isinstance(raw_status, str) and raw_status.strip().lower() == "cancelled":
+                        raise _TurnCancelledByClient()
                 return _finalize_done_event(msg, chunks_by_id, seen_text_ids), asr_text
             elif mtype in _FAILED_EVENTS:
+                if mtype == "response.cancelled" and sess is not None and sess.cancel_requested:
+                    raise _TurnCancelledByClient()
                 raise PlannerError(f"Duplex response interrupted ({mtype}): {msg}")
             elif mtype == "error":
                 raise PlannerError(f"Duplex server error: {msg}")
@@ -470,12 +940,22 @@ class RealtimeDuplexPlanner(VisionPlanner):
     ) -> PlannerResult:
         if self.grounding_planner is None:
             raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
-        enriched_goal = cleaned_text or effective_goal
+        steering = ctx.steering_text.strip()
+        enriched_goal = cleaned_text or steering or effective_goal
         extra = ctx.extra_instructions
         if effective_goal and effective_goal != enriched_goal:
             note = f"Original user goal: {effective_goal}"
             extra = f"{extra}\n{note}".strip() if extra else note
-        grounded_ctx = replace(ctx, goal=enriched_goal, extra_instructions=extra, duplex_mode="")
+        if steering and steering not in enriched_goal:
+            steer_note = f"[Live user steering]: {steering}"
+            extra = f"{extra}\n{steer_note}".strip() if extra else steer_note
+        grounded_ctx = replace(
+            ctx,
+            goal=enriched_goal,
+            extra_instructions=extra,
+            duplex_mode="",
+            steering_text=ctx.steering_text,
+        )
         grounded = await self.grounding_planner.plan(grounded_ctx)
         return self._make_result(
             grounded.action,
@@ -484,19 +964,50 @@ class RealtimeDuplexPlanner(VisionPlanner):
             model=f"{self.settings.model}+{grounded.model}",
         )
 
+    def _resolve_silent_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        effective_mode: DuplexMode,
+        effective_goal: str,
+        steering: str,
+        is_passive_only: bool,
+        has_progress: bool,
+        has_asr: bool,
+        silent_retried: bool,
+    ) -> tuple[str | None, TurnContext | None]:
+        """Return `(dual_fallback_text, retry_ctx)` for a silent turn; `(None, None)` means NOOP."""
+        if is_passive_only:
+            return None, None
+        explicit_active_goal = bool(steering) or (ctx.step >= 1 and bool(effective_goal))
+        if not explicit_active_goal:
+            return None, None
+        if effective_mode == "dual":
+            return steering or effective_goal, None
+        if (not has_progress or bool(steering)) and not silent_retried:
+            return None, _build_retry_ctx(
+                ctx,
+                retry_note=_SILENT_RETRY_NOTE,
+                effective_goal=effective_goal,
+                drop_audio=has_asr,
+            )
+        return None, None
+
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
         effective_mode = self._resolve_turn_mode(ctx)
         max_parse_retries = (
             0 if effective_mode == "dual" else max(0, self.settings.max_parse_retries)
         )
+        steering = ctx.steering_text.strip()
+        is_passive_only = bool(ctx.passive_frame and not steering)
         has_progress = _has_succeeded_mutating_history(ctx.history)
         turn_ctx = ctx
         latest_asr = ""
         last_exc: ProtocolError | None = None
         parse_attempts = 0
         silent_retried = False
-        force_respond_override: bool | None = None
+        force_respond_override: bool | None = False if is_passive_only else None
 
         while True:
             raw_text, asr_text = await self._run_realtime_turn(
@@ -505,31 +1016,32 @@ class RealtimeDuplexPlanner(VisionPlanner):
             latest_asr, cached_asr, effective_goal = self._record_asr_and_goal(
                 ctx, asr_text, latest_asr
             )
-            explicit_active_goal = ctx.step >= 1 and bool(effective_goal)
             has_asr = bool(latest_asr) or cached_asr is not None
 
             cleaned_text = strip_duplex_control_tags(raw_text)
             if is_silent_output(cleaned_text):
-                if explicit_active_goal and effective_mode == "dual":
-                    # Active explicit goal in dual mode: delegate directly to the grounding
-                    # planner rather than letting the watcher short-circuit Step 1 or follow-ups.
-                    cleaned_text = effective_goal
-                elif explicit_active_goal and not has_progress and not silent_retried:
+                dual_text, retry_ctx = self._resolve_silent_turn(
+                    ctx,
+                    effective_mode=effective_mode,
+                    effective_goal=effective_goal,
+                    steering=steering,
+                    is_passive_only=is_passive_only,
+                    has_progress=has_progress,
+                    has_asr=has_asr,
+                    silent_retried=silent_retried,
+                )
+                if retry_ctx is not None:
                     silent_retried = True
                     force_respond_override = True
-                    turn_ctx = _build_retry_ctx(
-                        ctx,
-                        retry_note=_SILENT_RETRY_NOTE,
-                        effective_goal=effective_goal,
-                        drop_audio=has_asr,
-                    )
+                    turn_ctx = retry_ctx
                     continue
-                else:
+                if dual_text is None:
                     return self._make_result(
                         DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
                         t0=t0,
                         raw_text=raw_text,
                     )
+                cleaned_text = dual_text
 
             if effective_mode == "dual":
                 return await self._plan_dual_grounding(
@@ -561,6 +1073,65 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
 async def _send_json(ws: Any, payload: dict[str, Any]) -> None:
     await ws.send(json.dumps(payload))
+
+
+async def _recv_ws_frame(ws: Any, *, timeout: float, state: _TurnReceiveState | None = None) -> Any:
+    """Receive one WS frame with timeout; never swallows outer `CancelledError` (Py3.11 safe)."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(ws.recv())
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        if not task.done():
+            timed_out = True
+            task.cancel()
+
+    timer = loop.call_later(timeout, _on_timeout)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        cur = asyncio.current_task()
+        outer_cancelled = cur is not None and getattr(cur, "cancelling", lambda: 0)() > 0
+        if timed_out and not outer_cancelled:
+            raise asyncio.TimeoutError() from None
+        if task.done():
+            if not task.cancelled() and task.exception() is None and state is not None:
+                with contextlib.suppress(Exception):
+                    rid = _extract_response_id(_decode_ws_json(task.result()))
+                    if rid is not None:
+                        state.turn_response_ids.add(rid)
+        else:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        raise
+    finally:
+        timer.cancel()
+
+
+def _validate_aura_session_updated(sess_obj: Any) -> None:
+    """Validate `session.updated.session` for `aura_silent` without rejecting static capability echoes."""
+    if not isinstance(sess_obj, dict):
+        raise PlannerError(
+            f"Duplex session.updated missing 'session' object for aura_silent: {sess_obj!r}"
+        )
+    mods = sess_obj.get("modalities")
+    if (
+        not isinstance(mods, list)
+        or not (1 <= len(mods) <= 2)
+        or not all(isinstance(m, str) for m in mods)
+        or len(set(mods)) != len(mods)
+        or "text" not in mods
+        or not set(mods).issubset(_AURA_ALLOWED_MODALITIES)
+    ):
+        raise PlannerError(
+            "Duplex session.updated returned invalid modalities "
+            f"{mods!r} for aura_silent (must include 'text' within ['text', 'audio'])"
+        )
+    extra_body = sess_obj.get("extra_body")
+    if isinstance(extra_body, dict) and extra_body.get("disable_tts") is False:
+        raise PlannerError("Duplex session.updated reported disable_tts=False for aura_silent")
 
 
 def _build_retry_ctx(
@@ -651,17 +1222,42 @@ def _extract_response_id(msg: dict[str, Any]) -> str | None:
     return top or nested
 
 
+def _record_event_response_id(
+    msg: dict[str, Any],
+    *,
+    mtype: str,
+    active_response_id: str | None,
+    retired_ids: set[str],
+    state: _TurnReceiveState | None,
+) -> str | None:
+    rid = _extract_response_id(msg)
+    if rid is None:
+        return None
+    if rid in retired_ids:
+        raise PlannerError(
+            f"Duplex event {mtype!r} referenced retired response ID {rid!r} on reused session"
+        )
+    if active_response_id is not None and rid != active_response_id:
+        raise PlannerError(
+            f"Duplex event {mtype!r} response ID {rid!r} conflicts with active response "
+            f"{active_response_id!r}"
+        )
+    if state is not None:
+        state.turn_response_ids.add(rid)
+    return rid
+
+
 def _extract_text_done_payload(msg: dict[str, Any], mtype: str) -> str | None:
     """Validate and extract the final text payload from a `*.done` text/transcript event."""
     fields = ("transcript", "text") if mtype in _TRANSCRIPT_DONE_EVENTS else ("text", "transcript")
     extracted: str | None = None
-    for field in fields:
-        if field not in msg:
+    for field_name in fields:
+        if field_name not in msg:
             continue
-        val = msg[field]
+        val = msg[field_name]
         if not isinstance(val, str):
             raise PlannerError(
-                f"Duplex text-done event {mtype!r} emitted non-string {field!r} payload"
+                f"Duplex text-done event {mtype!r} emitted non-string {field_name!r} payload"
             )
         if extracted is None:
             extracted = val

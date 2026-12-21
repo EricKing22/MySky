@@ -26,6 +26,8 @@ class TurnContext:
     audio_pcm16: bytes | None = None
     platform_os: str = ""
     duplex_mode: str = ""
+    steering_text: str = ""
+    passive_frame: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,14 @@ class VisionPlanner(ABC):
     def default_duplex_mode(self) -> str:
         """Return the default duplex mode when `supported_duplex_modes()` is non-empty."""
         return ""
+
+    def supports_persistent_stream(self) -> bool:
+        """Return True when this planner maintains persistent per-session streams."""
+        return False
+
+    async def cancel_inflight(self, session_id: str) -> None:
+        """Best-effort cancellation of any in-flight generation for `session_id`."""
+        return None
 
     def on_revision_reset(self, session_id: str, revision: int) -> None:
         """Hook invoked when a session starts a new goal or cancels an active one."""

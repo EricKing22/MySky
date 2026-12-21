@@ -97,6 +97,18 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
     gw.add_argument("--duplex-profile", choices=["aura_silent", "minicpm_tdm"], default=None)
     gw.add_argument("--duplex-mode", choices=["single", "dual"], default=None)
+    gw.add_argument(
+        "--duplex-persistent-session",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse a persistent per-session duplex WebSocket across turns (default: env or true)",
+    )
+    gw.add_argument(
+        "--duplex-max-session-turns",
+        type=int,
+        default=None,
+        help="Maximum turns per persistent duplex WebSocket before rebase (default: env or 20)",
+    )
 
     run = sub.add_parser("run", help="Run a desktop goal against a MySky gateway")
     run.add_argument("goal", help="Natural-language desktop goal")
@@ -200,10 +212,14 @@ def main(argv: list[str] | None = None) -> int:
             and report["confirm_clicks"] == 1
             and report["audio_uploads"] == 1
             and report["utterance_cache_entries"] == 1
+            and report["ws_connections"] == 1
         )
         return 0 if ok else 1
 
     if args.command == "gateway":
+        if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
+            print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
+            return 2
         gw = replace(
             settings.gateway,
             host=args.host or settings.gateway.host,
@@ -221,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
             model=args.duplex_model or settings.duplex.model,
             profile=args.duplex_profile or settings.duplex.profile,
             mode=args.duplex_mode or settings.duplex.mode,
+            persistent_session=(
+                args.duplex_persistent_session
+                if args.duplex_persistent_session is not None
+                else settings.duplex.persistent_session
+            ),
+            max_session_turns=(
+                args.duplex_max_session_turns
+                if args.duplex_max_session_turns is not None
+                else settings.duplex.max_session_turns
+            ),
         )
         app = create_gateway_app(replace(settings, gateway=gw, model=mdl, duplex=dpx))
         uvicorn.run(app, host=gw.host, port=gw.port)

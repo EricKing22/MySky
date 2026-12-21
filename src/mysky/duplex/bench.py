@@ -57,6 +57,7 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
     """Create an in-process mock `/v1/realtime?duplex=1` server supporting `aura_silent` & `minicpm_tdm`."""
 
     async def _handler(ws: Any) -> None:
+        stats["ws_connections"] = stats.get("ws_connections", 0) + 1
         # Emit an unsolicited session.created to verify handshake resilience.
         await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
 
@@ -71,13 +72,16 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
             if mtype == "session.update":
                 session_cfg = msg.get("session") or {}
                 extra_body = session_cfg.get("extra_body")
-                if isinstance(extra_body, dict) and "aura_system_prompt" in extra_body:
-                    is_aura = True
-                    instructions = str(extra_body.get("aura_system_prompt") or "")
-                    aura_user_text = str(extra_body.get("aura_user_text") or "")
-                else:
+                if isinstance(extra_body, dict):
+                    if "aura_system_prompt" in extra_body:
+                        is_aura = True
+                        instructions = str(extra_body.get("aura_system_prompt") or "")
+                        is_dual = "watcher" in instructions.lower()
+                    if "aura_user_text" in extra_body:
+                        aura_user_text = str(extra_body.get("aura_user_text") or "")
+                elif "instructions" in session_cfg:
                     instructions = str(session_cfg.get("instructions") or "")
-                is_dual = "watcher" in instructions.lower()
+                    is_dual = "watcher" in instructions.lower()
                 await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
             elif mtype == "input_audio_buffer.append":
                 if not is_aura or msg.get("is_speech") is True:
@@ -88,6 +92,10 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                 parts = item.get("content") or []
                 if parts and isinstance(parts[0], dict):
                     last_item_text = str(parts[0].get("text") or "")
+            elif mtype == "response.cancel":
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "cancelled"}})
+                )
             elif (
                 mtype == "input_audio_buffer.commit"
                 and is_aura
@@ -100,6 +108,7 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                     saw_speech=saw_speech,
                     user_text=aura_user_text if is_aura else last_item_text,
                 )
+                saw_speech = False
 
     return _handler
 
@@ -110,7 +119,7 @@ async def run_duplex_bench(
     mode: DuplexMode = "single",
 ) -> dict[str, Any]:
     """Run an offline 3-turn benchmark (silent gate + Step 1 audio + Step 2 cached visual)."""
-    stats = {"audio_uploads": 0}
+    stats = {"audio_uploads": 0, "ws_connections": 0}
     async with websockets.serve(_make_mock_realtime_handler(stats), "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         cfg = DuplexSettings(
@@ -172,6 +181,7 @@ async def run_duplex_bench(
             "step2_action": step2_res.action.kind.value,
             "confirm_clicks": runtime.buttons[0].clicked_count,
             "audio_uploads": stats["audio_uploads"],
+            "ws_connections": stats["ws_connections"],
             "utterance_cache_entries": cache_entries,
             "total_ms": round(total_ms, 2),
         }
