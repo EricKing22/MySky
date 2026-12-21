@@ -37,6 +37,7 @@ from ..protocol import (
     ActionKind,
     ActionProposal,
     FrameRecord,
+    NormCoord,
     ProtocolError,
     now_ms,
     parse_strict_int,
@@ -96,6 +97,7 @@ class SessionState:
     audio_utterance_id: str = ""
     audio_chunk_errors: int = 0
     last_stream_frame_mono: float = 0.0
+    last_pointer_coord: NormCoord | None = None
     first_frame_event: asyncio.Event = field(default_factory=asyncio.Event)
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -272,6 +274,7 @@ def _reset_session(
     session.audio_utterance_id = ""
     session.audio_chunk_errors = 0
     session.last_stream_frame_mono = 0.0
+    session.last_pointer_coord = None
     planner.on_revision_reset(session.session_id, session.revision)
 
 
@@ -632,6 +635,7 @@ def _start_plan_task(
         duplex_mode=turn_mode or session.duplex_mode,
         steering_text=steering_text,
         passive_frame=passive_frame,
+        last_pointer_coord=session.last_pointer_coord,
     )
     session.active_plan_is_passive = passive_frame
     session.active_plan_task = asyncio.create_task(
@@ -939,9 +943,39 @@ async def _handle_goal_steer(
         )
 
 
+_POINTER_COORD_TARGET_KINDS: frozenset[str] = frozenset(
+    {"move", "click", "double_click", "right_click"}
+)
+
+
+def _extract_receipt_pointer_coord(act_summary: dict[str, Any] | None) -> NormCoord | None:
+    """Extract validated terminal pointer coordinates from a sanitized receipt action summary."""
+    if act_summary is None:
+        return None
+    kind = str(act_summary.get("kind") or "").strip().lower()
+    if kind in _POINTER_COORD_TARGET_KINDS:
+        rx, ry = act_summary.get("x"), act_summary.get("y")
+    elif kind == "drag":
+        rx, ry = act_summary.get("end_x"), act_summary.get("end_y")
+    else:
+        return None
+    if (
+        isinstance(rx, bool)
+        or isinstance(ry, bool)
+        or not isinstance(rx, int)
+        or not isinstance(ry, int)
+    ):
+        return None
+    try:
+        return NormCoord(rx, ry)
+    except ProtocolError:
+        return None
+
+
 def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     ok_val = bool(msg.get("ok"))
     blocked_val = bool(msg.get("blocked", False))
+    denied_val = bool(msg.get("denied", False))
     raw_act = msg.get("action")
     act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
     act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
@@ -956,6 +990,10 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     if act_summary is not None:
         entry["action"] = act_summary
     session.history.append(entry)
+    if msg.get("ok") is True and not blocked_val and not denied_val:
+        coord = _extract_receipt_pointer_coord(act_summary)
+        if coord is not None:
+            session.last_pointer_coord = coord
 
 
 async def _handle_turn_request(
@@ -1302,6 +1340,7 @@ async def _run_audio_commit_task(
             duplex_mode=session.duplex_mode,
             steering_text=session.pending_steering,
             passive_frame=False,
+            last_pointer_coord=session.last_pointer_coord,
         )
         try:
             raw_out = await stream_fn(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
@@ -1335,18 +1374,23 @@ async def _run_audio_commit_task(
                 revision=req_rev,
                 auto_steer=auto_steer,
             )
+            will_auto_plan = bool(
+                payload["applied_steer"]
+                and auto_plan
+                and result is not None
+                and result.action.kind is not ActionKind.NOOP
+            )
+            if payload["applied_steer"] and not will_auto_plan:
+                close_fn = getattr(state.planner, "on_session_close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn(session.session_id)
             sent_ok = True
             try:
                 await ws.send_json(payload)
             except (WebSocketDisconnect, RuntimeError):
                 sent_ok = False
-            if (
-                sent_ok
-                and payload["applied_steer"]
-                and auto_plan
-                and result is not None
-                and result.action.kind is not ActionKind.NOOP
-            ):
+            if sent_ok and will_auto_plan and result is not None:
                 session.pending_steering = ""
                 session.step += 1
                 proposal = ActionProposal(

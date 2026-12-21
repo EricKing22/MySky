@@ -2727,3 +2727,419 @@ async def test_gateway_audio_commit_first_frame_grace_wait_and_timeout(
     finally:
         server.should_exit = True
         await srv_task
+
+
+@pytest.mark.asyncio
+async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
+    """R3-P0-1: real Gateway + RealtimeDuplexPlanner(skydive_17) cross-step bare click/drag lifecycle."""
+    scripted_deltas: list[str] = [
+        "<|respond|>move 420,310",
+        "<|respond|>click",
+        "<|respond|>click right",
+        "<|respond|>click\nclick",
+        "<|respond|>drag\nmove 700,600\nrelease",
+        "<|respond|>click",
+        "<|respond|>move 300,400",
+        "<|respond|>click",
+    ]
+
+    async def _mock_aura_ws(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                delta = scripted_deltas.pop(0)
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="aura-r3-p0-mock",
+            profile="aura_silent",
+            mode="single",
+            action_format="skydive_17",
+            persistent_session=True,
+            force_respond=True,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+        server, srv_task, gport = await _start_gateway_server(
+            create_gateway_app(app_cfg, planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                assert (await _ws_recv(ws))["type"] == "welcome"
+
+                await _ws_send(ws, {"type": "goal.set", "goal": "Cross-step click", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+                # Step 1: move 420,310 -> ok receipt seeds session.last_pointer_coord = (420, 310).
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p1 = await _ws_recv(ws)
+                assert p1["type"] == "action.proposal"
+                assert p1["action"] == {"action": "move", "x": 420, "y": 310}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p1["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 420, "y": 310},
+                    },
+                )
+
+                # Step 2: bare `click` resolves cleanly to (420, 310)!
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p2 = await _ws_recv(ws)
+                assert p2["type"] == "action.proposal"
+                assert p2["action"] == {"action": "click", "x": 420, "y": 310}
+
+                # Failed, blocked, denied, or out-of-range receipts MUST NOT overwrite last_pointer_coord.
+                for bad_receipt in (
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-fail",
+                        "ok": False,
+                        "blocked": False,
+                        "detail": "failed",
+                        "action": {"kind": "move", "x": 900, "y": 900},
+                    },
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-blocked",
+                        "ok": True,
+                        "blocked": True,
+                        "detail": "blocked:protected_foreground",
+                        "action": {"kind": "move", "x": 910, "y": 910},
+                    },
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-denied",
+                        "ok": True,
+                        "blocked": False,
+                        "denied": True,
+                        "detail": "user_denied",
+                        "action": {"kind": "move", "x": 920, "y": 920},
+                    },
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-oob",
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 1500, "y": 10},
+                    },
+                ):
+                    await _ws_send(ws, bad_receipt)
+
+                # Step 3: bare `click right` still uses (420, 310).
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p3 = await _ws_recv(ws)
+                assert p3["type"] == "action.proposal"
+                assert p3["action"] == {"action": "right_click", "x": 420, "y": 310}
+
+                # Successful drag receipt updates last_pointer_coord to end_target (640, 520).
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-drag",
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {
+                            "kind": "drag",
+                            "x": 420,
+                            "y": 310,
+                            "end_x": 640,
+                            "end_y": 520,
+                        },
+                    },
+                )
+
+                # Step 4: bare `click\nclick` resolves double_click at (640, 520).
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p4 = await _ws_recv(ws)
+                assert p4["type"] == "action.proposal"
+                assert p4["action"] == {"action": "double_click", "x": 640, "y": 520}
+
+                # Step 5: bare `drag\nmove 700,600\nrelease` resolves from (640, 520) -> (700, 600).
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p5 = await _ws_recv(ws)
+                assert p5["type"] == "action.proposal"
+                assert p5["action"] == {
+                    "action": "drag",
+                    "x": 640,
+                    "y": 520,
+                    "end_x": 700,
+                    "end_y": 600,
+                }
+
+                # goal.set resets last_pointer_coord -> bare `click` fails with ProtocolError.
+                await _ws_send(ws, {"type": "goal.set", "goal": "Fresh goal", "revision": 2})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 2})
+                err2 = await _ws_recv(ws)
+                assert err2["type"] == "error"
+                assert "Skydive click requires a preceding move X,Y coordinate" in err2["detail"]
+
+                # Seed pointer again, then verify goal.cancel clears last_pointer_coord too.
+                await _ws_send(ws, {"type": "goal.set", "goal": "Cancel reset", "revision": 3})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 3})
+                p6 = await _ws_recv(ws)
+                assert p6["action"] == {"action": "move", "x": 300, "y": 400}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p6["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 300, "y": 400},
+                    },
+                )
+                await _ws_send(ws, {"type": "goal.cancel", "revision": 4})
+                assert (await _ws_recv(ws))["type"] == "goal.cancelled"
+
+                await _ws_send(ws, {"type": "goal.set", "goal": "Post-cancel", "revision": 5})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 4, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 5})
+                err5 = await _ws_recv(ws)
+                assert err5["type"] == "error"
+                assert "Skydive click requires a preceding move X,Y coordinate" in err5["detail"]
+        finally:
+            server.should_exit = True
+            await srv_task
+
+
+@pytest.mark.asyncio
+async def test_gateway_e2e_r3_p1_2_native_audio_steer_evicts_ws_and_preserves_state() -> None:
+    """R3-P1-2: native audio steer (auto_plan=False) evicts polluted WS while preserving pointer/history."""
+    ws_connections = 0
+    disconnects = 0
+    per_ws_updates: list[list[dict[str, Any]]] = []
+
+    async def _mock_aura_ws(ws: Any) -> None:
+        nonlocal ws_connections, disconnects
+        ws_connections += 1
+        conn_id = ws_connections
+        conn_updates: list[dict[str, Any]] = []
+        per_ws_updates.append(conn_updates)
+        saw_silent_audio = False
+        last_user_text = ""
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "session.update":
+                    eb = msg["session"].get("extra_body") or {}
+                    conn_updates.append(eb)
+                    last_user_text = str(eb.get("aura_user_text") or "")
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif mtype == "input_audio_buffer.commit":
+                    if msg.get("is_speech") is True:
+                        if conn_id == 1:
+                            # Reproduce P4A: native audio turn returns transcript + <|silent|>.
+                            saw_silent_audio = True
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "conversation.item.input_audio_transcription.completed",
+                                        "transcript": "点一下确定按钮",
+                                    }
+                                )
+                            )
+                            await ws.send(json.dumps({"type": "response.listen"}))
+                        else:
+                            # auto_plan=True turn emits direct Skydive action without needing eviction.
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "conversation.item.input_audio_transcription.completed",
+                                        "transcript": "再点一次确认",
+                                    }
+                                )
+                            )
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "response.output_audio_transcript.delta",
+                                        "delta": "<|respond|>click",
+                                    }
+                                )
+                            )
+                            await ws.send(
+                                json.dumps(
+                                    {"type": "response.done", "response": {"status": "completed"}}
+                                )
+                            )
+                        continue
+
+                    # If a polluted WS is ever reused after silent audio, stay stuck in <|silent|>!
+                    if saw_silent_audio:
+                        await ws.send(json.dumps({"type": "response.listen"}))
+                        continue
+
+                    if conn_id == 1:
+                        delta = "<|respond|>move 420,310"
+                    else:
+                        assert "aura_system_prompt" in conn_updates[0]
+                        assert "[Live user steering]: 点一下确定按钮" in last_user_text
+                        assert "move 420,310 [ok]" in last_user_text
+                        delta = "<|respond|>click"
+                    await ws.send(
+                        json.dumps(
+                            {"type": "response.output_audio_transcript.delta", "delta": delta}
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+        finally:
+            disconnects += 1
+
+    pcm_b64 = base64.b64encode(b"\x02\x03" * 640).decode("ascii")
+    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="aura-r3-p1-mock",
+            profile="aura_silent",
+            mode="single",
+            action_format="skydive_17",
+            persistent_session=True,
+            native_audio_input=True,
+            force_respond=True,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+        server, srv_task, gport = await _start_gateway_server(
+            create_gateway_app(app_cfg, planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                welcome = await _ws_recv(ws)
+                assert welcome["native_audio_stream"] is True
+
+                await _ws_send(
+                    ws, {"type": "goal.set", "goal": "Open dialog and wait", "revision": 1}
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+                # Step 1: opens WS #1, moves pointer to (420, 310), records ok receipt.
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p1 = await _ws_recv(ws)
+                assert p1["type"] == "action.proposal"
+                assert p1["action"] == {"action": "move", "x": 420, "y": 310}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p1["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 420, "y": 310},
+                    },
+                )
+                assert ws_connections == 1
+
+                # Native voice steer with auto_plan=False: audio turn returns <|silent|>,
+                # gateway applies steer AND evicts WS #1 before sending transcript.final.
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "audio.chunk",
+                        "revision": 1,
+                        "pcm16_b64": pcm_b64,
+                        "sample_rate": 16000,
+                        "utterance_id": "utt-p1-2-steer",
+                    },
+                )
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "audio.commit",
+                        "revision": 1,
+                        "utterance_id": "utt-p1-2-steer",
+                        "auto_plan": False,
+                    },
+                )
+                tr = await _ws_recv(ws)
+                assert tr["type"] == "transcript.final"
+                assert tr["text"] == "点一下确定按钮"
+                assert tr["applied_steer"] is True
+
+                for _ in range(40):
+                    if disconnects >= 1:
+                        break
+                    await asyncio.sleep(0.02)
+                assert disconnects == 1
+
+                # Immediate follow-up turn.request opens fresh WS #2 (zero silent collapse!),
+                # preserves session.history & session.last_pointer_coord -> bare click resolves!
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p2 = await _ws_recv(ws)
+                assert p2["type"] == "action.proposal"
+                assert p2["action"] == {"action": "click", "x": 420, "y": 310}
+                assert ws_connections == 2
+
+                # Direct auto_plan=True with actionable result keeps WS #2 alive (no extra eviction).
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "audio.chunk",
+                        "revision": 1,
+                        "pcm16_b64": pcm_b64,
+                        "sample_rate": 16000,
+                        "utterance_id": "utt-p1-2-autoplan",
+                    },
+                )
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "audio.commit",
+                        "revision": 1,
+                        "utterance_id": "utt-p1-2-autoplan",
+                        "auto_plan": True,
+                    },
+                )
+                tr2 = await _ws_recv(ws)
+                assert tr2["type"] == "transcript.final"
+                assert tr2["applied_steer"] is True
+                p3 = await _ws_recv(ws)
+                assert p3["type"] == "action.proposal"
+                assert p3["action"] == {"action": "click", "x": 420, "y": 310}
+                assert ws_connections == 2
+                assert disconnects == 1
+        finally:
+            server.should_exit = True
+            await srv_task

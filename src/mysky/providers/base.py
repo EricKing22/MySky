@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
-from ..protocol import DesktopAction, FrameRecord
+from ..protocol import DesktopAction, FrameRecord, NormCoord
 
 
 class PlannerError(RuntimeError):
@@ -28,6 +28,7 @@ class TurnContext:
     duplex_mode: str = ""
     steering_text: str = ""
     passive_frame: bool = False
+    last_pointer_coord: NormCoord | None = None
 
 
 @dataclass(frozen=True)

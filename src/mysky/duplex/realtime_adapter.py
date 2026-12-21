@@ -18,7 +18,14 @@ import websockets
 
 from ..audio.pipeline import is_stop_phrase
 from ..config import DuplexMode, DuplexSettings
-from ..protocol import ActionKind, DesktopAction, FrameRecord, ProtocolError, parse_action_payload
+from ..protocol import (
+    ActionKind,
+    DesktopAction,
+    FrameRecord,
+    NormCoord,
+    ProtocolError,
+    parse_action_payload,
+)
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
 from ..providers.openai_compat import SYSTEM_PROMPT
 from ..skydive_dsl import (
@@ -1138,10 +1145,19 @@ class RealtimeDuplexPlanner(VisionPlanner):
         )
 
     def _parse_single_action(
-        self, cleaned_text: str, *, mode: DuplexMode, platform_os: str
+        self,
+        cleaned_text: str,
+        *,
+        mode: DuplexMode,
+        platform_os: str,
+        initial_pos: NormCoord | None = None,
     ) -> DesktopAction:
         if self._uses_skydive_17(mode):
-            return parse_skydive_to_desktop_action(cleaned_text, platform_os=platform_os)
+            return parse_skydive_to_desktop_action(
+                cleaned_text,
+                platform_os=platform_os,
+                initial_pos=initial_pos,
+            )
         return parse_action_payload(cleaned_text)
 
     def _parse_retry_note(self, exc: ProtocolError, *, mode: DuplexMode) -> str:
@@ -1321,7 +1337,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
         cleaned_text = strip_duplex_control_tags(raw_text)
         if is_silent_output(cleaned_text):
-            _mark_goal_sent()
             return (
                 transcript,
                 self._make_result(
@@ -1340,7 +1355,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
         try:
             action = self._parse_single_action(
-                cleaned_text, mode=effective_mode, platform_os=ctx.platform_os
+                cleaned_text,
+                mode=effective_mode,
+                platform_os=ctx.platform_os,
+                initial_pos=ctx.last_pointer_coord,
             )
             _mark_goal_sent()
             return transcript, self._make_result(action, t0=t0, raw_text=raw_text)
@@ -1367,7 +1385,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
             try:
                 retry_action = self._parse_single_action(
-                    retry_cleaned, mode=effective_mode, platform_os=ctx.platform_os
+                    retry_cleaned,
+                    mode=effective_mode,
+                    platform_os=ctx.platform_os,
+                    initial_pos=ctx.last_pointer_coord,
                 )
             except ProtocolError:
                 return transcript, None
@@ -1454,6 +1475,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     silent_retried=silent_retried,
                 )
                 if retry_ctx is not None:
+                    self._evict_session_sync(ctx.session_id)
                     silent_retried = True
                     force_respond_override = True
                     turn_ctx = retry_ctx
@@ -1473,7 +1495,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
             try:
                 action = self._parse_single_action(
-                    cleaned_text, mode=effective_mode, platform_os=ctx.platform_os
+                    cleaned_text,
+                    mode=effective_mode,
+                    platform_os=ctx.platform_os,
+                    initial_pos=ctx.last_pointer_coord,
                 )
                 return self._make_result(action, t0=t0, raw_text=raw_text)
             except ProtocolError as exc:

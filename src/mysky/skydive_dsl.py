@@ -785,8 +785,13 @@ class _PointerTrace:
     scroll_pos: NormCoord | None
 
 
-def _trace_pointer_events(non_confirm: Sequence[SkydiveCommand]) -> _PointerTrace:
-    cur_pos: NormCoord | None = None
+def _trace_pointer_events(
+    non_confirm: Sequence[SkydiveCommand],
+    *,
+    initial_pos: NormCoord | None = None,
+) -> _PointerTrace:
+    cur_pos: NormCoord | None = initial_pos
+    moved_in_program = False
     click_events: list[tuple[int, MouseButton, NormCoord]] = []
     drag_events: list[tuple[MouseButton, NormCoord, NormCoord | None]] = []
     active_drag: tuple[MouseButton, NormCoord] | None = None
@@ -797,8 +802,10 @@ def _trace_pointer_events(non_confirm: Sequence[SkydiveCommand]) -> _PointerTrac
         if cmd.verb is SkydiveVerb.MOVE and cmd.x is not None and cmd.y is not None:
             if not cmd.relative:
                 cur_pos = NormCoord(cmd.x, cmd.y)
+                moved_in_program = True
             elif cur_pos is not None:
                 cur_pos = NormCoord(cur_pos.x + cmd.x, cur_pos.y + cmd.y)
+                moved_in_program = True
             if active_drag is not None and cur_pos is not None:
                 active_drag_end = cur_pos
         elif cmd.verb is SkydiveVerb.CLICK:
@@ -814,7 +821,7 @@ def _trace_pointer_events(non_confirm: Sequence[SkydiveCommand]) -> _PointerTrac
             drag_events.append((active_drag[0], active_drag[1], active_drag_end))
             active_drag = None
             active_drag_end = None
-        elif cmd.verb is SkydiveVerb.SCROLL:
+        elif cmd.verb is SkydiveVerb.SCROLL and moved_in_program:
             scroll_pos = cur_pos
 
     return _PointerTrace(
@@ -1080,13 +1087,17 @@ def _convert_non_pointer_program(
     )
 
 
-def parse_skydive_to_desktop_action(raw_text: str, *, platform_os: str = "") -> DesktopAction:
-    """Parse Skydive-17 line output and convert losslessly into a canonical `DesktopAction`."""
-    program = parse_skydive_program(
-        raw_text, allow_markdown_fence=True, require_balanced_release=True
-    )
+def skydive_program_to_desktop_action(
+    program: SkydiveProgram,
+    *,
+    platform_os: str = "",
+    initial_pos: NormCoord | None = None,
+) -> DesktopAction:
+    """Convert a parsed `SkydiveProgram` losslessly into a canonical `DesktopAction`."""
     if program.silent:
         return DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate")
+    if not program.commands:
+        raise ProtocolError("Empty Skydive DSL output")
 
     confirm_cmd = next((c for c in program.commands if c.verb is SkydiveVerb.CONFIRM), None)
     non_confirm = [c for c in program.commands if c.verb is not SkydiveVerb.CONFIRM]
@@ -1102,7 +1113,7 @@ def parse_skydive_to_desktop_action(raw_text: str, *, platform_os: str = "") -> 
             reason=confirm_cmd.text or "Confirmation required",
         )
 
-    trace = _trace_pointer_events(non_confirm)
+    trace = _trace_pointer_events(non_confirm, initial_pos=initial_pos)
     verb_set = {c.verb for c in non_confirm}
     if SkydiveVerb.DRAG in verb_set:
         return _convert_drag_program(non_confirm, trace, risk=risk, label=label)
@@ -1116,6 +1127,21 @@ def parse_skydive_to_desktop_action(raw_text: str, *, platform_os: str = "") -> 
         return _convert_scroll_program(non_confirm, trace, risk=risk, label=label)
     return _convert_non_pointer_program(
         program, non_confirm, trace, platform_os=platform_os, risk=risk, label=label
+    )
+
+
+def parse_skydive_to_desktop_action(
+    raw_text: str,
+    *,
+    platform_os: str = "",
+    initial_pos: NormCoord | None = None,
+) -> DesktopAction:
+    """Parse Skydive-17 line output and convert losslessly into a canonical `DesktopAction`."""
+    program = parse_skydive_program(
+        raw_text, allow_markdown_fence=True, require_balanced_release=True
+    )
+    return skydive_program_to_desktop_action(
+        program, platform_os=platform_os, initial_pos=initial_pos
     )
 
 

@@ -7,6 +7,7 @@ import pytest
 from mysky.protocol import ActionKind, DesktopAction, NormCoord, ProtocolError
 from mysky.skydive_dsl import (
     SKYDIVE_17_SYSTEM_PROMPT,
+    SkydiveProgram,
     SkydiveVerb,
     build_skydive_user_prompt,
     desktop_action_to_skydive_program,
@@ -14,6 +15,7 @@ from mysky.skydive_dsl import (
     parse_skydive_line,
     parse_skydive_program,
     parse_skydive_to_desktop_action,
+    skydive_program_to_desktop_action,
 )
 
 
@@ -450,3 +452,87 @@ def test_scroll_sign_parsing_and_desktop_action_roundtrip() -> None:
     for bad in ("scroll +", "scroll +101", "scroll -101", "scroll +inf", "scroll +NaN"):
         with pytest.raises(ProtocolError):
             parse_skydive_line(bad)
+
+
+def test_cross_step_initial_pos_supports_bare_pointer_actions_and_preserves_none_strictness() -> (
+    None
+):
+    """R3-P0-1: `initial_pos` enables cross-step bare click/drag/relative move while None stays strict."""
+    assert len(SkydiveVerb) == 17
+
+    # 1) Backward-compatible strictness when initial_pos is omitted or None.
+    for bare_click in ("click", "click right", "click\nclick", "move +10,-20\nclick"):
+        with pytest.raises(
+            ProtocolError, match="Skydive click requires a preceding move X,Y coordinate"
+        ):
+            parse_skydive_to_desktop_action(bare_click)
+        with pytest.raises(
+            ProtocolError, match="Skydive click requires a preceding move X,Y coordinate"
+        ):
+            skydive_program_to_desktop_action(parse_skydive_program(bare_click), initial_pos=None)
+
+    with pytest.raises(
+        ProtocolError, match="Skydive drag requires a preceding move X,Y coordinate"
+    ):
+        parse_skydive_to_desktop_action("drag\nmove 600,700\nrelease", initial_pos=None)
+
+    with pytest.raises(ProtocolError, match="Skydive move requires absolute X,Y coordinates"):
+        parse_skydive_to_desktop_action("move +15,-20", initial_pos=None)
+
+    with pytest.raises(ProtocolError, match="Empty Skydive DSL output"):
+        skydive_program_to_desktop_action(SkydiveProgram(commands=(), silent=False))
+
+    # 2) Non-empty initial_pos resolves cross-step bare click, right_click, double_click, drag, move.
+    origin = NormCoord(420, 310)
+    assert parse_skydive_to_desktop_action("click", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.CLICK, target=origin
+    )
+    assert skydive_program_to_desktop_action(
+        parse_skydive_program("click"), initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.CLICK, target=origin)
+
+    assert parse_skydive_to_desktop_action("click right", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.RIGHT_CLICK, target=origin
+    )
+    assert parse_skydive_to_desktop_action("click\nclick", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.DOUBLE_CLICK, target=origin
+    )
+    assert parse_skydive_to_desktop_action(
+        "drag\nmove 600,700\nrelease", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.DRAG, target=origin, end_target=NormCoord(600, 700))
+    assert parse_skydive_to_desktop_action(
+        "drag\nmove +80,-50\nrelease", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.DRAG, target=origin, end_target=NormCoord(500, 260))
+    assert parse_skydive_to_desktop_action("move +15,-20", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.MOVE, target=NormCoord(435, 290)
+    )
+    assert parse_skydive_to_desktop_action(
+        "move +15,-20\nclick", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.CLICK, target=NormCoord(435, 290))
+    assert parse_skydive_to_desktop_action(
+        "confirm 3000 420,310 : Delete item\nclick", initial_pos=origin
+    ) == DesktopAction(
+        kind=ActionKind.CLICK,
+        target=origin,
+        risk="destructive",
+        label="Delete item",
+    )
+
+    # Explicit move in the current turn overrides initial_pos.
+    assert parse_skydive_to_desktop_action(
+        "move 800,900\nclick", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.CLICK, target=NormCoord(800, 900))
+
+    # Bare scroll stays targetless (active-window center), while relative move+scroll carries target.
+    assert parse_skydive_to_desktop_action("scroll -5", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.SCROLL, target=None, delta_y=-5, delta_x=0
+    )
+    assert parse_skydive_to_desktop_action(
+        "move +10,+20\nscroll -5", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(430, 330), delta_y=-5, delta_x=0)
+
+    # Missing drag destination or out-of-bounds relative move still fails closed.
+    with pytest.raises(ProtocolError, match="destination move"):
+        parse_skydive_to_desktop_action("drag\nrelease", initial_pos=origin)
+    with pytest.raises(ProtocolError, match="out of normalized range"):
+        parse_skydive_to_desktop_action("move +700,+0", initial_pos=origin)
