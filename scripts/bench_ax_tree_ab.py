@@ -71,6 +71,27 @@ def _prompt_text_chars(planner: OpenAICompatPlanner, ctx: TurnContext) -> int:
     return len(sys_txt) + len(user_txt)
 
 
+_TARGETED_POINTER_ACTIONS = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
+        ActionKind.DRAG,
+        ActionKind.ANNOTATE,
+    }
+)
+
+
+def _single_turn_hit(act: DesktopAction, target_xy: tuple[int, int] | None) -> bool:
+    """Score one single-turn proposal strictly: targeted tasks require a coordinate hit."""
+    if target_xy is not None:
+        if act.kind not in _TARGETED_POINTER_ACTIONS or act.target is None:
+            return False
+        err = _action_loc_error(act, target_xy)
+        return err is not None and err <= 60.0
+    return act.kind not in {ActionKind.NOOP, ActionKind.WAIT, ActionKind.ASK}
+
+
 def _action_loc_error(
     action: DesktopAction | None, target_xy: tuple[int, int] | None
 ) -> float | None:
@@ -221,17 +242,11 @@ async def _run_single_turn_ab(
         if planner is not meter:
             await meter.close()
 
-    def _hit(act: DesktopAction) -> bool:
-        if target_xy is None or act.target is None:
-            return act.kind is not ActionKind.NOOP
-        err = _action_loc_error(act, target_xy)
-        return err is not None and err <= 60.0
-
     return [
         ArmResult(
             task=task_name,
             arm="no_ax_tree",
-            completed=_hit(res_no_ax.action),
+            completed=_single_turn_hit(res_no_ax.action, target_xy),
             steps=1,
             reason=res_no_ax.action.kind.value,
             ax_extract_ms=0.0,
@@ -247,7 +262,7 @@ async def _run_single_turn_ab(
         ArmResult(
             task=task_name,
             arm="ax_tree",
-            completed=_hit(res_ax.action),
+            completed=_single_turn_hit(res_ax.action, target_xy),
             steps=1,
             reason=res_ax.action.kind.value,
             ax_extract_ms=ax_ms,
@@ -273,11 +288,15 @@ async def _run_e2e_arm(
     settings: AppSettings,
     target_xy: tuple[int, int] | None,
     use_mock: bool,
+    expected_button_name: str | None = None,
+    planner_override: VisionPlanner | None = None,
 ) -> ArmResult:
     arm_cfg = replace(settings, ax_tree=replace(settings.ax_tree, enabled=ax_enabled))
     meter = OpenAICompatPlanner(arm_cfg.model)
     inner: VisionPlanner
-    if use_mock:
+    if planner_override is not None:
+        inner = planner_override
+    elif use_mock:
         gt = target_xy or (500, 500)
         inner = ScriptedPlanner(
             [
@@ -294,10 +313,14 @@ async def _run_e2e_arm(
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
     srv_task = asyncio.create_task(server.serve())
     while not server.started:
+        if srv_task.done():
+            srv_task.result()
+            raise RuntimeError("Benchmark gateway server exited before startup")
         await asyncio.sleep(0.02)
+    raw_rt = runtime_factory()
     try:
         port = server.servers[0].sockets[0].getsockname()[1]
-        rt_wrapped = _TimedAxRuntimeWrapper(runtime_factory())
+        rt_wrapped = _TimedAxRuntimeWrapper(raw_rt)
         ctrl = MySkyController(rt_wrapped, arm_cfg)  # type: ignore[arg-type]
         summary = await ctrl.run_goal(goal, gateway_url=f"ws://127.0.0.1:{port}/ws/session")
     finally:
@@ -305,14 +328,25 @@ async def _run_e2e_arm(
         await srv_task
         await meter.close()
 
+    button_hit = True
+    if expected_button_name is not None and isinstance(raw_rt, VirtualDesktopRuntime):
+        target_btn = next((b for b in raw_rt.buttons if b.name == expected_button_name), None)
+        button_hit = target_btn is not None and target_btn.clicked_count >= 1
+    completed = bool(summary.completed and button_hit)
+    reason = (
+        f"target_not_clicked:{expected_button_name}"
+        if summary.completed and not button_hit
+        else summary.reason
+    )
+
     first_action = measured.actions[0] if measured.actions else None
     delta_chars = round(statistics.mean(measured.prompt_deltas)) if measured.prompt_deltas else 0
     return ArmResult(
         task=task_name,
         arm=arm_name,
-        completed=summary.completed,
+        completed=completed,
         steps=summary.steps,
-        reason=summary.reason,
+        reason=reason,
         ax_extract_ms=round(statistics.mean(rt_wrapped.ax_times_ms), 2)
         if rt_wrapped.ax_times_ms
         else 0.0,
@@ -468,6 +502,7 @@ async def _run(args: argparse.Namespace) -> int:
                             settings=settings,
                             target_xy=gt_xy,
                             use_mock=use_mock,
+                            expected_button_name=task_name,
                         )
                     )
     else:

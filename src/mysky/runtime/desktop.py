@@ -38,7 +38,11 @@ from ..protocol import (
     parse_canonical_hotkey,
 )
 from .base import DesktopRuntime, DispatchAborted, WindowInfo
-from .macos_ax import extract_macos_ax_tree, macos_ax_is_trusted, parse_macos_window_pid
+from .macos_ax import (
+    extract_macos_ax_tree,
+    macos_ax_is_trusted,
+    parse_macos_window_identity,
+)
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -779,9 +783,21 @@ class LocalDesktopRuntime(DesktopRuntime):
         """Extract a bounded macOS AX tree aligned to the active monitor's `CGDisplayBounds`."""
         if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
             return ""
-        pid = parse_macos_window_pid(frame.window_id)
-        if pid is None or not macos_ax_is_trusted():
+        if is_protected_title is not None:
+            for cand in (
+                frame.pre_window_app,
+                frame.pre_window_owner,
+                frame.pre_window_title,
+                frame.window_app,
+                frame.window_owner,
+                frame.window_title,
+            ):
+                if cand and is_protected_title(cand):
+                    return ""
+        ident = parse_macos_window_identity(frame.window_id)
+        if ident is None or not macos_ax_is_trusted():
             return ""
+        pid, expected_window_id = ident
         try:
             bounds = self._effective_screen_bounds()
         except Exception:
@@ -789,6 +805,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         return extract_macos_ax_tree(
             pid=pid,
             screen_bounds=bounds,
+            expected_window_id=expected_window_id,
             expected_window_title=frame.window_title,
             max_nodes=max_nodes,
             max_depth=max_depth,

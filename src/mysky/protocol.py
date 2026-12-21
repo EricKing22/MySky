@@ -138,9 +138,11 @@ def truncate_ax_tree(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
     cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
     if len(cleaned) <= cap:
         return cleaned
+    if cleaned[cap] == "\n":
+        return cleaned[:cap].rstrip()
     clipped = cleaned[:cap]
     last_nl = clipped.rfind("\n")
-    if last_nl > 0 and (cap - last_nl) <= 120:
+    if last_nl > 0:
         candidate = clipped[:last_nl].rstrip()
         if candidate:
             return candidate

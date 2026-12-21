@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import importlib.util
 import json
+import pathlib
 import sys
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -26,18 +28,28 @@ from mysky.protocol import (
     NormCoord,
     ProtocolError,
     parse_wire_ax_tree,
+    truncate_ax_tree,
 )
-from mysky.providers import OpenAICompatPlanner, PlannerResult, TurnContext, VisionPlanner
+from mysky.providers import (
+    OpenAICompatPlanner,
+    PlannerResult,
+    ScriptedPlanner,
+    TurnContext,
+    VisionPlanner,
+)
 from mysky.providers.openai_compat import AX_TREE_SYSTEM_ADDENDUM, SYSTEM_PROMPT
 from mysky.runtime import (
+    AttrResult,
     LocalDesktopRuntime,
     VirtualDesktopRuntime,
     doctor_checks,
     extract_macos_ax_tree,
     normalize_ax_rect,
+    parse_macos_window_identity,
     parse_macos_window_pid,
 )
 from mysky.runtime.macos_ax import (
+    _K_AX_ERROR_NO_VALUE,
     _K_AX_ERROR_SUCCESS,
     _K_AX_VALUE_CGPOINT,
     _K_AX_VALUE_CGRECT,
@@ -55,14 +67,19 @@ from mysky.safety import SafetyGuard
 class _FakeNode:
     role: str
     subrole: str = ""
+    subrole_error: bool = False
     title: str = ""
+    title_error: bool = False
+    title_missing: bool = False
     description: str = ""
+    description_error: bool = False
     placeholder: str = ""
     value_text: str = ""
     checked: bool | None = None
     enabled: bool | None = True
     focused: bool = False
     selected: bool = False
+    window_id: int | None = None
     frame: tuple[float, float, float, float] | None = None
     children: list[_FakeNode] = field(default_factory=list)
     visible_children: list[_FakeNode] | None = None
@@ -75,14 +92,25 @@ class _FakeAXProvider:
         self,
         *,
         root_win: _FakeNode | None,
+        main_win: _FakeNode | None = None,
+        all_windows: list[_FakeNode] | None = None,
         app_title: str = "DemoApp",
+        app_desc: str = "",
         focused: _FakeNode | None = None,
         trusted: bool = True,
+        supports_wid: bool = False,
     ) -> None:
-        self._root_win = root_win
-        self._app_node = _FakeNode(role="AXApplication", title=app_title)
+        self._focused_win = root_win
+        self._main_win = main_win
+        self._all_windows = (
+            list(all_windows)
+            if all_windows is not None
+            else ([root_win] if root_win is not None else [])
+        )
+        self._app_node = _FakeNode(role="AXApplication", title=app_title, description=app_desc)
         self._focused = focused
         self._trusted = trusted
+        self._supports_wid = supports_wid
         self.app_element_calls = 0
         self.attr_reads: list[tuple[int, str]] = []
         self.live_handles: dict[int, int] = {}
@@ -94,6 +122,12 @@ class _FakeAXProvider:
     def is_trusted(self) -> bool:
         return self._trusted
 
+    def supports_window_id(self) -> bool:
+        return self._supports_wid
+
+    def window_id(self, node: _FakeNode) -> int | None:
+        return node.window_id
+
     def app_element(self, pid: int, *, ipc_timeout_s: float) -> Any | None:
         _ = (pid, ipc_timeout_s)
         self.app_element_calls += 1
@@ -103,25 +137,45 @@ class _FakeAXProvider:
         _ = app_node
         return self._retain(self._focused) if self._focused is not None else None
 
-    def root_window(self, app_node: Any) -> Any | None:
+    def focused_window(self, app_node: Any) -> Any | None:
         _ = app_node
-        return self._retain(self._root_win) if self._root_win is not None else None
+        return self._retain(self._focused_win) if self._focused_win is not None else None
+
+    def main_window(self, app_node: Any) -> Any | None:
+        _ = app_node
+        return self._retain(self._main_win) if self._main_win is not None else None
+
+    def windows(self, app_node: Any, *, limit: int = 16) -> list[_FakeNode]:
+        _ = app_node
+        return [self._retain(w) for w in self._all_windows[:limit]]
 
     def role(self, node: _FakeNode) -> str:
         self.attr_reads.append((id(node), "AXRole"))
         return node.role
 
-    def subrole(self, node: _FakeNode) -> str:
+    def subrole_status(self, node: _FakeNode) -> AttrResult:
         self.attr_reads.append((id(node), "AXSubrole"))
-        return node.subrole
+        if node.subrole_error:
+            return AttrResult(value="", ok=False, missing=False)
+        if not node.subrole:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.subrole, ok=True, missing=False)
 
-    def title(self, node: _FakeNode) -> str:
+    def title_status(self, node: _FakeNode) -> AttrResult:
         self.attr_reads.append((id(node), "AXTitle"))
-        return node.title
+        if node.title_error:
+            return AttrResult(value="", ok=False, missing=False)
+        if node.title_missing:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.title, ok=True, missing=False)
 
-    def description(self, node: _FakeNode) -> str:
+    def description_status(self, node: _FakeNode) -> AttrResult:
         self.attr_reads.append((id(node), "AXDescription"))
-        return node.description
+        if node.description_error:
+            return AttrResult(value="", ok=False, missing=False)
+        if not node.description:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.description, ok=True, missing=False)
 
     def placeholder(self, node: _FakeNode) -> str:
         self.attr_reads.append((id(node), "AXPlaceholderValue"))
@@ -169,11 +223,23 @@ class _FakeAXProvider:
             del self.live_handles[key]
 
 
-def test_parse_macos_window_pid_and_coordinate_normalization_across_displays() -> None:
+def _load_bench_module() -> Any:
+    script_path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "bench_ax_tree_ab.py"
+    spec = importlib.util.spec_from_file_location("mysky_bench_ax_tree_ab", script_path)
+    assert spec is not None and spec.loader is not None
+    bench = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bench
+    spec.loader.exec_module(bench)
+    return bench
+
+
+def test_parse_macos_window_identity_and_coordinate_normalization_across_displays() -> None:
+    assert parse_macos_window_identity("cgwin:4321:99") == (4321, 99)
+    assert parse_macos_window_identity("macos:55:12") == (55, 12)
+    assert parse_macos_window_identity("cgdesktop:777") == (777, None)
+    assert parse_macos_window_identity("cgwin:4321:0") is None
+    assert parse_macos_window_identity("x11:12345") is None
     assert parse_macos_window_pid("cgwin:4321:99") == 4321
-    assert parse_macos_window_pid("macos:55:12") == 55
-    assert parse_macos_window_pid("cgdesktop:777") == 777
-    assert parse_macos_window_pid("x11:12345") is None
     assert parse_macos_window_pid("cgwin:0:99") is None
     assert parse_macos_window_pid("") is None
 
@@ -206,11 +272,14 @@ def test_parse_macos_window_pid_and_coordinate_normalization_across_displays() -
     assert normalize_ax_rect((float("nan"), 10.0, 40.0, 20.0), (0, 0, 1280, 720)) is None
 
 
-def test_secure_text_field_zero_read_and_zero_leakage() -> None:
+def test_secure_text_field_editable_input_children_and_subrole_error_fail_closed() -> None:
     guard = SafetyGuard(SafetySettings())
     secret_role_pw = "SuperSecretRolePass!99"
     secret_subrole_pw = "SuperSecretSubrolePass!88"
     secret_labeled_pw = "SuperSecretLabeledPass!77"
+    otp_child_secret = "OTP-948271-CHILD-LEAK"
+    textarea_child_secret = "BEARER-TOKEN-TEXTAREA-CHILD"
+    subrole_err_secret = "SubroleErrorTitleLeak"
 
     secure_by_role = _FakeNode(
         role="AXSecureTextField",
@@ -240,19 +309,63 @@ def test_secure_text_field_zero_read_and_zero_leakage() -> None:
         value_text=secret_labeled_pw,
         frame=(300.0, 320.0, 400.0, 40.0),
     )
+    # P1-2 (Astra): AXSubrole IPC error on AXTextField MUST fail closed as secure_field (zero metadata read).
+    subrole_failed_input = _FakeNode(
+        role="AXTextField",
+        subrole_error=True,
+        title=subrole_err_secret,
+        placeholder="ShouldNotReadPlaceholder",
+        value_text="ShouldNotReadVal",
+        frame=(300.0, 380.0, 400.0, 40.0),
+    )
+    # P1-2 (Neon D1): Editable AXTextField & AXTextArea MUST NOT fetch/recurse/hoist child AXStaticText.
+    unlabeled_otp_field = _FakeNode(
+        role="AXTextField",
+        title="",
+        placeholder="",
+        value_text=otp_child_secret,
+        frame=(300.0, 100.0, 400.0, 40.0),
+        children=[
+            _FakeNode(role="AXStaticText", value_text=otp_child_secret, frame=(310, 105, 200, 20))
+        ],
+    )
+    editable_textarea = _FakeNode(
+        role="AXTextArea",
+        title="Notes",
+        value_text=textarea_child_secret,
+        frame=(300.0, 460.0, 400.0, 80.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText", value_text=textarea_child_secret, frame=(310, 470, 200, 20)
+            )
+        ],
+    )
     normal_search = _FakeNode(
         role="AXTextField",
         subrole="AXSearchField",
         placeholder="Search docs",
         value_text="should_not_upload_raw_input_value",
-        frame=(300.0, 100.0, 400.0, 40.0),
+        frame=(300.0, 40.0, 400.0, 40.0),
+    )
+    # Button with an OFF-SCREEN child text (must NOT be hoisted) + visible child text (hoisted).
+    offscreen_only_btn = _FakeNode(
+        role="AXButton",
+        title="",
+        frame=(100.0, 600.0, 160.0, 40.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText",
+                value_text="OffscreenHiddenLabel",
+                frame=(5000.0, 5000.0, 100.0, 20.0),
+            )
+        ],
     )
     submit_btn = _FakeNode(
         role="AXButton",
         title="",
-        frame=(400.0, 400.0, 200.0, 50.0),
+        frame=(400.0, 600.0, 200.0, 50.0),
         children=[
-            _FakeNode(role="AXStaticText", value_text="Sign In", frame=(450.0, 415.0, 100.0, 20.0))
+            _FakeNode(role="AXStaticText", value_text="Sign In", frame=(450.0, 615.0, 100.0, 20.0))
         ],
     )
     root = _FakeNode(
@@ -261,9 +374,13 @@ def test_secure_text_field_zero_read_and_zero_leakage() -> None:
         frame=(0.0, 0.0, 1000.0, 1000.0),
         children=[
             normal_search,
+            unlabeled_otp_field,
             secure_by_role,
             secure_by_subrole,
             labeled_password_input,
+            subrole_failed_input,
+            editable_textarea,
+            offscreen_only_btn,
             submit_btn,
         ],
     )
@@ -278,21 +395,25 @@ def test_secure_text_field_zero_read_and_zero_leakage() -> None:
     )
 
     assert provider.live_handles == {}
-    # No password values, titles, descriptions, or editable text field values may ever leak.
     for forbidden in (
         secret_role_pw,
         secret_subrole_pw,
         secret_labeled_pw,
+        otp_child_secret,
+        textarea_child_secret,
+        subrole_err_secret,
         "MasterSecretTitle",
         "SecretDesc",
         "EnterMasterSecret",
         "ChromePasswordTitle",
         "Account Password",
+        "ShouldNotReadPlaceholder",
         "should_not_upload_raw_input_value",
+        "OffscreenHiddenLabel",
     ):
         assert forbidden not in tree
 
-    # Secure nodes MUST never even invoke AXTitle/AXValue/AXDescription/AXPlaceholderValue/AXChildren.
+    # Secure nodes & failed-subrole inputs must NEVER invoke title/desc/placeholder/value/children.
     forbidden_attrs = {
         "AXTitle",
         "AXDescription",
@@ -301,23 +422,207 @@ def test_secure_text_field_zero_read_and_zero_leakage() -> None:
         "AXChildren",
         "AXVisibleChildren",
     }
-    for secure_node in (secure_by_role, secure_by_subrole):
+    for secure_node in (secure_by_role, secure_by_subrole, subrole_failed_input):
         read_attrs = {attr for nid, attr in provider.attr_reads if nid == id(secure_node)}
         assert read_attrs.isdisjoint(forbidden_attrs), f"Leaked attr reads: {read_attrs}"
 
-    # Regular AXTextField never invokes AXValue.
-    search_reads = {attr for nid, attr in provider.attr_reads if nid == id(normal_search)}
-    assert "AXValue" not in search_reads
+    # Editable text inputs NEVER invoke AXValue or AXChildren/AXVisibleChildren.
+    for input_node in (normal_search, unlabeled_otp_field, editable_textarea):
+        reads = {attr for nid, attr in provider.attr_reads if nid == id(input_node)}
+        assert reads.isdisjoint({"AXValue", "AXChildren", "AXVisibleChildren"})
 
-    assert 'search_field "Search docs" @(500,120) [300,100,700,140]' in tree
-    assert tree.count("secure_field ") == 3
+    assert 'search_field "Search docs" @(500,60) [300,40,700,80]' in tree
+    assert 'text_area "Notes" @(500,500) [300,460,700,540]' in tree
+    assert tree.count("secure_field ") == 4
     assert "secure_field @(500,220) [300,200,700,240] focused" in tree
-    # Hoisted child static text onto unlabeled button AND deduplicated redundant child text.
-    assert 'button "Sign In" @(500,425) [400,400,600,450]' in tree
+    assert 'button "Sign In" @(500,625) [400,600,600,650]' in tree
     assert 'text "Sign In"' not in tree
+    # Off-screen child text was NOT hoisted onto offscreen_only_btn.
+    assert "button @(180,620) [100,600,260,640]" in tree
 
 
-def test_protected_window_and_nested_sheet_abort_zero_output() -> None:
+def test_same_pid_cross_window_binding_and_desktop_6_field_protection() -> None:
+    guard = SafetyGuard(SafetySettings())
+    doc_a = _FakeNode(
+        role="AXWindow",
+        title="Doc A",
+        window_id=1001,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="Save A", frame=(100.0, 100.0, 100.0, 40.0))],
+    )
+    doc_b = _FakeNode(
+        role="AXWindow",
+        title="Other document",
+        window_id=2002,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="Delete B", frame=(200.0, 200.0, 100.0, 40.0))],
+    )
+
+    # 1. Focused window is Doc B, expected is Doc A (absent from AXWindows) -> fail-closed "".
+    p_mismatch = _FakeAXProvider(root_win=doc_b, all_windows=[doc_b], supports_wid=True)
+    assert (
+        extract_ax_tree_from_provider(
+            p_mismatch,
+            pid=500,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=1001,
+            expected_window_title="Doc A",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+    assert p_mismatch.live_handles == {}
+
+    # 2. Focused window is Doc B, but Doc A IS present in AXWindows with matching CGWindowID + title.
+    p_find = _FakeAXProvider(root_win=doc_b, all_windows=[doc_b, doc_a], supports_wid=True)
+    matched = extract_ax_tree_from_provider(
+        p_find,
+        pid=500,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=1001,
+        expected_window_title="Doc A",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert p_find.live_handles == {}
+    assert "Save A" in matched and "Delete B" not in matched
+
+    # 3. Same title "Doc A" on DIFFERENT CGWindowID (2002 vs 1001) when CGWindowID binding active -> fail-closed "".
+    doc_clone = _FakeNode(
+        role="AXWindow",
+        title="Doc A",
+        window_id=2002,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="WrongWin", frame=(100.0, 100.0, 100.0, 40.0))],
+    )
+    p_wid_mismatch = _FakeAXProvider(root_win=doc_clone, all_windows=[doc_clone], supports_wid=True)
+    assert (
+        extract_ax_tree_from_provider(
+            p_wid_mismatch,
+            pid=500,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=1001,
+            expected_window_title="Doc A",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+    assert p_wid_mismatch.live_handles == {}
+
+    # 3b. Same-PID duplicate-title windows (foreground 99, background 100): when expected_window_id=99
+    # but supports_window_id() == False, ALL 3 selection paths (focused/main/AXWindows) fail closed "".
+    fg_same_title = _FakeNode(
+        role="AXWindow",
+        title="Untitled",
+        window_id=99,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="FrontBtn", frame=(100.0, 100.0, 100.0, 40.0))],
+    )
+    bg_same_title = _FakeNode(
+        role="AXWindow",
+        title="Untitled",
+        window_id=100,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="BackBtn", frame=(200.0, 200.0, 100.0, 40.0))],
+    )
+    for prov_no_wid in (
+        _FakeAXProvider(
+            root_win=bg_same_title,
+            all_windows=[bg_same_title, fg_same_title],
+            supports_wid=False,
+        ),
+        _FakeAXProvider(
+            root_win=None,
+            main_win=bg_same_title,
+            all_windows=[bg_same_title, fg_same_title],
+            supports_wid=False,
+        ),
+        _FakeAXProvider(
+            root_win=None,
+            main_win=None,
+            all_windows=[bg_same_title, fg_same_title],
+            supports_wid=False,
+        ),
+    ):
+        assert (
+            extract_ax_tree_from_provider(
+                prov_no_wid,
+                pid=500,
+                screen_bounds=(0, 0, 1000, 1000),
+                expected_window_id=99,
+                expected_window_title="Untitled",
+                is_protected_title=guard.is_protected_window,
+            )
+            == ""
+        )
+        assert prov_no_wid.live_handles == {}
+
+    # 4. Title-query IPC error on root window fails closed even with no expected title.
+    err_win = _FakeNode(
+        role="AXWindow",
+        title_error=True,
+        window_id=1001,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[_FakeNode(role="AXButton", title="SecretBtn", frame=(100.0, 100.0, 100.0, 40.0))],
+    )
+    p_err = _FakeAXProvider(root_win=err_win, supports_wid=True)
+    assert extract_ax_tree_from_provider(p_err, pid=500, screen_bounds=(0, 0, 1000, 1000)) == ""
+    assert p_err.live_handles == {}
+
+    # 5. LocalDesktopRuntime.capture_ax_tree enforces ALL 6 protected fields BEFORE touching macOS AX.
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    base_frame = FrameRecord(
+        frame_seq=1,
+        captured_ms=1000,
+        width=1280,
+        height=720,
+        jpeg_bytes=b"",
+        digest="d1",
+        window_title="Normal",
+        window_app="Browser",
+        window_owner="Browser",
+        window_id="cgwin:500:1001",
+        window_readable=True,
+        window_stable=True,
+        pre_window_title="Normal",
+        pre_window_app="Browser",
+        pre_window_owner="Browser",
+    )
+    called_extract = 0
+
+    def _spy_extract(**kwargs: Any) -> str:
+        nonlocal called_extract
+        called_extract += 1
+        assert kwargs["pid"] == 500
+        assert kwargs["expected_window_id"] == 1001
+        assert kwargs["expected_window_title"] == "Normal"
+        return '[e1] button "OK" @(500,500) [450,480,550,520]'
+
+    with (
+        patch("mysky.runtime.desktop.macos_ax_is_trusted", lambda: True),
+        patch("mysky.runtime.desktop.extract_macos_ax_tree", side_effect=_spy_extract),
+        patch.object(rt, "screen_bounds", lambda: (0, 0, 1280, 720)),
+    ):
+        for field_name in (
+            "pre_window_app",
+            "pre_window_owner",
+            "pre_window_title",
+            "window_app",
+            "window_owner",
+            "window_title",
+        ):
+            prot_frame = replace(base_frame, **{field_name: "1Password"})
+            assert (
+                rt.capture_ax_tree(prot_frame, is_protected_title=guard.is_protected_window) == ""
+            )
+        assert called_extract == 0
+
+        ok_out = rt.capture_ax_tree(base_frame, is_protected_title=guard.is_protected_window)
+        assert '[e1] button "OK"' in ok_out
+        assert called_extract == 1
+
+
+def test_protected_dual_field_non_shortcircuit_and_nested_query_error_abort() -> None:
     guard = SafetyGuard(SafetySettings())
 
     # 1. Protected expected_window_title short-circuits BEFORE querying AX application element.
@@ -336,19 +641,20 @@ def test_protected_window_and_nested_sheet_abort_zero_output() -> None:
     assert out1 == ""
     assert p1.app_element_calls == 0
 
-    # 2. Protected nested AXSheet inside an otherwise allowed window aborts entire extraction.
+    # 2. Nested dialog with NON-PROTECTED title="Login" AND PROTECTED description="1Password" MUST abort!
     safe_btn = _FakeNode(role="AXButton", title="Home", frame=(50.0, 50.0, 100.0, 40.0))
-    pwd_sheet = _FakeNode(
-        role="AXSheet",
-        title="Save Password?",
+    dual_field_dialog = _FakeNode(
+        role="AXDialog",
+        title="Login",
+        description="1Password Autofill",
         frame=(200.0, 200.0, 400.0, 200.0),
-        children=[_FakeNode(role="AXButton", title="Save", frame=(250.0, 300.0, 80.0, 30.0))],
+        children=[_FakeNode(role="AXButton", title="Fill", frame=(250.0, 300.0, 80.0, 30.0))],
     )
     browser_win = _FakeNode(
         role="AXWindow",
         title="Docs Browser",
         frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[safe_btn, pwd_sheet],
+        children=[safe_btn, dual_field_dialog],
     )
     p2 = _FakeAXProvider(root_win=browser_win, app_title="Browser")
     out2 = extract_ax_tree_from_provider(
@@ -361,8 +667,151 @@ def test_protected_window_and_nested_sheet_abort_zero_output() -> None:
     assert out2 == ""
     assert p2.live_handles == {}
 
+    # 3. Nested AXSheet whose AXTitle query FAILS (-25204) MUST abort entire extraction!
+    err_sheet = _FakeNode(
+        role="AXSheet",
+        title_error=True,
+        frame=(200.0, 200.0, 400.0, 200.0),
+        children=[_FakeNode(role="AXButton", title="Allow", frame=(250.0, 300.0, 80.0, 30.0))],
+    )
+    browser_win2 = _FakeNode(
+        role="AXWindow",
+        title="Docs Browser",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[safe_btn, err_sheet],
+    )
+    p3 = _FakeAXProvider(root_win=browser_win2, app_title="Browser")
+    out3 = extract_ax_tree_from_provider(
+        p3,
+        pid=204,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="Docs Browser",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert out3 == ""
+    assert p3.live_handles == {}
 
-def test_budgets_depth_nodes_timeout_chars_visible_children_and_zero_size_container() -> None:
+    # 4. AXGroup + AXSubrole=AXDialog hitting protected description MUST abort entire tree!
+    group_dialog = _FakeNode(
+        role="AXGroup",
+        subrole="AXDialog",
+        title="Confirm",
+        description="1Password Unlock",
+        frame=(200.0, 200.0, 400.0, 200.0),
+        children=[_FakeNode(role="AXButton", title="Unlock", frame=(250.0, 300.0, 80.0, 30.0))],
+    )
+    browser_win3 = _FakeNode(
+        role="AXWindow",
+        title="Docs Browser",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[safe_btn, group_dialog],
+    )
+    p4 = _FakeAXProvider(root_win=browser_win3, app_title="Browser")
+    out4 = extract_ax_tree_from_provider(
+        p4,
+        pid=205,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="Docs Browser",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert out4 == ""
+    assert p4.live_handles == {}
+
+
+def test_visit_fail_closed_on_role_or_non_input_subrole_ipc_errors() -> None:
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. Child with unreadable/empty AXRole (-25204) NEVER reads children or leaks nested text.
+    role_err_node = _FakeNode(
+        role="",
+        frame=(100.0, 100.0, 300.0, 200.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText",
+                value_text="RoleErrChildSecret",
+                frame=(120.0, 120.0, 200.0, 30.0),
+            )
+        ],
+    )
+    # 2. Non-input AXGroup with AXSubrole IPC error (-25204) NEVER reads children or leaks text.
+    subrole_err_group = _FakeNode(
+        role="AXGroup",
+        subrole_error=True,
+        frame=(100.0, 320.0, 300.0, 200.0),
+        children=[
+            _FakeNode(
+                role="AXButton",
+                title="SubroleErrChildSecret",
+                frame=(120.0, 340.0, 200.0, 30.0),
+            )
+        ],
+    )
+    good_btn = _FakeNode(role="AXButton", title="SafeAction", frame=(500.0, 500.0, 120.0, 40.0))
+    win = _FakeNode(
+        role="AXWindow",
+        title="Workspace",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[role_err_node, subrole_err_group, good_btn],
+    )
+    p = _FakeAXProvider(root_win=win)
+    tree = extract_ax_tree_from_provider(
+        p,
+        pid=210,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="Workspace",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert p.live_handles == {}
+    assert "RoleErrChildSecret" not in tree
+    assert "SubroleErrChildSecret" not in tree
+    assert 'button "SafeAction"' in tree
+    for bad_node in (role_err_node, subrole_err_group):
+        reads = {attr for nid, attr in p.attr_reads if nid == id(bad_node)}
+        assert reads.isdisjoint({"AXChildren", "AXVisibleChildren", "AXTitle", "AXValue"})
+
+    # 3. Root window (depth == 0) with empty AXRole or failed AXSubrole aborts returning "".
+    bad_root_role = _FakeNode(
+        role="",
+        title="Workspace",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[good_btn],
+    )
+    p_root_role = _FakeAXProvider(root_win=bad_root_role)
+    assert (
+        extract_ax_tree_from_provider(
+            p_root_role,
+            pid=211,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_title="Workspace",
+        )
+        == ""
+    )
+    assert p_root_role.live_handles == {}
+    assert {attr for nid, attr in p_root_role.attr_reads if nid == id(bad_root_role)}.isdisjoint(
+        {"AXChildren", "AXVisibleChildren"}
+    )
+
+    bad_win_subrole = _FakeNode(
+        role="AXWindow",
+        subrole_error=True,
+        title="Workspace",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[good_btn],
+    )
+    p_win_sub = _FakeAXProvider(root_win=bad_win_subrole)
+    assert (
+        extract_ax_tree_from_provider(
+            p_win_sub,
+            pid=212,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_title="Workspace",
+        )
+        == ""
+    )
+    assert p_win_sub.live_handles == {}
+
+
+def test_budgets_depth_nodes_timeout_chars_visible_children_and_full_line_truncation() -> None:
     # 1. Node cap + zero-size WebKit container traversal + AXVisibleChildren preference.
     vis_btns = [
         _FakeNode(role="AXButton", title=f"Item {i}", frame=(100.0, 50.0 + i * 30.0, 120.0, 24.0))
@@ -414,30 +863,31 @@ def test_budgets_depth_nodes_timeout_chars_visible_children_and_zero_size_contai
     )
     assert p_depth.live_handles == {}
 
-    # 3. Timeout budget stops gracefully mid-tree and still releases all handles.
-    ticks = iter([0.0, 0.01, 0.02, 0.03, 0.25, 0.30, 0.35, 0.40])
-    p_time = _FakeAXProvider(root_win=root)
-    timed = extract_ax_tree_from_provider(
-        p_time,
-        pid=303,
-        screen_bounds=(0, 0, 1000, 1000),
-        timeout_ms=80,
-        clock=lambda: next(ticks, 1.0),
+    # 3. Timeout budget: stall during first element (>80ms, e.g. 240ms) returns "" cleanly.
+    stall_ticks = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.24, 0.25, 0.26])
+    p_stall = _FakeAXProvider(root_win=root)
+    assert (
+        extract_ax_tree_from_provider(
+            p_stall,
+            pid=303,
+            screen_bounds=(0, 0, 1000, 1000),
+            timeout_ms=80,
+            clock=lambda: next(stall_ticks, 1.0),
+        )
+        == ""
     )
-    assert p_time.live_handles == {}
-    assert "Item 5" not in timed
+    assert p_stall.live_handles == {}
 
-    # 4. Character cap enforces hard ceiling.
-    p_chars = _FakeAXProvider(root_win=root)
-    short = extract_ax_tree_from_provider(
-        p_chars, pid=304, screen_bounds=(0, 0, 1000, 1000), max_chars=90
-    )
-    assert p_chars.live_handles == {}
-    assert len(short) <= 90
+    # 4. Character cap & full-line truncation even when the dropped line exceeds 120 chars (Astra P2 #2).
+    line1 = '[e1] button "Short" @(100,100) [80,80,120,120]'
+    long_line2 = f'[e2] button "{"X" * 180}" @(200,200) [100,180,300,220]'
+    truncated_lines = truncate_ax_tree(f"{line1}\n{long_line2}", max_chars=len(line1) + 150)
+    assert truncated_lines == line1
+    assert "XXX" not in truncated_lines
 
 
-def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> None:
-    """Verify exact C ABI bindings, CGRect/Position+Size paths, CFRelease balance, and untrusted degrade."""
+def test_macos_ctypes_provider_abi_per_handle_timeout_window_id_and_ownership() -> None:
+    """Verify C ABI, per-handle AXUIElementSetMessagingTimeout, _AXUIElementGetWindow, and CFRelease balance."""
     type_ids = {
         "str": 1,
         "arr": 2,
@@ -450,7 +900,8 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
     refcounts: dict[int, int] = {}
     next_id = 100
     copied_attrs: list[tuple[int, str]] = []
-    timeouts_seen: list[tuple[int, float]] = []
+    timeouts_seen: dict[int, list[float]] = {}
+    win_ids: dict[int, int] = {}
 
     def alloc(kind: str, payload: Any) -> int:
         nonlocal next_id
@@ -459,8 +910,6 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
         refcounts[next_id] = 1
         return next_id
 
-    # Build a synthetic AX tree in fake CoreFoundation memory:
-    # root_win -> [btn_frame (AXFrame CGRect), btn_pos_size (AXPosition+AXSize), secure_node]
     btn_frame = alloc(
         "elem",
         {
@@ -489,15 +938,25 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
             "AXFrame": ("rect", (200.0, 400.0, 300.0, 40.0)),
         },
     )
+    subrole_err_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextField"),
+            "AXSubrole": ("err", -25204),
+            "AXTitle": ("str", "MustNotReadOnSubroleErr"),
+            "AXFrame": ("rect", (200.0, 460.0, 300.0, 40.0)),
+        },
+    )
     root_win = alloc(
         "elem",
         {
             "AXRole": ("str", "AXWindow"),
             "AXTitle": ("str", "Editor"),
             "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
-            "AXChildren": ("arr", [btn_frame, btn_pos_size, secure_elem]),
+            "AXChildren": ("arr", [btn_frame, btn_pos_size, secure_elem, subrole_err_elem]),
         },
     )
+    win_ids[root_win] = 777
     app_elem = alloc(
         "elem",
         {
@@ -507,7 +966,6 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
             "AXFocusedUIElement": ("elem_ref", btn_frame),
         },
     )
-    # These pre-seeded graph nodes represent system-owned references (not owned by caller).
     initial_live = dict(refcounts)
 
     class _Fn:
@@ -541,8 +999,7 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
         return 1
 
     def _cf_num_get_value(ptr: int, _ntype: int, out_ptr: Any) -> int:
-        val_obj = out_ptr._obj
-        val_obj.value = int(objects[ptr][1])
+        out_ptr._obj.value = int(objects[ptr][1])
         return 1
 
     def _ax_create_app(_pid: int) -> int:
@@ -550,16 +1007,24 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
 
     def _ax_set_timeout(ptr: int, sec: Any) -> int:
         val = float(sec.value) if isinstance(sec, ctypes.c_float) else float(sec)
-        timeouts_seen.append((ptr, val))
+        timeouts_seen.setdefault(ptr, []).append(val)
         return _K_AX_ERROR_SUCCESS
+
+    def _ax_get_window(ptr: int, out_wid: Any) -> int:
+        if ptr in win_ids:
+            out_wid._obj.value = win_ids[ptr]
+            return _K_AX_ERROR_SUCCESS
+        return _K_AX_ERROR_NO_VALUE
 
     def _ax_copy_attr(node_ptr: int, attr_ptr: int, out_ref: Any) -> int:
         attr_name = objects[attr_ptr][1]
         copied_attrs.append((node_ptr, attr_name))
         node_map = objects[node_ptr][1]
         if attr_name not in node_map:
-            return -25212
+            return _K_AX_ERROR_NO_VALUE
         kind, val = node_map[attr_name]
+        if kind == "err":
+            return int(val)
         if kind == "elem_ref":
             out_ref._obj.value = _cf_retain(val)
             return _K_AX_ERROR_SUCCESS
@@ -631,25 +1096,52 @@ def test_macos_ctypes_provider_abi_memory_ownership_and_secure_zero_read() -> No
             "AXUIElementCopyAttributeValue": _Fn(_ax_copy_attr),
             "AXValueGetType": _Fn(_ax_val_type),
             "AXValueGetValue": _Fn(_ax_val_get),
+            "_AXUIElementGetWindow": _Fn(_ax_get_window),
         },
     )()
 
     provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
-    # Critical C ABI checks (macOS Boolean is 1-byte unsigned char; messaging timeout is float).
     assert as_lib.AXIsProcessTrusted.restype is ctypes.c_ubyte
     assert as_lib.AXUIElementSetMessagingTimeout.argtypes == [ctypes.c_void_p, ctypes.c_float]
+    assert provider.supports_window_id() is True
 
-    tree = extract_ax_tree_from_provider(provider, pid=999, screen_bounds=(0, 0, 1000, 1000))
+    tree = extract_ax_tree_from_provider(
+        provider,
+        pid=999,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=777,
+        expected_window_title="Editor",
+        timeout_ms=80,
+    )
     assert '[e1] button "Confirm" @(600,300) [500,250,700,350] focused' in tree
     assert '[e2] checkbox "Auto" @(140,120) [100,100,180,140] checked' in tree
     assert "[e3] secure_field @(350,420) [200,400,500,440]" in tree
+    assert "[e4] secure_field @(350,480) [200,460,500,500]" in tree
     assert "DoNotReadTitle" not in tree and "DoNotReadPassword" not in tree
-    assert timeouts_seen and 0.02 <= timeouts_seen[0][1] <= 0.15
+    assert "MustNotReadOnSubroleErr" not in tree
 
-    # Secure field must NEVER have AXValue/AXTitle requested via AXUIElementCopyAttributeValue.
-    secure_copied = {attr for ptr, attr in copied_attrs if ptr == secure_elem}
-    assert secure_copied.isdisjoint(
-        {"AXValue", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXChildren"}
+    # P1-3: EVERY AXUIElementRef handle (app, window, focused, AND every child) received timeout!
+    for elem_ptr in (app_elem, root_win, btn_frame, btn_pos_size, secure_elem, subrole_err_elem):
+        assert elem_ptr in timeouts_seen, f"missing timeout on handle {elem_ptr}"
+        assert all(pytest.approx(0.08, abs=1e-4) == t for t in timeouts_seen[elem_ptr])
+
+    # Secure & subrole-error fields NEVER queried AXTitle/AXValue/AXDescription/AXPlaceholderValue.
+    for elem_ptr in (secure_elem, subrole_err_elem):
+        copied = {attr for ptr, attr in copied_attrs if ptr == elem_ptr}
+        assert copied.isdisjoint(
+            {"AXValue", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXChildren"}
+        )
+
+    # Mismatched CGWindowID returns "" cleanly.
+    assert (
+        extract_ax_tree_from_provider(
+            provider,
+            pid=999,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=888,
+            expected_window_title="Editor",
+        )
+        == ""
     )
 
     # Every non-cached temporary CoreFoundation allocation must be released back to initial refcounts.
@@ -687,7 +1179,6 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
     assert report["ax_trusted"] is False
     assert any("AXIsProcessTrusted" in w for w in report["warnings"])
 
-    # Config env defaults & overrides.
     for key in (
         "MYSKY_AX_TREE_ENABLED",
         "MYSKY_AX_TREE_MAX_NODES",
@@ -711,7 +1202,6 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
         enabled=False, max_nodes=60, max_depth=6, timeout_ms=50, max_chars=2000
     )
 
-    # CLI switches on both `run` and `ui`.
     parser = build_parser()
     assert parser.parse_args(["run", "Click OK"]).ax_tree is None
     assert parser.parse_args(["run", "Click OK", "--ax-tree"]).ax_tree is True
@@ -747,7 +1237,6 @@ def test_openai_compat_prompt_byte_identical_baseline_when_ax_tree_empty() -> No
     body_ws = planner.build_request_body(ctx_ws)
     body_ax = planner.build_request_body(ctx_ax)
 
-    # Byte-for-byte identical baseline when ax_tree is empty or whitespace-only.
     assert json.dumps(body_base, sort_keys=True) == json.dumps(body_ws, sort_keys=True)
     assert body_base["messages"][0]["content"] == SYSTEM_PROMPT
     user_base = body_base["messages"][1]["content"][0]["text"]
@@ -764,14 +1253,13 @@ def test_openai_compat_prompt_byte_identical_baseline_when_ax_tree_empty() -> No
     )
     assert user_base == expected_baseline_user
 
-    # When ax_tree is present, system prompt gets concise guidance and user prompt gets AX section.
     assert body_ax["messages"][0]["content"] == SYSTEM_PROMPT + AX_TREE_SYSTEM_ADDENDUM
     user_ax = body_ax["messages"][1]["content"][0]["text"]
     assert "Foreground UI accessibility tree (normalized [0,1000] centers):\n" in user_ax
     assert '[e1] button "CONFIRM" @(500,500)' in user_ax
 
 
-def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_validation() -> None:
+def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_surrogate_422() -> None:
     seen_ax: list[str] = []
 
     class _CapturePlanner(VisionPlanner):
@@ -798,7 +1286,7 @@ def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_validation(
         for i in range(1, 30)
     )
 
-    # 1. HTTP /v1/plan passthrough, truncation, and NUL rejection.
+    # 1. HTTP /v1/plan passthrough, truncation, NUL rejection (422), and lone surrogate (422, NOT 500!).
     resp_ok = client.post(
         "/v1/plan",
         json={"goal": "Click CONFIRM", "image_b64": b64, "ax_tree": sample_ax},
@@ -817,7 +1305,19 @@ def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_validation(
         "/v1/plan",
         json={"goal": "Click CONFIRM", "image_b64": b64, "ax_tree": "bad\x00value"},
     )
-    assert resp_nul.status_code == 400
+    assert resp_nul.status_code == 422
+
+    # Raw JSON containing an escaped lone UTF-16 surrogate must cleanly return HTTP 422 (never 500).
+    raw_surrogate_json = (
+        f'{{"goal":"Click CONFIRM","image_b64":"{b64}","ax_tree":"bad\\ud800surrogate"}}'
+    ).encode("ascii")
+    resp_surrogate = client.post(
+        "/v1/plan",
+        content=raw_surrogate_json,
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_surrogate.status_code == 422
+    assert isinstance(resp_surrogate.json().get("detail"), list)
 
     # 2. WS /ws/session frame.push validation, passthrough, and truncation.
     with client.websocket_connect("/ws/session") as ws:
@@ -825,7 +1325,6 @@ def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_validation(
         ws.send_json({"type": "goal.set", "goal": "Test AX", "revision": 1})
         assert ws.receive_json()["type"] == "goal.ack"
 
-        # Invalid non-string and NUL ax_tree return error without dropping the session.
         ws.send_json({"type": "frame.push", "frame_seq": 1, "image_b64": b64, "ax_tree": 12345})
         assert ws.receive_json()["type"] == "error"
         ws.send_json(
@@ -833,14 +1332,12 @@ def test_gateway_ws_and_http_plan_ax_tree_passthrough_truncation_and_validation(
         )
         assert ws.receive_json()["type"] == "error"
 
-        # Valid ax_tree passes through cleanly.
         ws.send_json({"type": "frame.push", "frame_seq": 1, "image_b64": b64, "ax_tree": sample_ax})
         assert ws.receive_json()["type"] == "frame.ack"
         ws.send_json({"type": "turn.request", "revision": 1})
         assert ws.receive_json()["type"] == "action.proposal"
         assert seen_ax[-1] == sample_ax
 
-        # Oversized ax_tree is cleanly truncated to gateway max_chars.
         ws.send_json({"type": "frame.push", "frame_seq": 2, "image_b64": b64, "ax_tree": long_ax})
         assert ws.receive_json()["type"] == "frame.ack"
         ws.send_json({"type": "turn.request", "revision": 1})
@@ -891,7 +1388,6 @@ async def test_controller_virtual_e2e_ab_toggle_and_protected_or_unstable_skip()
         port = server.servers[0].sockets[0].getsockname()[1]
         url = f"ws://127.0.0.1:{port}/ws/session"
 
-        # 1. Enabled (default): VirtualDesktopRuntime generates AX tree and completes end-to-end.
         rt_on = VirtualDesktopRuntime()
         res_on = await MySkyController(rt_on, cfg_on).run_goal("Click CONFIRM", gateway_url=url)
         assert res_on.completed is True and rt_on.buttons[0].clicked_count == 1
@@ -899,7 +1395,6 @@ async def test_controller_virtual_e2e_ab_toggle_and_protected_or_unstable_skip()
         assert '[e1] button "CONFIRM" @(500,500)' in seen_contexts[0].frame.ax_tree
         assert '[e1] button "CONFIRM (1)" @(500,500)' in seen_contexts[1].frame.ax_tree
 
-        # 2. Disabled (--no-ax-tree): runtime.capture_ax_tree is NEVER called and ax_tree is "".
         seen_contexts.clear()
         ax_calls = 0
 
@@ -915,7 +1410,6 @@ async def test_controller_virtual_e2e_ab_toggle_and_protected_or_unstable_skip()
         assert ax_calls == 0
         assert all(ctx.frame.ax_tree == "" for ctx in seen_contexts)
 
-        # 3. Protected window or unstable frame NEVER calls capture_ax_tree.
         prot_calls = 0
 
         class _ProtVirtual(VirtualDesktopRuntime):
@@ -930,13 +1424,11 @@ async def test_controller_virtual_e2e_ab_toggle_and_protected_or_unstable_skip()
         assert "protected" in res_prot.reason.lower()
         assert prot_calls == 0
 
-        # Direct defense-in-depth check on unstable frame.
         ctrl_check = MySkyController(rt_prot, cfg_on)
         unstable_frame = replace(VirtualDesktopRuntime().capture_frame(1), window_stable=False)
         assert ctrl_check._capture_ax_tree_safe(ctrl_check.guard, unstable_frame) == ""
         assert prot_calls == 0
 
-        # Direct check on VirtualDesktopRuntime.capture_ax_tree with unstable/protected inputs.
         rt_plain = VirtualDesktopRuntime(window_title="Keychain Access")
         assert (
             rt_plain.capture_ax_tree(
@@ -950,19 +1442,59 @@ async def test_controller_virtual_e2e_ab_toggle_and_protected_or_unstable_skip()
         await task
 
 
+@pytest.mark.asyncio
+async def test_bench_ax_tree_ab_strict_scoring_rejects_wait_done_and_zero_click() -> None:
+    bench = _load_bench_module()
+
+    # P1-4: Targeted single-turn scoring rejects WAIT/DONE/ASK/NOOP/far-click; only near hit passes.
+    assert (
+        bench._single_turn_hit(DesktopAction(kind=ActionKind.WAIT, duration_ms=500), (500, 500))
+        is False
+    )
+    assert (
+        bench._single_turn_hit(DesktopAction(kind=ActionKind.DONE, reason="done"), (500, 500))
+        is False
+    )
+    assert (
+        bench._single_turn_hit(DesktopAction(kind=ActionKind.ASK, reason="?"), (500, 500)) is False
+    )
+    assert bench._single_turn_hit(DesktopAction(kind=ActionKind.NOOP), (500, 500)) is False
+    assert (
+        bench._single_turn_hit(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(100, 100)), (500, 500)
+        )
+        is False
+    )
+    assert (
+        bench._single_turn_hit(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(510, 495)), (500, 500)
+        )
+        is True
+    )
+
+    # P1-4: Virtual E2E rejects a model that emits DONE with 0 button clicks!
+    fake_done_res = await bench._run_e2e_arm(
+        task_name="CONFIRM",
+        goal="Click the CONFIRM button",
+        arm_name="ax_tree",
+        ax_enabled=True,
+        runtime_factory=VirtualDesktopRuntime,
+        settings=AppSettings(safety=SafetySettings(mode="autonomous")),
+        target_xy=(500, 500),
+        use_mock=False,
+        expected_button_name="CONFIRM",
+        planner_override=ScriptedPlanner([DesktopAction(kind=ActionKind.DONE, reason="lied")]),
+    )
+    assert fake_done_res.completed is False
+    assert fake_done_res.reason == "target_not_clicked:CONFIRM"
+
+
 def test_bench_ax_tree_ab_virtual_mock_modes(
     tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import importlib.util
-    import pathlib
+    bench = _load_bench_module()
 
-    script_path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "bench_ax_tree_ab.py"
-    spec = importlib.util.spec_from_file_location("mysky_bench_ax_tree_ab", script_path)
-    assert spec is not None and spec.loader is not None
-    bench = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = bench
-    spec.loader.exec_module(bench)
-
+    # Full CLI smoke runs (single-turn & e2e).
     out_single = tmp_path / "single.json"
     assert (
         bench.main(

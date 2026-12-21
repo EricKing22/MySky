@@ -12,9 +12,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field, field_validator
 
 from .. import __version__
 from ..audio import (
@@ -56,6 +57,34 @@ class StatelessPlanRequest(BaseModel):
     ax_tree: str = Field(default="", max_length=65536)
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("ax_tree")
+    @classmethod
+    def _validate_ax_tree_utf8(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("ax_tree must not contain NUL bytes")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("ax_tree contains invalid UTF-8 surrogate") from exc
+        return value
+
+
+def _sanitize_json_utf8(obj: Any) -> Any:
+    """Ensure validation error payloads never crash JSONResponse with lone UTF-16 surrogates."""
+    if isinstance(obj, str):
+        return obj.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(obj, dict):
+        return {str(_sanitize_json_utf8(k)): _sanitize_json_utf8(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_utf8(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_utf8(item) for item in obj]
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    if isinstance(obj, int | float | bool) or obj is None:
+        return obj
+    return _sanitize_json_utf8(str(obj))
 
 
 @dataclass
@@ -247,7 +276,7 @@ async def _handle_stateless_plan(
     try:
         ax_tree = parse_wire_ax_tree(req.ax_tree, max_chars=state.settings.ax_tree.max_chars)
     except ProtocolError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     frame = FrameRecord(
         frame_seq=req.step,
@@ -602,6 +631,15 @@ def create_gateway_app(
 
     app = FastAPI(title="MySky Gateway", version=__version__, lifespan=_lifespan)
     app.state.mysky = state
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_json_utf8(exc.errors())},
+        )
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
