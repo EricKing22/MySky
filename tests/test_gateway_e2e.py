@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 import pytest
 import uvicorn
+import websockets
 from fastapi.testclient import TestClient
 
 from mysky.audio import MockASRBackend
 from mysky.client import MySkyController
-from mysky.config import AppSettings
+from mysky.config import AppSettings, DuplexSettings, ModelSettings
+from mysky.duplex import RealtimeDuplexPlanner
 from mysky.gateway import create_gateway_app
 from mysky.runtime import VirtualDesktopRuntime
 
@@ -479,3 +483,989 @@ async def test_controller_zero_progress_noop_done_normalized_and_failed_type_tex
     finally:
         server_blk.should_exit = True
         await task_blk
+
+
+async def _start_gateway_server(app: Any) -> tuple[uvicorn.Server, asyncio.Task[None], int]:
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, task, port
+
+
+async def _ws_send(ws: Any, payload: dict[str, Any]) -> None:
+    await ws.send(json.dumps(payload))
+
+
+async def _ws_recv(ws: Any, *, timeout: float = 2.0) -> dict[str, Any]:
+    raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+    data = json.loads(raw)
+    assert isinstance(data, dict)
+    return data
+
+
+def _frame_push_msg(
+    rt: VirtualDesktopRuntime,
+    frame_seq: int,
+    *,
+    trigger: str = "",
+    window_title: str = "",
+    platform_os: str = "",
+) -> dict[str, Any]:
+    frame = rt.capture_frame(frame_seq)
+    msg: dict[str, Any] = {
+        "type": "frame.push",
+        "frame_seq": frame.frame_seq,
+        "captured_ms": frame.captured_ms,
+        "width": frame.width,
+        "height": frame.height,
+        "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
+        "digest": frame.digest,
+        "window_title": window_title or frame.window_title,
+    }
+    if trigger:
+        msg["trigger"] = trigger
+    if platform_os:
+        msg["platform_os"] = platform_os
+    return msg
+
+
+def test_gateway_capabilities_advertise_live_steering_and_duplex_streaming() -> None:
+    # 1) Non-persistent planner advertises live_steering=True, duplex_streaming=False.
+    mock_cfg = replace(AppSettings(), model=ModelSettings(provider="mock"))
+    with TestClient(create_gateway_app(mock_cfg)) as client:
+        health = client.get("/healthz").json()
+        assert health["live_steering"] is True
+        assert health["duplex_streaming"] is False
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["live_steering"] is True
+            assert welcome["duplex_streaming"] is False
+
+    # 2) Persistent RealtimeDuplexPlanner advertises duplex_streaming=True.
+    duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
+    persistent_planner = RealtimeDuplexPlanner(DuplexSettings(persistent_session=True))
+    with TestClient(create_gateway_app(duplex_cfg, planner=persistent_planner)) as client:
+        health = client.get("/healthz").json()
+        assert health["live_steering"] is True
+        assert health["duplex_streaming"] is True
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["live_steering"] is True
+            assert welcome["duplex_streaming"] is True
+
+    # 3) Ephemeral RealtimeDuplexPlanner advertises duplex_streaming=False.
+    ephemeral_planner = RealtimeDuplexPlanner(DuplexSettings(persistent_session=False))
+    with TestClient(create_gateway_app(duplex_cfg, planner=ephemeral_planner)) as client:
+        health = client.get("/healthz").json()
+        assert health["live_steering"] is True
+        assert health["duplex_streaming"] is False
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["live_steering"] is True
+            assert welcome["duplex_streaming"] is False
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_nonblocking_barge_in_cancels_inflight_and_resumes() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _InterruptiblePlanner(VisionPlanner):
+        model_name = "interruptible-mock"
+
+        def __init__(self, *, release_on_cancel: bool = False) -> None:
+            self._release_on_cancel = release_on_cancel
+            self.in_flight = asyncio.Event()
+            self.release = asyncio.Event()
+            self.block_next = False
+            self.cancel_calls: list[str] = []
+            self.reset_calls: list[tuple[str, int]] = []
+            self.contexts: list[TurnContext] = []
+
+        async def cancel_inflight(self, session_id: str) -> None:
+            self.cancel_calls.append(session_id)
+            if self._release_on_cancel:
+                self.release.set()
+
+        def on_revision_reset(self, session_id: str, revision: int) -> None:
+            self.reset_calls.append((session_id, revision))
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.contexts.append(ctx)
+            if self.block_next:
+                self.block_next = False
+                self.in_flight.set()
+                await self.release.wait()
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(999, 999)),
+                    latency_ms=5.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    for release_on_cancel in (False, True):
+        planner = _InterruptiblePlanner(release_on_cancel=release_on_cancel)
+        server, task, port = await _start_gateway_server(
+            create_gateway_app(AppSettings(), planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+                welcome = await _ws_recv(ws)
+                sid = welcome["session_id"]
+                await _ws_send(ws, {"type": "goal.set", "goal": "Open panel", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                assert planner.reset_calls == [(sid, 1)]
+
+                # Turn 1 succeeds and records history.
+                await _ws_send(ws, _frame_push_msg(rt, 1))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                prop1 = await _ws_recv(ws)
+                assert prop1["type"] == "action.proposal"
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": prop1["action_id"],
+                        "ok": True,
+                        "detail": "ok",
+                        "action": {"kind": "click", "x": 500, "y": 500},
+                    },
+                )
+
+                # Turn 2 blocks in-flight; WS receive loop remains non-blocking for ping and barge_in.
+                planner.block_next = True
+                await _ws_send(ws, _frame_push_msg(rt, 2))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                await asyncio.wait_for(planner.in_flight.wait(), timeout=2.0)
+
+                await _ws_send(ws, {"type": "ping"})
+                assert (await _ws_recv(ws))["type"] == "pong"
+
+                # Stale revision barge_in / resume are rejected cleanly without cancelling active plan.
+                await _ws_send(ws, {"type": "goal.barge_in", "revision": 99})
+                ignored = await _ws_recv(ws)
+                assert ignored["type"] == "barge_in.ignored"
+                assert ignored["reason"] == "stale_revision"
+                assert ignored["current_revision"] == 1
+                assert planner.cancel_calls == []
+
+                # Matching revision barge_in cancels in-flight plan with zero stale proposal leakage.
+                await _ws_send(ws, {"type": "goal.barge_in", "revision": 1})
+                ack = await _ws_recv(ws)
+                assert ack == {"type": "goal.barge_in.ack", "session_id": sid, "revision": 1}
+                assert planner.cancel_calls == [sid]
+                assert planner.reset_calls == [(sid, 1)]  # on_revision_reset NOT called!
+
+                # Even after ping roundtrip and brief wait, zero stale proposal leaks.
+                await _ws_send(ws, {"type": "ping"})
+                assert (await _ws_recv(ws))["type"] == "pong"
+                with pytest.raises(asyncio.TimeoutError):
+                    await _ws_recv(ws, timeout=0.08)
+
+                # Stale resume ignored; valid resume succeeds and next turn keeps prior history.
+                await _ws_send(ws, {"type": "goal.resume", "revision": 99})
+                assert (await _ws_recv(ws))["type"] == "resume.ignored"
+                await _ws_send(ws, {"type": "goal.resume", "revision": 1})
+                assert (await _ws_recv(ws)) == {
+                    "type": "goal.resumed",
+                    "session_id": sid,
+                    "revision": 1,
+                }
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                prop3 = await _ws_recv(ws)
+                assert prop3["type"] == "action.proposal"
+                assert prop3["action"]["x"] == 500
+                assert len(planner.contexts[-1].history) == 1
+                assert planner.contexts[-1].history[0]["action"]["kind"] == "click"
+        finally:
+            server.should_exit = True
+            await task
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_live_steer_preserves_history_merges_and_validates() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _SteerRecorderPlanner(VisionPlanner):
+        model_name = "steer-recorder-mock"
+
+        def __init__(self) -> None:
+            self.in_flight = asyncio.Event()
+            self.release = asyncio.Event()
+            self.block_next = False
+            self.cancel_calls: list[str] = []
+            self.reset_calls: list[tuple[str, int]] = []
+            self.contexts: list[TurnContext] = []
+
+        async def cancel_inflight(self, session_id: str) -> None:
+            self.cancel_calls.append(session_id)
+
+        def on_revision_reset(self, session_id: str, revision: int) -> None:
+            self.reset_calls.append((session_id, revision))
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.contexts.append(ctx)
+            if self.block_next:
+                self.block_next = False
+                self.in_flight.set()
+                await self.release.wait()
+            x = 123 if ctx.steering_text else 500
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(x, 456)),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    planner = _SteerRecorderPlanner()
+    server, task, port = await _start_gateway_server(
+        create_gateway_app(AppSettings(), planner=planner)
+    )
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            welcome = await _ws_recv(ws)
+            sid = welcome["session_id"]
+
+            # Steering with no active goal returns an error.
+            await _ws_send(ws, {"type": "goal.steer", "revision": 0, "text": "No goal yet"})
+            no_goal_err = await _ws_recv(ws)
+            assert no_goal_err == {"type": "error", "detail": "No active goal set"}
+
+            await _ws_send(ws, {"type": "goal.set", "goal": "Submit form", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            assert planner.reset_calls == [(sid, 1)]
+
+            # Validation errors: stale revision, blank text, non-strict int revision.
+            await _ws_send(ws, {"type": "goal.steer", "revision": 2, "text": "Wrong rev"})
+            stale = await _ws_recv(ws)
+            assert stale["type"] == "steer.ignored"
+            assert stale["reason"] == "stale_revision"
+            assert stale["current_revision"] == 1
+
+            await _ws_send(ws, {"type": "goal.steer", "revision": 1, "text": "   "})
+            blank_err = await _ws_recv(ws)
+            assert blank_err == {"type": "error", "detail": "Steering text must be non-empty"}
+
+            await _ws_send(ws, {"type": "goal.steer", "revision": 1.5, "text": "Bad rev type"})
+            assert (await _ws_recv(ws))["type"] == "error"
+
+            await _ws_send(
+                ws,
+                {"type": "goal.steer", "revision": 1, "text": "Bad mode", "duplex_mode": "dual"},
+            )
+            assert (await _ws_recv(ws))["type"] == "error"
+
+            # Turn 1 completes and records receipt history.
+            await _ws_send(ws, _frame_push_msg(rt, 1))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            prop1 = await _ws_recv(ws)
+            assert prop1["type"] == "action.proposal"
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": prop1["action_id"],
+                    "ok": True,
+                    "detail": "ok",
+                    "action": {"kind": "click", "x": 500, "y": 456},
+                },
+            )
+
+            # Start slow Turn 2 and hot-steer mid-flight; cancels Turn 2, preserves history, does NOT auto-plan.
+            planner.block_next = True
+            await _ws_send(ws, _frame_push_msg(rt, 2))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            await asyncio.wait_for(planner.in_flight.wait(), timeout=2.0)
+
+            await _ws_send(ws, {"type": "goal.steer", "revision": 1, "text": "Don't click Save"})
+            steered1 = await _ws_recv(ws)
+            assert steered1 == {
+                "type": "goal.steered",
+                "session_id": sid,
+                "revision": 1,
+                "text": "Don't click Save",
+            }
+            assert planner.cancel_calls == [sid]
+            assert planner.reset_calls == [(sid, 1)]  # Never reset on steer!
+
+            # Second consecutive steer merges pending_steering and still does NOT auto-plan.
+            await _ws_send(
+                ws, {"type": "goal.steer", "revision": 1, "text": "Click Cancel instead"}
+            )
+            steered2 = await _ws_recv(ws)
+            assert steered2["type"] == "goal.steered"
+            assert steered2["text"] == "Click Cancel instead"
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.contexts) == 2
+
+            # Next active turn.request consumes merged steering and keeps updated goal & Turn 1 receipt.
+            await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            prop3 = await _ws_recv(ws)
+            assert prop3["type"] == "action.proposal"
+            assert prop3["action"]["x"] == 123
+            expected_goal = "Submit form | Don't click Save | Click Cancel instead"
+            assert planner.contexts[-1].goal == expected_goal
+            assert planner.contexts[-1].steering_text == "Don't click Save\nClick Cancel instead"
+            assert planner.contexts[-1].passive_frame is False
+            assert len(planner.contexts[-1].history) == 1
+            assert planner.contexts[-1].history[0]["action"]["x"] == 500
+
+            # Subsequent turn.request keeps the updated effective goal while steering_text is empty.
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            prop4 = await _ws_recv(ws)
+            assert prop4["action"]["x"] == 500
+            assert planner.contexts[-1].goal == expected_goal
+            assert planner.contexts[-1].steering_text == ""
+
+            # Explicit auto_plan=True triggers an immediate non-passive plan after goal.steered.
+            await _ws_send(
+                ws,
+                {
+                    "type": "goal.steer",
+                    "revision": 1,
+                    "text": "Click Cancel now",
+                    "auto_plan": True,
+                },
+            )
+            steered_auto = await _ws_recv(ws)
+            assert steered_auto["type"] == "goal.steered"
+            prop_auto = await _ws_recv(ws)
+            assert prop_auto["type"] == "action.proposal"
+            assert prop_auto["action"]["x"] == 123
+            assert planner.contexts[-1].goal == f"{expected_goal} | Click Cancel now"
+            assert planner.contexts[-1].steering_text == "Click Cancel now"
+            assert planner.contexts[-1].passive_frame is False
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_passive_frame_gating_coalescing_and_barge_in_pause() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _PassivePlanner(VisionPlanner):
+        model_name = "passive-gate-mock"
+
+        def __init__(self) -> None:
+            self.contexts: list[TurnContext] = []
+            self.block_frame_seq: int | None = None
+            self.blocked = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.contexts.append(ctx)
+            if self.block_frame_seq == ctx.frame.frame_seq:
+                self.block_frame_seq = None
+                self.blocked.set()
+                await self.release.wait()
+            if ctx.frame.window_title == "ACTION_READY":
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(222, 333)),
+                    latency_ms=3.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                latency_ms=1.5,
+                model=self.model_name,
+            )
+
+    planner = _PassivePlanner()
+    server, task, port = await _start_gateway_server(
+        create_gateway_app(AppSettings(), planner=planner)
+    )
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            welcome = await _ws_recv(ws)
+            sid = welcome["session_id"]
+
+            # 1) stream_frames=False (default): passive frames only ack and do NOT trigger plans.
+            await _ws_send(ws, {"type": "goal.set", "goal": "No stream", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.contexts) == 0
+
+            # 2) stream_frames=True: silent passive frames emit turn.silent without incrementing step.
+            await _ws_send(
+                ws,
+                {
+                    "type": "goal.set",
+                    "goal": "Monitor screen",
+                    "revision": 2,
+                    "stream_frames": True,
+                    "platform_os": "Darwin",
+                },
+            )
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+            for seq in (1, 2):
+                await _ws_send(ws, _frame_push_msg(rt, seq, trigger="passive"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                silent = await _ws_recv(ws)
+                assert silent["type"] == "turn.silent"
+                assert silent["session_id"] == sid
+                assert silent["revision"] == 2
+                assert silent["frame_seq"] == seq
+                assert silent["model"] == "passive-gate-mock"
+            assert [c.step for c in planner.contexts] == [0, 0]
+            assert all(c.passive_frame and c.platform_os == "Darwin" for c in planner.contexts)
+
+            # 3) Latest-Frame-Only coalescing: while frame 3 is in-flight, frames 4, 5, 6 arrive;
+            #    only frame 6 runs as follow-up (skipping 4 and 5) and emits action.proposal + step+=1.
+            planner.block_frame_seq = 3
+            await _ws_send(ws, _frame_push_msg(rt, 3, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await asyncio.wait_for(planner.blocked.wait(), timeout=2.0)
+
+            await _ws_send(ws, _frame_push_msg(rt, 4, trigger="passive"))
+            assert (await _ws_recv(ws))["frame_seq"] == 4
+            await _ws_send(ws, _frame_push_msg(rt, 5, trigger="passive"))
+            assert (await _ws_recv(ws))["frame_seq"] == 5
+            await _ws_send(
+                ws, _frame_push_msg(rt, 6, trigger="passive", window_title="ACTION_READY")
+            )
+            assert (await _ws_recv(ws))["frame_seq"] == 6
+
+            planner.release.set()
+            silent3 = await _ws_recv(ws)
+            assert silent3["type"] == "turn.silent"
+            assert silent3["frame_seq"] == 3
+            prop6 = await _ws_recv(ws)
+            assert prop6["type"] == "action.proposal"
+            assert prop6["frame_seq"] == 6
+            assert prop6["action"]["action"] == "click"
+            assert prop6["action"]["x"] == 222
+            assert [c.frame.frame_seq for c in planner.contexts] == [1, 2, 3, 6]
+
+            # Active turn.request sees step=2 (only non-silent passive frame 6 incremented step to 1).
+            await _ws_send(ws, {"type": "turn.request", "revision": 2})
+            prop_act = await _ws_recv(ws)
+            assert prop_act["type"] == "action.proposal"
+            assert planner.contexts[-1].step == 2
+            assert planner.contexts[-1].passive_frame is False
+
+            # 4) During barge_in_paused, passive frames do NOT trigger planning; resume restores it.
+            await _ws_send(ws, {"type": "goal.barge_in", "revision": 2})
+            assert (await _ws_recv(ws))["type"] == "goal.barge_in.ack"
+            count_before = len(planner.contexts)
+            await _ws_send(ws, _frame_push_msg(rt, 7, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.contexts) == count_before
+
+            await _ws_send(ws, {"type": "goal.resume", "revision": 2})
+            assert (await _ws_recv(ws))["type"] == "goal.resumed"
+            await _ws_send(ws, _frame_push_msg(rt, 8, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            silent8 = await _ws_recv(ws)
+            assert silent8["type"] == "turn.silent"
+            assert silent8["frame_seq"] == 8
+
+            # 5) Stray passive frame after goal.steer must NOT steal pending_steering from turn.request.
+            await _ws_send(ws, {"type": "goal.steer", "revision": 2, "text": "Keep for active"})
+            assert (await _ws_recv(ws))["type"] == "goal.steered"
+            await _ws_send(ws, _frame_push_msg(rt, 9, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            assert (await _ws_recv(ws))["type"] == "turn.silent"
+            assert planner.contexts[-1].steering_text == ""
+            await _ws_send(ws, _frame_push_msg(rt, 10, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 2})
+            assert (await _ws_recv(ws))["type"] == "action.proposal"
+            assert planner.contexts[-1].steering_text == "Keep for active"
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+async def test_gateway_persistent_duplex_full_loop_barge_in_steer_and_passive() -> None:
+    """Full closed-loop: Gateway + RealtimeDuplexPlanner(persistent) + in-process Mock AURA WS."""
+    ws_connections = 0
+    disconnects = 0
+    close_codes: list[int | None] = []
+    cancel_events = 0
+    seen_updates: list[dict[str, Any]] = []
+    in_generation = asyncio.Event()
+    turn_idx = 0
+
+    async def _mock_aura_ws(ws: Any) -> None:
+        nonlocal ws_connections, disconnects, cancel_events, turn_idx
+        ws_connections += 1
+        last_user_text = ""
+        last_force_respond = True
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "session.update":
+                    eb = msg["session"].get("extra_body") or {}
+                    seen_updates.append(eb)
+                    last_user_text = str(eb.get("aura_user_text") or "")
+                    last_force_respond = bool(eb.get("aura_force_respond"))
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                elif mtype == "input_audio_buffer.commit":
+                    turn_idx += 1
+                    if "SLOW_GEN" in last_user_text:
+                        in_generation.set()
+                        continue
+                    if not last_force_respond and turn_idx == 2:
+                        await ws.send(json.dumps({"type": "response.listen"}))
+                        continue
+                    if "[Live user steering]: Click Cancel instead" in last_user_text:
+                        reply = '{"action":"click","x":120,"y":340,"label":"Cancel"}'
+                    elif not last_force_respond and turn_idx >= 5:
+                        reply = '{"action":"done","reason":"passive popup handled"}'
+                    else:
+                        reply = '{"action":"click","x":500,"y":500,"label":"CONFIRM"}'
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": f"<|respond|>{reply}",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+                elif mtype == "response.cancel":
+                    cancel_events += 1
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "cancelled"}})
+                    )
+        finally:
+            disconnects += 1
+            code = getattr(ws, "close_code", None)
+            if code is None and getattr(ws, "protocol", None) is not None:
+                code = ws.protocol.close_code
+            close_codes.append(code)
+
+    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="aura-e2e-mock",
+            profile="aura_silent",
+            mode="single",
+            persistent_session=True,
+            force_respond=True,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+        server, task, gport = await _start_gateway_server(
+            create_gateway_app(app_cfg, planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                welcome = await _ws_recv(ws)
+                assert welcome["live_steering"] is True
+                assert welcome["duplex_streaming"] is True
+
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "goal.set",
+                        "goal": "Open settings and confirm",
+                        "revision": 1,
+                        "stream_frames": True,
+                        "platform_os": "Darwin",
+                    },
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+                # Turn 1 (active): opens the single persistent AURA WS and returns click(500, 500).
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                prop1 = await _ws_recv(ws)
+                assert prop1["type"] == "action.proposal"
+                assert prop1["action"]["x"] == 500
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": prop1["action_id"],
+                        "ok": True,
+                        "detail": "ok",
+                        "action": {"kind": "click", "x": 500, "y": 500},
+                    },
+                )
+                assert ws_connections == 1
+                assert disconnects == 0
+
+                # Turn 2 (passive silent): incremental update with force_respond=False -> turn.silent.
+                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="passive"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                silent2 = await _ws_recv(ws)
+                assert silent2["type"] == "turn.silent"
+                assert silent2["frame_seq"] == 2
+                assert ws_connections == 1
+                assert disconnects == 0
+
+                # Turn 3 (slow active): barge-in mid-generation sends response.cancel & keeps WS alive!
+                await _ws_send(
+                    ws, _frame_push_msg(rt, 3, trigger="active", window_title="SLOW_GEN")
+                )
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                await asyncio.wait_for(in_generation.wait(), timeout=2.0)
+
+                await _ws_send(ws, {"type": "goal.barge_in", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "goal.barge_in.ack"
+                assert cancel_events == 1
+                assert ws_connections == 1
+                assert disconnects == 0
+                with pytest.raises(asyncio.TimeoutError):
+                    await _ws_recv(ws, timeout=0.08)
+
+                # Turn 4 (live steer): same revision, keeps WS #1 and Turn 1 receipt history!
+                await _ws_send(
+                    ws, {"type": "goal.steer", "revision": 1, "text": "Click Cancel instead"}
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.steered"
+                await _ws_send(ws, _frame_push_msg(rt, 4, trigger="active", window_title="Dialog"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                prop4 = await _ws_recv(ws)
+                assert prop4["type"] == "action.proposal"
+                assert prop4["frame_seq"] == 4
+                assert prop4["action"]["x"] == 120
+                assert prop4["action"]["y"] == 340
+                assert ws_connections == 1
+                assert disconnects == 0
+
+                # Turn 5 (passive proactive action): AURA responds over the SAME persistent WS #1!
+                await _ws_send(ws, _frame_push_msg(rt, 5, trigger="passive"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                prop5 = await _ws_recv(ws)
+                assert prop5["type"] == "action.proposal"
+                assert prop5["frame_seq"] == 5
+                assert prop5["action"]["action"] == "done"
+                assert ws_connections == 1
+                assert disconnects == 0
+
+            # Verify full protocol trace: 1 full session.update + 4 incremental updates, history intact.
+            assert len(seen_updates) == 5
+            assert "aura_system_prompt" in seen_updates[0]
+            for eb in seen_updates[1:]:
+                assert "aura_system_prompt" not in eb
+            assert seen_updates[1]["aura_force_respond"] is False
+            assert seen_updates[1]["aura_user_text"] == ""
+            assert "[Live user steering]: Click Cancel instead" in seen_updates[3]["aura_user_text"]
+            assert (
+                "Goal: Open settings and confirm | Click Cancel instead"
+                in seen_updates[3]["aura_user_text"]
+            )
+            assert '"kind": "click"' in seen_updates[3]["aura_user_text"]
+
+            # Closing client WS cleanly closes the single persistent AURA WS with code 1000.
+            for _ in range(40):
+                if disconnects == 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert ws_connections == 1
+            assert disconnects == 1
+            assert close_codes == [1000]
+        finally:
+            server.should_exit = True
+            await task
+
+
+@pytest.mark.asyncio
+async def test_gateway_steer_persists_goal_across_overflow_and_duplex_rebase() -> None:
+    from mysky.gateway.server import SessionState
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    assert not hasattr(SessionState("sess-check"), "steering_history")
+
+    # 1) Long repeated steering overflows 2000-char cap while preserving head intent + latest steer,
+    #    and Turn 2+ sees the persisted goal without re-emitting consumed pending_steering.
+    seen_ctxs: list[TurnContext] = []
+
+    class _GoalCapturePlanner(VisionPlanner):
+        model_name = "goal-capture-mock"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            seen_ctxs.append(ctx)
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    server, task, port = await _start_gateway_server(
+        create_gateway_app(AppSettings(), planner=_GoalCapturePlanner())
+    )
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            await _ws_recv(ws)
+            await _ws_send(ws, {"type": "goal.set", "goal": "Original root goal", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+            for idx in range(30):
+                chunk = f"steer-{idx:02d}-" + ("x" * 90)
+                await _ws_send(ws, {"type": "goal.steer", "revision": 1, "text": chunk})
+                assert (await _ws_recv(ws))["type"] == "goal.steered"
+            latest_steer = "FINAL_CRITICAL_STEER_TARGET"
+            await _ws_send(ws, {"type": "goal.steer", "revision": 1, "text": latest_steer})
+            assert (await _ws_recv(ws))["type"] == "goal.steered"
+
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "action.proposal"
+            ctx1 = seen_ctxs[-1]
+            assert len(ctx1.goal) <= 2000
+            assert ctx1.goal.startswith("Original root goal | ")
+            assert ctx1.goal.endswith(latest_steer)
+            assert latest_steer in ctx1.steering_text
+
+            # Next turn keeps the exact updated goal while steering_text is consumed once (empty).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "action.proposal"
+            ctx2 = seen_ctxs[-1]
+            assert ctx2.goal == ctx1.goal
+            assert ctx2.steering_text == ""
+    finally:
+        server.should_exit = True
+        await task
+
+    # 2) Persistent RealtimeDuplexPlanner rebase (max_session_turns=2) retains steered effective goal.
+    ws_connections = 0
+    seen_updates: list[dict[str, Any]] = []
+
+    async def _rebase_aura_ws(ws: Any) -> None:
+        nonlocal ws_connections
+        ws_connections += 1
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                seen_updates.append(msg["session"].get("extra_body") or {})
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": '<|respond|>{"action":"click","x":500,"y":500}',
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_rebase_aura_ws, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="aura-rebase-mock",
+            profile="aura_silent",
+            mode="single",
+            persistent_session=True,
+            max_session_turns=2,
+            force_respond=True,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+        srv2, task2, gport = await _start_gateway_server(
+            create_gateway_app(app_cfg, planner=planner)
+        )
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                await _ws_recv(ws)
+                await _ws_send(ws, {"type": "goal.set", "goal": "Open settings", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+                # Turn 1 on WS #1.
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "action.proposal"
+
+                # Hot-steer and run Turn 2 on WS #1.
+                await _ws_send(
+                    ws, {"type": "goal.steer", "revision": 1, "text": "Switch to dark mode"}
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.steered"
+                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "action.proposal"
+                assert ws_connections == 1
+
+                # Turn 3 triggers max_session_turns=2 rebase -> WS #2 must receive the steered goal!
+                await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                assert (await _ws_recv(ws))["type"] == "action.proposal"
+                assert ws_connections == 2
+
+            assert len(seen_updates) == 3
+            assert "aura_system_prompt" in seen_updates[2]
+            assert "Goal: Open settings | Switch to dark mode" in seen_updates[2]["aura_user_text"]
+            assert "[Live user steering]" not in seen_updates[2]["aura_user_text"]
+        finally:
+            srv2.should_exit = True
+            await task2
+
+
+@pytest.mark.asyncio
+async def test_gateway_active_frame_push_cancels_inflight_passive_before_ack() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _SlowPassivePlanner(VisionPlanner):
+        model_name = "slow-passive-mock"
+
+        def __init__(self, *, release_on_cancel: bool = False) -> None:
+            self._release_on_cancel = release_on_cancel
+            self.in_flight = asyncio.Event()
+            self.release = asyncio.Event()
+            self.cancel_calls: list[str] = []
+            self.planned_seqs: list[int] = []
+
+        async def cancel_inflight(self, session_id: str) -> None:
+            self.cancel_calls.append(session_id)
+            if self._release_on_cancel:
+                self.release.set()
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.planned_seqs.append(ctx.frame.frame_seq)
+            if ctx.passive_frame:
+                self.in_flight.set()
+                await self.release.wait()
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(999, 999)),
+                    latency_ms=5.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    for release_on_cancel, active_trigger in ((False, "active"), (True, "")):
+        planner = _SlowPassivePlanner(release_on_cancel=release_on_cancel)
+        server, task, port = await _start_gateway_server(
+            create_gateway_app(AppSettings(), planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+                welcome = await _ws_recv(ws)
+                sid = welcome["session_id"]
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "goal.set",
+                        "goal": "Wait then click",
+                        "revision": 1,
+                        "stream_frames": True,
+                    },
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+                # Passive frame 1 starts slow inference; passive frame 99 marks dirty_passive_frame.
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="passive"))
+                assert (await _ws_recv(ws))["frame_seq"] == 1
+                await asyncio.wait_for(planner.in_flight.wait(), timeout=2.0)
+
+                await _ws_send(ws, _frame_push_msg(rt, 99, trigger="passive"))
+                assert (await _ws_recv(ws))["frame_seq"] == 99
+
+                # Active (or default-trigger) frame 2 must cancel passive plan BEFORE sending frame.ack.
+                await _ws_send(ws, _frame_push_msg(rt, 2, trigger=active_trigger))
+                ack2 = await _ws_recv(ws)
+                assert ack2["type"] == "frame.ack"
+                assert ack2["frame_seq"] == 2
+                assert planner.cancel_calls == [sid]
+
+                # Zero late passive proposal or dirty follow-up (seq 1 / 99) may leak after frame.ack!
+                with pytest.raises(asyncio.TimeoutError):
+                    await _ws_recv(ws, timeout=0.08)
+
+                # Subsequent turn.request receives matching frame_seq=2 proposal with zero mismatch.
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                prop2 = await _ws_recv(ws)
+                assert prop2["type"] == "action.proposal"
+                assert prop2["frame_seq"] == 2
+                assert prop2["action"]["x"] == 500
+                assert planner.planned_seqs == [1, 2]
+        finally:
+            server.should_exit = True
+            await task
+
+
+def test_gateway_audio_ws_allows_single_char_steering_and_emits_suppressed_final() -> None:
+    cfg = AppSettings()
+    asr = MockASRBackend(["左", "右", "啊", "嗯"])
+    app = create_gateway_app(cfg, asr=asr)
+    t = np.arange(int(16000 * 0.35), dtype=np.float32) / 16000.0
+    speech = (
+        np.clip(0.2 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0, -32768, 32767)
+        .astype(np.int16)
+        .tobytes()
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/ws/audio") as ws:
+        ws.send_json({"type": "state", "active": True})
+        results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for _ in range(4):
+            ws.send_bytes(speech)
+            barge = ws.receive_json()
+            ws.send_json({"type": "flush"})
+            final = ws.receive_json()
+            results.append((barge, final))
+
+    # 1) Single-character directional steering ("左", "右") passes through intact.
+    for idx, expected in ((0, "左"), (1, "右")):
+        barge, final = results[idx]
+        assert barge["type"] == "barge_in"
+        assert final["type"] == "transcript.final"
+        assert final["text"] == expected
+        assert final["is_stop"] is False
+        assert final["suppressed"] is False
+        assert final["utterance_id"] == barge["utterance_id"]
+
+    # 2) Filler noise ("啊", "嗯") MUST emit terminal transcript.final(text="", suppressed=True).
+    for idx in (2, 3):
+        barge, final = results[idx]
+        assert barge["type"] == "barge_in"
+        assert final["type"] == "transcript.final"
+        assert final["text"] == ""
+        assert final["is_stop"] is False
+        assert final["suppressed"] is True
+        assert final["utterance_id"] == barge["utterance_id"]

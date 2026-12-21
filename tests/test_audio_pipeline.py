@@ -44,6 +44,13 @@ def test_stop_phrase_and_single_char_suppression() -> None:
     assert is_stop_phrase("STOP")
     assert not should_suppress_transcript("停", active=True)
     assert should_suppress_transcript("啊", active=True)
+    assert should_suppress_transcript("嗯！", active=True)
+    assert should_suppress_transcript("hmm...", active=True)
+    assert not should_suppress_transcript("啊", active=False)
+    # Meaningful single-character steering directions/commands must NOT be suppressed.
+    for short_cmd in ("左", "右", "上", "下", "好", "是"):
+        assert not should_suppress_transcript(short_cmd, active=True)
+    assert should_suppress_transcript("。。。", active=True)
     assert not should_suppress_transcript("打开浏览器", active=True)
 
 
