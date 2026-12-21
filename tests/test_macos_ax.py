@@ -6,6 +6,7 @@ import asyncio
 import base64
 import ctypes
 import importlib.util
+import inspect
 import json
 import pathlib
 import sys
@@ -40,6 +41,7 @@ from mysky.providers import (
 from mysky.providers.openai_compat import AX_TREE_SYSTEM_ADDENDUM, SYSTEM_PROMPT
 from mysky.runtime import (
     AttrResult,
+    DesktopRuntime,
     LocalDesktopRuntime,
     VirtualDesktopRuntime,
     doctor_checks,
@@ -599,7 +601,7 @@ def test_same_pid_cross_window_binding_and_desktop_6_field_protection() -> None:
         assert kwargs["pid"] == 500
         assert kwargs["expected_window_id"] == 1001
         assert kwargs["expected_window_title"] == "Normal"
-        assert kwargs["max_depth"] == 14
+        assert kwargs["max_depth"] == 20
         return '[e1] button "OK" @(500,500) [450,480,550,520]'
 
     with (
@@ -1193,8 +1195,15 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
         monkeypatch.delenv(key, raising=False)
     default_ax = AxTreeSettings.from_env()
     assert default_ax == AxTreeSettings(
-        enabled=True, max_nodes=120, max_depth=14, timeout_ms=80, max_chars=3200
+        enabled=True, max_nodes=120, max_depth=20, timeout_ms=80, max_chars=3200
     )
+    for runtime_cls in (DesktopRuntime, LocalDesktopRuntime, VirtualDesktopRuntime):
+        assert inspect.signature(runtime_cls.capture_ax_tree).parameters["max_depth"].default == 20
+
+    monkeypatch.setenv("MYSKY_AX_TREE_MAX_DEPTH", "32")
+    assert AxTreeSettings.from_env().max_depth == 32
+    monkeypatch.setenv("MYSKY_AX_TREE_MAX_DEPTH", "64")
+    assert AxTreeSettings.from_env().max_depth == 32
 
     monkeypatch.setenv("MYSKY_AX_TREE_ENABLED", "false")
     monkeypatch.setenv("MYSKY_AX_TREE_MAX_NODES", "60")
@@ -1702,8 +1711,8 @@ def test_chrome_app_suffix_and_overlay_joined_title_binding_and_fail_closed() ->
     assert 'button "Submit Probe" @(500,430) [400,400,600,460]' in multi_tree
 
 
-def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
-    # Chrome AXWebArea typically sits beneath 9-11 nested AXGroup containers.
+def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
+    # Chrome shell places AXWebArea at depth 8; heavy SPA DOM controls sit at depths 18-20.
     web_controls = [
         _FakeNode(role="AXButton", title="Run Probe", frame=(100.0, 200.0, 160.0, 40.0)),
         _FakeNode(
@@ -1716,17 +1725,24 @@ def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
             role="AXGroup",
             frame=(0.0, 0.0, 1000.0, 1000.0),
             children=[
-                _FakeNode(role="AXLink", title="Nested Depth 14", frame=(600.0, 200.0, 160.0, 40.0))
+                _FakeNode(role="AXLink", title="Nested Depth 20", frame=(600.0, 200.0, 160.0, 40.0))
             ],
         ),
     ]
+    # AXWindow (0) -> 7 chrome AXGroups (1..7) -> AXWebArea (8) -> 10 SPA AXGroups (9..18)
+    # -> controls at depth 19 + nested AXGroup (19) -> AXLink at depth 20.
+    inner: _FakeNode = _FakeNode(
+        role="AXGroup", frame=(0.0, 80.0, 1000.0, 920.0), children=web_controls
+    )
+    for _ in range(9):
+        inner = _FakeNode(role="AXGroup", frame=(0.0, 80.0, 1000.0, 920.0), children=[inner])
     web_area = _FakeNode(
         role="AXWebArea",
         frame=(0.0, 80.0, 1000.0, 920.0),
-        children=web_controls,
+        children=[inner],
     )
     cur = web_area
-    for _ in range(11):
+    for _ in range(7):
         cur = _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0), children=[cur])
     chrome_win = _FakeNode(
         role="AXWindow",
@@ -1736,7 +1752,7 @@ def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
         children=[cur],
     )
 
-    # Zero-config default max_depth=14 reaches depth 12 AXWebArea + depth 13/14 DOM controls.
+    # Zero-config default max_depth=20 reaches depth 19/20 SPA DOM controls cleanly.
     prov_default = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
     tree_default = extract_ax_tree_from_provider(
         prov_default,
@@ -1748,10 +1764,10 @@ def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
     assert prov_default.live_handles == {}
     assert 'button "Run Probe" @(180,220) [100,200,260,240]' in tree_default
     assert 'text_field "Query" @(420,220) [300,200,540,240]' in tree_default
-    assert 'link "Nested Depth 14" @(680,220) [600,200,760,240]' in tree_default
+    assert 'link "Nested Depth 20" @(680,220) [600,200,760,240]' in tree_default
     assert "MustNeverReadValue" not in tree_default
 
-    # Legacy max_depth=8 truncated the entire AXWebArea subtree.
+    # Legacy max_depth=14 truncated the deep SPA subtree.
     prov_shallow = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
     assert (
         extract_ax_tree_from_provider(
@@ -1760,17 +1776,17 @@ def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
             screen_bounds=(0, 0, 1000, 1000),
             expected_window_id=26299,
             expected_window_title="MySky Probe",
-            max_depth=8,
+            max_depth=14,
         )
         == ""
     )
     assert prov_shallow.live_handles == {}
 
-    # Chains strictly deeper than default max_depth=14 remain capped cleanly.
+    # Chains strictly deeper than default max_depth=20 (leaf at depth 21) remain capped cleanly.
     too_deep: _FakeNode = _FakeNode(
-        role="AXButton", title="Depth16Leaf", frame=(100.0, 100.0, 80.0, 30.0)
+        role="AXButton", title="Depth21Leaf", frame=(100.0, 100.0, 80.0, 30.0)
     )
-    for _ in range(15):
+    for _ in range(20):
         too_deep = _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep])
     deep_win = _FakeNode(
         role="AXWindow", title="TooDeep", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep]
@@ -1783,6 +1799,253 @@ def test_default_max_depth_14_extracts_deep_chrome_webarea_dom() -> None:
         == ""
     )
     assert prov_cap.live_handles == {}
+
+
+def test_labeled_link_button_suppresses_decorative_text_preserving_nested_controls() -> None:
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. Labeled AXLink & AXButton with compound/redundant child AXStaticText + AXImage noise.
+    dup_text_direct = _FakeNode(
+        role="AXStaticText", value_text="看跨晚", frame=(110.0, 110.0, 100.0, 20.0)
+    )
+    dup_text_nested = _FakeNode(
+        role="AXStaticText", value_text="2026跨年盛典", frame=(110.0, 130.0, 120.0, 20.0)
+    )
+    dup_image = _FakeNode(role="AXImage", description="封面图片", frame=(100.0, 100.0, 180.0, 80.0))
+    labeled_link = _FakeNode(
+        role="AXLink",
+        title="看跨晚 图片 看跨晚",
+        frame=(100.0, 100.0, 200.0, 80.0),
+        children=[
+            dup_image,
+            dup_text_direct,
+            _FakeNode(
+                role="AXGroup",
+                frame=(100.0, 100.0, 200.0, 80.0),
+                children=[dup_text_nested],
+            ),
+        ],
+    )
+    btn_dup_text_1 = _FakeNode(
+        role="AXStaticText", value_text="Submit", frame=(110.0, 210.0, 80.0, 20.0)
+    )
+    btn_dup_text_2 = _FakeNode(
+        role="AXStaticText", value_text="Now", frame=(190.0, 210.0, 50.0, 20.0)
+    )
+    labeled_btn = _FakeNode(
+        role="AXButton",
+        title="Submit Order",
+        frame=(100.0, 200.0, 200.0, 40.0),
+        children=[btn_dup_text_1, btn_dup_text_2],
+    )
+
+    # 2. Unlabeled AXLink & AXButton still hoist immediate child AXStaticText (and suppress duplicate).
+    unlabeled_hoist_link = _FakeNode(
+        role="AXLink",
+        title="",
+        frame=(100.0, 260.0, 200.0, 40.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText", value_text="Hoisted Link", frame=(120.0, 270.0, 120.0, 20.0)
+            ),
+            _FakeNode(
+                role="AXStaticText", value_text="Extra Subtitle", frame=(120.0, 285.0, 120.0, 12.0)
+            ),
+        ],
+    )
+    unlabeled_hoist_btn = _FakeNode(
+        role="AXButton",
+        title="",
+        frame=(100.0, 320.0, 200.0, 40.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText", value_text="Hoisted Button", frame=(120.0, 330.0, 120.0, 20.0)
+            ),
+        ],
+    )
+    # 3. Unlabeled AXLink whose text is nested in AXGroup (not hoisted) keeps inner text visible.
+    unlabeled_deep_link = _FakeNode(
+        role="AXLink",
+        title="",
+        frame=(100.0, 380.0, 200.0, 40.0),
+        children=[
+            _FakeNode(
+                role="AXGroup",
+                frame=(100.0, 380.0, 200.0, 40.0),
+                children=[
+                    _FakeNode(
+                        role="AXStaticText",
+                        value_text="Deep Fallback Text",
+                        frame=(120.0, 390.0, 150.0, 20.0),
+                    )
+                ],
+            )
+        ],
+    )
+
+    # 4. Labeled AXLink containing nested interactive controls, editable text input, and secure fields.
+    nested_btn_labeled = _FakeNode(
+        role="AXButton",
+        title="Watch Later",
+        frame=(520.0, 110.0, 100.0, 30.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText", value_text="Watch Later", frame=(530.0, 115.0, 80.0, 20.0)
+            )
+        ],
+    )
+    nested_btn_hoist = _FakeNode(
+        role="AXButton",
+        title="",
+        frame=(640.0, 110.0, 100.0, 30.0),
+        children=[
+            _FakeNode(role="AXStaticText", value_text="Share", frame=(650.0, 115.0, 80.0, 20.0))
+        ],
+    )
+    nested_text_field = _FakeNode(
+        role="AXTextField",
+        placeholder="Quick reply",
+        value_text="SecretNestedDraft",
+        frame=(520.0, 160.0, 220.0, 36.0),
+    )
+    nested_secure_field = _FakeNode(
+        role="AXSecureTextField",
+        title="CardPIN",
+        value_text="998877",
+        frame=(520.0, 210.0, 220.0, 36.0),
+    )
+    nested_subrole_err_input = _FakeNode(
+        role="AXTextField",
+        subrole_error=True,
+        title="SubroleErrLeak",
+        value_text="MustNotRead",
+        frame=(520.0, 260.0, 220.0, 36.0),
+    )
+    card_link_with_nested = _FakeNode(
+        role="AXLink",
+        title="Interactive Card",
+        frame=(500.0, 100.0, 300.0, 220.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText",
+                value_text="Redundant Card Copy",
+                frame=(520.0, 300.0, 180.0, 16.0),
+            ),
+            _FakeNode(
+                role="AXGroup",
+                frame=(500.0, 100.0, 300.0, 220.0),
+                children=[
+                    nested_btn_labeled,
+                    nested_btn_hoist,
+                    nested_text_field,
+                    nested_secure_field,
+                    nested_subrole_err_input,
+                ],
+            ),
+        ],
+    )
+    trailing_btn = _FakeNode(role="AXButton", title="Footer CTA", frame=(100.0, 800.0, 160.0, 40.0))
+
+    win = _FakeNode(
+        role="AXWindow",
+        title="Video Feed",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[
+            labeled_link,
+            labeled_btn,
+            unlabeled_hoist_link,
+            unlabeled_hoist_btn,
+            unlabeled_deep_link,
+            card_link_with_nested,
+            trailing_btn,
+        ],
+    )
+    # Tight max_nodes=13 would drop trailing_btn if redundant text/image nodes consumed budget.
+    prov = _FakeAXProvider(root_win=win)
+    tree = extract_ax_tree_from_provider(
+        prov,
+        pid=750,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="Video Feed",
+        max_nodes=13,
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov.live_handles == {}
+    assert 'link "看跨晚 图片 看跨晚"' in tree
+    assert 'button "Submit Order"' in tree
+    assert 'link "Hoisted Link"' in tree
+    assert 'button "Hoisted Button"' in tree
+    assert 'text "Deep Fallback Text"' in tree
+    assert 'link "Interactive Card"' in tree
+    assert 'button "Watch Later"' in tree
+    assert 'button "Share"' in tree
+    assert 'text_field "Quick reply"' in tree
+    assert 'button "Footer CTA"' in tree
+    assert tree.count("secure_field ") == 2
+
+    for suppressed in (
+        'text "看跨晚"',
+        'text "2026跨年盛典"',
+        'image "封面图片"',
+        'text "Submit"',
+        'text "Now"',
+        'text "Hoisted Link"',
+        'text "Extra Subtitle"',
+        'text "Hoisted Button"',
+        'text "Redundant Card Copy"',
+        'text "Watch Later"',
+        'text "Share"',
+        "SecretNestedDraft",
+        "CardPIN",
+        "998877",
+        "SubroleErrLeak",
+        "MustNotRead",
+    ):
+        assert suppressed not in tree
+
+    # Skipped decorative nodes never even triggered AXValue/AXTitle reads; inputs never read AXValue.
+    for skipped_node in (dup_text_direct, dup_text_nested, dup_image, btn_dup_text_1):
+        reads = {attr for nid, attr in prov.attr_reads if nid == id(skipped_node)}
+        assert reads.isdisjoint({"AXValue", "AXTitle", "AXDescription"})
+    assert {attr for nid, attr in prov.attr_reads if nid == id(nested_text_field)}.isdisjoint(
+        {"AXValue", "AXChildren", "AXVisibleChildren"}
+    )
+    for sec_node in (nested_secure_field, nested_subrole_err_input):
+        reads = {attr for nid, attr in prov.attr_reads if nid == id(sec_node)}
+        assert reads.isdisjoint({"AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue"})
+
+    # 5. Protected overlay/dialog nested inside a labeled AXLink STILL aborts the entire tree!
+    protected_nested_link = _FakeNode(
+        role="AXLink",
+        title="Open Account",
+        frame=(100.0, 100.0, 200.0, 60.0),
+        children=[
+            _FakeNode(
+                role="AXDialog",
+                title="Confirm",
+                description="1Password Unlock",
+                frame=(150.0, 150.0, 300.0, 160.0),
+            )
+        ],
+    )
+    prot_win = _FakeNode(
+        role="AXWindow",
+        title="Video Feed",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[protected_nested_link],
+    )
+    prov_prot = _FakeAXProvider(root_win=prot_win)
+    assert (
+        extract_ax_tree_from_provider(
+            prov_prot,
+            pid=751,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_title="Video Feed",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+    assert prov_prot.live_handles == {}
 
 
 def test_ctypes_provider_text_area_cfnull_and_not_implemented_vs_ipc_fail_closed() -> None:

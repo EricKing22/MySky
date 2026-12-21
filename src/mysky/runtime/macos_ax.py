@@ -144,6 +144,10 @@ _SEMANTIC_TEXT_ROLE_MAP: dict[str, str] = {
     "AXImage": "image",
 }
 
+# Controls whose emitted non-empty label already summarizes descendant decorative text/images.
+_LABELED_CONTROL_ROLES: frozenset[str] = frozenset({"AXLink", "AXButton"})
+_REDUNDANT_DECORATIVE_ROLES: frozenset[str] = frozenset({"AXStaticText", "AXImage"})
+
 
 class _ProtectedWindowAbort(Exception):
     """Internal signal to abort AX extraction immediately on protected or unreadable containers."""
@@ -410,7 +414,7 @@ class _AXTreeCollector:
         expected_window_id: int | None = None,
         expected_window_title: str = "",
         max_nodes: int = 120,
-        max_depth: int = 14,
+        max_depth: int = 20,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
@@ -689,6 +693,7 @@ class _AXTreeCollector:
         indent_level: int,
         parent_label_cf: str = "",
         parent_box: NormalizedBox | None = None,
+        inside_labeled_control: bool = False,
     ) -> None:
         if depth > self._max_depth or self._budget_exhausted():
             if depth <= self._max_depth and self._budget_exhausted():
@@ -733,6 +738,10 @@ class _AXTreeCollector:
             if self._is_timed_out():
                 self._truncated = True
                 return
+
+        # 3b. Suppress redundant decorative text/image descendants inside an already-labeled control.
+        if inside_labeled_control and ax_role in _REDUNDANT_DECORATIVE_ROLES:
+            return
 
         # 3. Coarse screen-bounds pruning for containers with explicit off-screen geometry.
         raw_rect = self._provider.frame(node)
@@ -814,6 +823,15 @@ class _AXTreeCollector:
                 return
 
             next_indent = indent_level + (1 if (emitted_here or ax_role in _LANDMARK_ROLES) else 0)
+            if emitted_here and ax_role in _LABELED_CONTROL_ROLES:
+                next_inside_labeled = bool(label)
+            elif (
+                ax_role in _WINDOW_CONTAINER_ROLES
+                or subrole_res.value in _WINDOW_CONTAINER_SUBROLES
+            ):
+                next_inside_labeled = False
+            else:
+                next_inside_labeled = inside_labeled_control
             for child in child_nodes:
                 if self._budget_exhausted():
                     self._truncated = True
@@ -824,6 +842,7 @@ class _AXTreeCollector:
                     indent_level=next_indent,
                     parent_label_cf=next_parent_label_cf,
                     parent_box=next_parent_box,
+                    inside_labeled_control=next_inside_labeled,
                 )
         finally:
             for child in child_nodes:
@@ -877,7 +896,7 @@ def extract_ax_tree_from_provider(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 14,
+    max_depth: int = 20,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,
@@ -1326,7 +1345,7 @@ def extract_macos_ax_tree(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 14,
+    max_depth: int = 20,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,

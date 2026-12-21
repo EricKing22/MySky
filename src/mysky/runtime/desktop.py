@@ -989,7 +989,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 14,
+        max_depth: int = 20,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
