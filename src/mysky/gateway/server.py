@@ -69,6 +69,7 @@ _ORIGINAL_GOAL_HEAD_CHARS = 240
 _MAX_NATIVE_AUDIO_BYTES = 480_000  # 15s @ 16kHz mono PCM16
 _MIN_AUDIO_SAMPLE_RATE = 8000
 _MAX_AUDIO_SAMPLE_RATE = 48000
+_AUDIO_FIRST_FRAME_WAIT_S = 1.5
 _VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"})
 
 
@@ -95,6 +96,7 @@ class SessionState:
     audio_utterance_id: str = ""
     audio_chunk_errors: int = 0
     last_stream_frame_mono: float = 0.0
+    first_frame_event: asyncio.Event = field(default_factory=asyncio.Event)
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -259,6 +261,7 @@ def _reset_session(
     session.duplex_mode = duplex_mode
     session.latest_frame = None
     session.latest_stream_frame = None
+    session.first_frame_event.clear()
     session.history.clear()
     session.streaming_enabled = False
     session.barge_in_paused = False
@@ -695,9 +698,9 @@ async def _handle_frame_push(
         )
         return
     digest = str(msg.get("digest") or "")
+    if await _reject_if_stale(ws, session, msg, ignored_type="turn.ignored"):
+        return
     if trigger == "stream":
-        if await _reject_if_stale(ws, session, msg, ignored_type="turn.ignored"):
-            return
         now_mono = time.monotonic()
         min_interval_s = 1.0 / max(0.5, float(state.settings.gateway.max_fps))
         if (
@@ -739,6 +742,8 @@ async def _handle_frame_push(
                     frame.frame_seq,
                     type(exc).__name__,
                 )
+        if frame.jpeg_bytes:
+            session.first_frame_event.set()
         await _send_ws_json(
             ws,
             session,
@@ -762,6 +767,8 @@ async def _handle_frame_push(
         digest=digest,
         window_title=str(msg.get("window_title") or ""),
     )
+    if session.latest_frame.jpeg_bytes:
+        session.first_frame_event.set()
     await _send_ws_json(
         ws,
         session,
@@ -1216,6 +1223,32 @@ def _apply_native_transcript(
     )
 
 
+async def _wait_for_first_video_frame(
+    session: SessionState, *, plan_seq: int, revision: int
+) -> FrameRecord | None:
+    """Wait briefly (off the WS reader loop) for the first valid video frame to arrive."""
+    deadline = asyncio.get_running_loop().time() + max(0.0, _AUDIO_FIRST_FRAME_WAIT_S)
+    while True:
+        if session.plan_seq != plan_seq or session.revision != revision:
+            return None
+        frame = _select_valid_video_frame(session)
+        if frame is not None:
+            return frame
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            return None
+        if session.first_frame_event.is_set():
+            session.first_frame_event.clear()
+        try:
+            await asyncio.wait_for(session.first_frame_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return (
+                _select_valid_video_frame(session)
+                if session.plan_seq == plan_seq and session.revision == revision
+                else None
+            )
+
+
 async def _run_audio_commit_task(
     ws: WebSocket,
     session: SessionState,
@@ -1223,7 +1256,8 @@ async def _run_audio_commit_task(
     *,
     stream_fn: Any,
     plan_seq: int,
-    ctx: TurnContext,
+    revision: int,
+    frame: FrameRecord | None,
     pcm16: bytes,
     sample_rate_hz: int,
     utterance_id: str,
@@ -1231,8 +1265,44 @@ async def _run_audio_commit_task(
     auto_plan: bool,
 ) -> None:
     current_task = asyncio.current_task()
-    req_rev = ctx.revision
+    req_rev = revision
     try:
+        if frame is None:
+            frame = await _wait_for_first_video_frame(session, plan_seq=plan_seq, revision=req_rev)
+            if session.plan_seq != plan_seq or session.revision != req_rev:
+                return
+            if frame is None:
+                async with session.ws_send_lock:
+                    if session.plan_seq != plan_seq or session.revision != req_rev:
+                        return
+                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                        await ws.send_json(
+                            _build_native_transcript_final(
+                                text="",
+                                suppressed=False,
+                                is_stop=False,
+                                utterance_id=utterance_id,
+                                revision=req_rev,
+                                applied_steer=False,
+                                error="no_valid_video_frame",
+                            )
+                        )
+                return
+
+        ctx = TurnContext(
+            session_id=session.session_id,
+            revision=req_rev,
+            step=session.step,
+            goal=session.goal,
+            frame=frame,
+            history=tuple(session.history[-8:]),
+            utterance_id=utterance_id,
+            audio_pcm16=pcm16,
+            platform_os=session.platform_os,
+            duplex_mode=session.duplex_mode,
+            steering_text=session.pending_steering,
+            passive_frame=False,
+        )
         try:
             raw_out = await stream_fn(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
         except Exception as exc:
@@ -1346,39 +1416,10 @@ async def _handle_audio_commit(
             ),
         )
         return
-    frame = _select_valid_video_frame(session)
-    if frame is None:
-        await _send_ws_json(
-            ws,
-            session,
-            _build_native_transcript_final(
-                text="",
-                suppressed=False,
-                is_stop=False,
-                utterance_id=utterance_id,
-                revision=session.revision,
-                applied_steer=False,
-                error="no_valid_video_frame",
-            ),
-        )
-        return
     await _cancel_active_plan(session, state.planner)
+    frame = _select_valid_video_frame(session)
     session.plan_seq += 1
     plan_seq = session.plan_seq
-    ctx = TurnContext(
-        session_id=session.session_id,
-        revision=session.revision,
-        step=session.step,
-        goal=session.goal,
-        frame=frame,
-        history=tuple(session.history[-8:]),
-        utterance_id=utterance_id,
-        audio_pcm16=raw_pcm,
-        platform_os=session.platform_os,
-        duplex_mode=session.duplex_mode,
-        steering_text=session.pending_steering,
-        passive_frame=False,
-    )
     session.active_plan_is_passive = False
     session.active_plan_task = asyncio.create_task(
         _run_audio_commit_task(
@@ -1387,7 +1428,8 @@ async def _handle_audio_commit(
             state,
             stream_fn=stream_fn,
             plan_seq=plan_seq,
-            ctx=ctx,
+            revision=session.revision,
+            frame=frame,
             pcm16=raw_pcm,
             sample_rate_hz=sample_rate,
             utterance_id=utterance_id,

@@ -7834,3 +7834,886 @@ async def test_unmocked_controller_gateway_native_av_video_pump_stop_steer_and_d
     assert p4.plan_calls == 1
     assert r4.buttons[0].clicked_count == 0
     assert any(t.get("text") == "改为点击搜索" and t.get("applied_steer") is False for t in tr4)
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_concurrent_ws_reader_during_blocked_capture_and_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P1-1: persistent WS reader delivers transcript.final(error/is_stop) <0.2s during 0.6s capture_now."""
+    import mysky.gateway.server as gateway_server
+    from mysky.config import DuplexSettings
+
+    before_tasks = set(asyncio.all_tasks())
+
+    # 1) Unmocked MySkyController + real create_gateway_app:
+    #    capture_now blocks for 0.6s; submit_native_audio hits gateway grace timeout (0.06s)
+    #    and delivers transcript.final(error="no_valid_video_frame") <0.2s BEFORE capture_now ends.
+    monkeypatch.setattr(gateway_server, "_AUDIO_FIRST_FRAME_WAIT_S", 0.06)
+
+    class _NoFrameAudioPlanner(VisionPlanner):
+        model_name = "r2-no-frame-mock"
+
+        def __init__(self) -> None:
+            self.stream_audio_calls = 0
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        def supports_native_audio_stream(self) -> bool:
+            return True
+
+        async def stream_audio_turn(
+            self, ctx: TurnContext, *, pcm16: bytes, sample_rate_hz: int = 16000
+        ) -> tuple[str, PlannerResult | None]:
+            self.stream_audio_calls += 1
+            assert len(ctx.frame.jpeg_bytes) > 0
+            return "unexpected", None
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.DONE, reason="done"),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    loop = asyncio.get_running_loop()
+    capture_entered_1 = asyncio.Event()
+    capture_done_mono_1: list[float] = []
+
+    class _BlockingCaptureRt(VirtualDesktopRuntime):
+        def __init__(self, entered_ev: asyncio.Event, done_ts: list[float]) -> None:
+            super().__init__()
+            self._entered_ev = entered_ev
+            self._done_ts = done_ts
+            self._blocked_once = False
+
+        def capture_frame(self, frame_seq: int, *, max_width: int = 1280, quality: int = 80) -> Any:
+            if not self._blocked_once:
+                self._blocked_once = True
+                loop.call_soon_threadsafe(self._entered_ev.set)
+                time.sleep(0.6)
+                self._done_ts.append(time.monotonic())
+            return super().capture_frame(frame_seq, max_width=max_width, quality=quality)
+
+    planner1 = _NoFrameAudioPlanner()
+    cfg1 = AppSettings(
+        gateway=GatewaySettings(host="127.0.0.1", port=0, max_fps=15.0),
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(
+            persistent_session=True, native_audio_input=True, video_stream_fps=0.0
+        ),
+        safety=SafetySettings(mode="autonomous", max_steps=4),
+    )
+    srv1, srv1_task, port1 = await _run_with_server(
+        create_gateway_app(cfg1, planner=planner1, asr=None)
+    )
+    events_1: list[tuple[float, dict[str, Any]]] = []
+    err_seen_1 = asyncio.Event()
+
+    async def _on_tr_1(msg: dict[str, Any]) -> None:
+        events_1.append((time.monotonic(), msg))
+        if msg.get("error") == "no_valid_video_frame":
+            err_seen_1.set()
+
+    try:
+        rt1 = _BlockingCaptureRt(capture_entered_1, capture_done_mono_1)
+        ctrl1 = MySkyController(rt1, cfg1, on_transcript=_on_tr_1)
+        ctrl1._BARGE_IN_AUTO_RESUME_S = 0.12
+        run_task_1 = asyncio.create_task(
+            ctrl1.run_goal(
+                "Blocked capture error", gateway_url=f"ws://127.0.0.1:{port1}/ws/session"
+            )
+        )
+        await asyncio.wait_for(capture_entered_1.wait(), timeout=2.0)
+        t_submit = time.monotonic()
+        ok = await ctrl1.submit_native_audio(
+            b"\x10\x20" * 1600, sample_rate=16000, utterance_id="utt-cap-err"
+        )
+        assert ok is True
+        await asyncio.wait_for(err_seen_1.wait(), timeout=0.2)
+        err_mono = events_1[0][0]
+        assert (err_mono - t_submit) < 0.2
+        assert not capture_done_mono_1, "error transcript must arrive before capture ends"
+
+        summary1 = await asyncio.wait_for(run_task_1, timeout=3.0)
+        assert capture_done_mono_1 and err_mono < capture_done_mono_1[0]
+        assert summary1.completed is False
+        assert "no_valid_video_frame" in summary1.reason
+        assert planner1.stream_audio_calls == 0
+        assert rt1.buttons[0].clicked_count == 0
+    finally:
+        srv1.should_exit = True
+        await srv1_task
+
+    # 2) Blocked 0.6s capture_now while gateway pushes BOTH transcript.final(error="no_valid_video_frame")
+    #    and transcript.final(is_stop=True) (+ partial): callbacks MUST arrive <0.2s before capture ends
+    #    and is_stop=True cancels the run with zero clicks.
+    capture_entered_2 = asyncio.Event()
+    capture_done_mono_2: list[float] = []
+    sent_push_mono: list[float] = []
+    err_seen_2 = asyncio.Event()
+    stop_seen_2 = asyncio.Event()
+    events_2: list[tuple[float, dict[str, Any]]] = []
+
+    async def _push_during_capture_gw(ws: Any) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "r2-ws-reader-sess",
+                    "duplex_streaming": True,
+                    "live_steering": True,
+                    "native_audio_stream": True,
+                    "video_stream_fps": 0.0,
+                }
+            )
+        )
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "r2-ws-reader-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+                await asyncio.wait_for(capture_entered_2.wait(), timeout=2.0)
+                sent_push_mono.append(time.monotonic())
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "transcript.partial",
+                            "text": "停",
+                            "utterance_id": "utt-cap-stop",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "transcript.final",
+                            "text": "",
+                            "suppressed": False,
+                            "is_stop": False,
+                            "native_audio": True,
+                            "applied_steer": False,
+                            "error": "no_valid_video_frame",
+                            "utterance_id": "utt-cap-err2",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "transcript.final",
+                            "text": "停止",
+                            "suppressed": False,
+                            "is_stop": True,
+                            "native_audio": True,
+                            "applied_steer": False,
+                            "utterance_id": "utt-cap-stop",
+                        }
+                    )
+                )
+            elif msg.get("type") == "goal.cancel":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.cancelled",
+                            "session_id": "r2-ws-reader-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+
+    async def _on_tr_2(msg: dict[str, Any]) -> None:
+        events_2.append((time.monotonic(), msg))
+        if msg.get("type") == "transcript.final" and msg.get("error") == "no_valid_video_frame":
+            err_seen_2.set()
+        if msg.get("type") == "transcript.final" and msg.get("is_stop") is True:
+            stop_seen_2.set()
+
+    rt2 = _BlockingCaptureRt(capture_entered_2, capture_done_mono_2)
+    ctrl2 = MySkyController(rt2, cfg1, on_transcript=_on_tr_2)
+    async with websockets.serve(_push_during_capture_gw, "127.0.0.1", 0) as ws_srv:
+        port2 = ws_srv.sockets[0].getsockname()[1]
+        run_task_2 = asyncio.create_task(
+            ctrl2.run_goal("Stop during capture", gateway_url=f"ws://127.0.0.1:{port2}/ws/session")
+        )
+        await asyncio.wait_for(asyncio.gather(err_seen_2.wait(), stop_seen_2.wait()), timeout=1.5)
+        assert not capture_done_mono_2, "Both error and is_stop must arrive before capture_now ends"
+        t0 = sent_push_mono[0]
+        err_t = next(t for t, m in events_2 if m.get("error") == "no_valid_video_frame")
+        stop_t = next(t for t, m in events_2 if m.get("is_stop") is True)
+        assert (err_t - t0) < 0.2
+        assert (stop_t - t0) < 0.2
+        assert any(
+            m.get("type") == "transcript.partial" and m.get("text") == "停" for _, m in events_2
+        )
+
+        summary2 = await asyncio.wait_for(run_task_2, timeout=3.0)
+        assert capture_done_mono_2 and stop_t < capture_done_mono_2[0]
+        assert summary2.completed is False
+        assert summary2.reason == "cancelled"
+        assert rt2.buttons[0].clicked_count == 0
+
+    # 3) Abrupt WS disconnect propagates cleanly via ws_inbox sentinel with zero hang / task leak.
+    async def _drop_after_ack_gw(ws: Any) -> None:
+        await ws.send(json.dumps({"type": "welcome", "session_id": "drop-sess"}))
+        raw = await ws.recv()
+        msg = json.loads(raw)
+        await ws.send(
+            json.dumps({"type": "goal.ack", "session_id": "drop-sess", "revision": msg["revision"]})
+        )
+        await ws.close(code=1011, reason="abrupt_drop")
+
+    ctrl3 = MySkyController(VirtualDesktopRuntime(), cfg1)
+    async with websockets.serve(_drop_after_ack_gw, "127.0.0.1", 0) as drop_srv:
+        port3 = drop_srv.sockets[0].getsockname()[1]
+        with pytest.raises(websockets.exceptions.ConnectionClosed):
+            await asyncio.wait_for(
+                ctrl3.run_goal("Drop test", gateway_url=f"ws://127.0.0.1:{port3}/ws/session"),
+                timeout=2.0,
+            )
+
+    assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_astra_first_frame_barge_in_default_grace_and_protected_guard() -> None:
+    """Astra P1: default 1.5s grace succeeds on steer/stop/draft during 350ms capture; protected stays blocked."""
+    import mysky.gateway.server as gateway_server
+    from mysky.config import DuplexSettings
+    from mysky.protocol import FrameRecord
+
+    assert gateway_server._AUDIO_FIRST_FRAME_WAIT_S == 1.5
+    before_tasks = set(asyncio.all_tasks())
+    loop = asyncio.get_running_loop()
+
+    class _FirstFrameAudioPlanner(VisionPlanner):
+        model_name = "astra-first-frame-mock"
+
+        def __init__(self, *, scenario: str) -> None:
+            self.scenario = scenario
+            self.pushed_stream_frames: list[FrameRecord] = []
+            self.stream_audio_calls: list[tuple[TurnContext, bytes]] = []
+            self.plan_calls = 0
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        def supports_native_audio_stream(self) -> bool:
+            return True
+
+        async def push_video_frame(self, session_id: str, frame: FrameRecord) -> None:
+            self.pushed_stream_frames.append(frame)
+
+        async def stream_audio_turn(
+            self, ctx: TurnContext, *, pcm16: bytes, sample_rate_hz: int = 16000
+        ) -> tuple[str, PlannerResult | None]:
+            assert len(ctx.frame.jpeg_bytes) > 0
+            self.stream_audio_calls.append((ctx, pcm16))
+            if self.scenario == "stop":
+                return "停止", None
+            if self.scenario == "draft":
+                return "请确认首帧草稿", None
+            return "改为点击搜索", None
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.plan_calls += 1
+            if "搜索" in ctx.goal or "搜索" in ctx.steering_text:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.DONE, reason="steered-first-frame-done"),
+                    latency_ms=2.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(
+                    kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                ),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    class _SlowFirstCaptureRt(VirtualDesktopRuntime):
+        def __init__(self, entered_ev: asyncio.Event, *, window_title: str = "MySky Demo") -> None:
+            super().__init__(window_title=window_title)
+            self._entered_ev = entered_ev
+            self._delayed_once = False
+
+        def capture_frame(self, frame_seq: int, *, max_width: int = 1280, quality: int = 80) -> Any:
+            if not self._delayed_once:
+                self._delayed_once = True
+                loop.call_soon_threadsafe(self._entered_ev.set)
+                time.sleep(0.35)
+            return super().capture_frame(frame_seq, max_width=max_width, quality=quality)
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(host="127.0.0.1", port=0, max_fps=15.0),
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(
+            persistent_session=True, native_audio_input=True, video_stream_fps=0.0
+        ),
+        safety=SafetySettings(mode="autonomous", max_steps=6),
+    )
+
+    async def _run_scenario(
+        scenario: str,
+    ) -> tuple[Any, _FirstFrameAudioPlanner, VirtualDesktopRuntime, list[dict[str, Any]]]:
+        planner = _FirstFrameAudioPlanner(scenario=scenario)
+        srv, srv_task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=planner, asr=None)
+        )
+        entered = asyncio.Event()
+        win_title = "1Password — Vault" if scenario == "protected" else "MySky Demo"
+        rt = _SlowFirstCaptureRt(entered, window_title=win_title)
+        transcripts: list[dict[str, Any]] = []
+        tr_seen = asyncio.Event()
+
+        def _on_tr(msg: dict[str, Any]) -> None:
+            transcripts.append(msg)
+            if msg.get("type") == "transcript.final":
+                tr_seen.set()
+
+        ctrl = MySkyController(rt, cfg, on_transcript=_on_tr)
+        if scenario == "draft":
+            ctrl._BARGE_IN_AUTO_RESUME_S = 0.2
+        elif scenario == "protected":
+            ctrl._BARGE_IN_AUTO_RESUME_S = 1.8
+
+        try:
+            task = asyncio.create_task(
+                ctrl.run_goal(
+                    "Click CONFIRM button", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            ok = await ctrl.submit_native_audio(
+                b"\x10\x20" * 3200,
+                sample_rate=16000,
+                utterance_id=f"u-first-{scenario}",
+                auto_steer=(scenario != "draft"),
+            )
+            assert ok is True
+            if scenario == "draft":
+                await asyncio.wait_for(tr_seen.wait(), timeout=2.0)
+                await asyncio.sleep(0.3)
+                assert not task.done()
+                assert rt.buttons[0].clicked_count == 0
+                assert planner.plan_calls == 0
+                ctrl.cancel()
+            elif scenario == "protected":
+                await asyncio.wait_for(tr_seen.wait(), timeout=3.0)
+            summary = await asyncio.wait_for(task, timeout=4.0)
+            return summary, planner, rt, transcripts
+        finally:
+            srv.should_exit = True
+            await srv_task
+
+    # 1) Voice steer during 350ms first capture succeeds under default 1.5s grace with 0 old clicks.
+    s_steer, p_steer, r_steer, tr_steer = await _run_scenario("steer")
+    assert s_steer.completed is True
+    assert s_steer.reason == "steered-first-frame-done"
+    assert len(p_steer.pushed_stream_frames) == 1
+    assert len(p_steer.pushed_stream_frames[0].jpeg_bytes) > 0
+    assert len(p_steer.stream_audio_calls) == 1
+    assert r_steer.buttons[0].clicked_count == 0
+    assert not any(t.get("error") == "no_valid_video_frame" for t in tr_steer)
+    assert any(t.get("applied_steer") is True and t.get("text") == "改为点击搜索" for t in tr_steer)
+
+    # 2) Voice stop during 350ms first capture succeeds under default 1.5s grace with 0 clicks.
+    s_stop, p_stop, r_stop, tr_stop = await _run_scenario("stop")
+    assert s_stop.completed is False
+    assert s_stop.reason == "cancelled"
+    assert len(p_stop.pushed_stream_frames) == 1
+    assert len(p_stop.stream_audio_calls) == 1
+    assert p_stop.plan_calls == 0
+    assert r_stop.buttons[0].clicked_count == 0
+    assert not any(t.get("error") == "no_valid_video_frame" for t in tr_stop)
+    assert any(t.get("is_stop") is True for t in tr_stop)
+
+    # 3) Voice draft during 350ms first capture succeeds under default 1.5s grace and holds pause.
+    s_draft, p_draft, r_draft, tr_draft = await _run_scenario("draft")
+    assert s_draft.completed is False
+    assert len(p_draft.pushed_stream_frames) == 1
+    assert len(p_draft.stream_audio_calls) == 1
+    assert p_draft.plan_calls == 0
+    assert r_draft.buttons[0].clicked_count == 0
+    assert not any(t.get("error") == "no_valid_video_frame" for t in tr_draft)
+    assert any(
+        t.get("text") == "请确认首帧草稿" and t.get("applied_steer") is False for t in tr_draft
+    )
+
+    # 4) Protected window during 350ms first capture uploads ZERO frames and never calls audio model.
+    s_prot, p_prot, r_prot, tr_prot = await _run_scenario("protected")
+    assert s_prot.completed is False
+    assert "no_valid_video_frame" in s_prot.reason
+    assert len(p_prot.pushed_stream_frames) == 0
+    assert len(p_prot.stream_audio_calls) == 0
+    assert p_prot.plan_calls == 0
+    assert r_prot.buttons[0].clicked_count == 0
+    assert any(t.get("error") == "no_valid_video_frame" for t in tr_prot)
+
+    # 5) Barge-in BEFORE Step 1 capture_now even begins: _handle_barge_in_pause silently captures
+    #    and pushes one safe trigger="stream" context frame so early audio.commit succeeds!
+    p_pre = _FirstFrameAudioPlanner(scenario="steer")
+    srv_pre, srv_pre_task, port_pre = await _run_with_server(
+        create_gateway_app(cfg, planner=p_pre, asr=None)
+    )
+    caps_ready = asyncio.Event()
+    tr_pre: list[dict[str, Any]] = []
+    rt_pre = VirtualDesktopRuntime()
+    ctrl_pre_box: list[MySkyController] = []
+
+    def _on_caps_pre(_caps: dict[str, Any]) -> None:
+        ctrl_pre_box[0].barge_in()
+        caps_ready.set()
+
+    ctrl_pre = MySkyController(
+        rt_pre,
+        cfg,
+        on_transcript=lambda m: tr_pre.append(m),
+        on_capabilities_change=_on_caps_pre,
+    )
+    ctrl_pre_box.append(ctrl_pre)
+    try:
+        task_pre = asyncio.create_task(
+            ctrl_pre.run_goal(
+                "Click CONFIRM button", gateway_url=f"ws://127.0.0.1:{port_pre}/ws/session"
+            )
+        )
+        await asyncio.wait_for(caps_ready.wait(), timeout=2.0)
+        assert (
+            await ctrl_pre.submit_native_audio(
+                b"\x10\x20" * 3200, sample_rate=16000, utterance_id="u-pre-cap"
+            )
+            is True
+        )
+        s_pre = await asyncio.wait_for(task_pre, timeout=4.0)
+    finally:
+        srv_pre.should_exit = True
+        await srv_pre_task
+
+    assert s_pre.completed is True
+    assert s_pre.reason == "steered-first-frame-done"
+    assert len(p_pre.pushed_stream_frames) == 1
+    assert len(p_pre.stream_audio_calls) == 1
+    assert rt_pre.buttons[0].clicked_count == 0
+    assert not any(t.get("error") == "no_valid_video_frame" for t in tr_pre)
+
+    assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
+    """Neon P1-1: reset barge-in ephemeral flags on suppressed resume, text steer, and resume()."""
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="autonomous", max_steps=8),
+    )
+    loop = asyncio.get_running_loop()
+
+    class _SlowCaptureOnceRt(VirtualDesktopRuntime):
+        def __init__(self, entered_ev: asyncio.Event, delay_s: float = 0.35) -> None:
+            super().__init__()
+            self._entered_ev = entered_ev
+            self._delay_s = delay_s
+            self._delayed = False
+
+        def capture_frame(self, frame_seq: int, *, max_width: int = 1280, quality: int = 80) -> Any:
+            if not self._delayed:
+                self._delayed = True
+                loop.call_soon_threadsafe(self._entered_ev.set)
+                time.sleep(self._delay_s)
+            return super().capture_frame(frame_seq, max_width=max_width, quality=quality)
+
+    # 1) suppressed=True during capture_now auto-resumes & clears barge_in_sent_to_gateway so a
+    #    second barge_in MUST send a second goal.barge_in.
+    barge_in_count_1 = 0
+    wait_entered_1 = asyncio.Event()
+    suppressed_seen_1 = asyncio.Event()
+
+    async def _suppressed_gw(ws: Any) -> None:
+        nonlocal barge_in_count_1
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "neon-supp-sess",
+                    "duplex_streaming": True,
+                    "live_steering": True,
+                    "native_audio_stream": True,
+                }
+            )
+        )
+        seq = 0
+        commits = 0
+        steered = False
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "neon-supp-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.barge_in":
+                barge_in_count_1 += 1
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.barge_in.ack",
+                            "session_id": "neon-supp-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "audio.commit":
+                commits += 1
+                if commits == 1:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "transcript.final",
+                                "text": "",
+                                "suppressed": True,
+                                "is_stop": False,
+                                "native_audio": True,
+                                "applied_steer": False,
+                                "utterance_id": msg.get("utterance_id", ""),
+                            }
+                        )
+                    )
+                else:
+                    steered = True
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "transcript.final",
+                                "text": "二次纠偏完成",
+                                "suppressed": False,
+                                "is_stop": False,
+                                "native_audio": True,
+                                "applied_steer": True,
+                                "utterance_id": msg.get("utterance_id", ""),
+                            }
+                        )
+                    )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                ack: dict[str, Any] = {"type": "frame.ack", "frame_seq": seq}
+                if msg.get("trigger") == "stream":
+                    ack["trigger"] = "stream"
+                await ws.send(json.dumps(ack))
+            elif mtype == "turn.request":
+                if not steered:
+                    wait_entered_1.set()
+                    act: dict[str, Any] = {"action": "wait", "duration_ms": 4000}
+                else:
+                    act = {"action": "done", "reason": "second_barge_in_sent"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "neon-supp-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"sp-{commits}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    cap_entered_1 = asyncio.Event()
+    rt1 = _SlowCaptureOnceRt(cap_entered_1)
+    ctrl1 = MySkyController(
+        rt1,
+        cfg,
+        on_transcript=lambda m: suppressed_seen_1.set() if m.get("suppressed") else None,
+    )
+    async with websockets.serve(_suppressed_gw, "127.0.0.1", 0) as srv1:
+        port1 = srv1.sockets[0].getsockname()[1]
+        task1 = asyncio.create_task(
+            ctrl1.run_goal("Suppressed reset", gateway_url=f"ws://127.0.0.1:{port1}/ws/session")
+        )
+        await asyncio.wait_for(cap_entered_1.wait(), timeout=2.0)
+        assert await ctrl1.submit_native_audio(b"\x01\x02" * 1600, utterance_id="u-noise") is True
+        await asyncio.wait_for(suppressed_seen_1.wait(), timeout=1.0)
+        await asyncio.wait_for(wait_entered_1.wait(), timeout=2.0)
+        assert await ctrl1.submit_native_audio(b"\x01\x02" * 1600, utterance_id="u-real") is True
+        summary1 = await asyncio.wait_for(task1, timeout=3.0)
+
+    assert barge_in_count_1 == 2
+    assert summary1.completed is True
+    assert summary1.reason == "second_barge_in_sent"
+
+    # 2 & 3) Draft or audio_error during capture_now bypassed via steer_goal() or resume_after_barge_in()
+    #        must clear native_draft_pending, native_audio_error, and barge_in_sent_to_gateway.
+    async def _run_bypass_case(*, first_kind: str, recovery: str) -> tuple[Any, int, int]:
+        cap_ev = asyncio.Event()
+        wait_ev = asyncio.Event()
+        tr_ev = asyncio.Event()
+        barge_ins = 0
+        resumes = 0
+
+        async def _gw(ws: Any) -> None:
+            nonlocal barge_ins, resumes
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "welcome",
+                        "session_id": f"neon-{first_kind}-{recovery}",
+                        "duplex_streaming": True,
+                        "live_steering": True,
+                        "native_audio_stream": True,
+                    }
+                )
+            )
+            seq = 0
+            resumed_once = False
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg["type"]
+                if mtype == "goal.set":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.ack",
+                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "revision": msg["revision"],
+                            }
+                        )
+                    )
+                elif mtype == "goal.barge_in":
+                    barge_ins += 1
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.barge_in.ack",
+                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "revision": msg["revision"],
+                            }
+                        )
+                    )
+                elif mtype == "goal.steer":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.steered",
+                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "revision": msg["revision"],
+                            }
+                        )
+                    )
+                elif mtype == "goal.resume":
+                    resumes += 1
+                    resumed_once = True
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.resumed",
+                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "revision": msg["revision"],
+                            }
+                        )
+                    )
+                elif mtype == "audio.commit":
+                    if first_kind == "draft":
+                        payload: dict[str, Any] = {
+                            "type": "transcript.final",
+                            "text": "草稿先放着",
+                            "suppressed": False,
+                            "is_stop": False,
+                            "native_audio": True,
+                            "applied_steer": False,
+                            "utterance_id": msg.get("utterance_id", ""),
+                        }
+                    else:
+                        payload = {
+                            "type": "transcript.final",
+                            "text": "",
+                            "suppressed": False,
+                            "is_stop": False,
+                            "native_audio": True,
+                            "applied_steer": False,
+                            "error": "audio_chunk_rejected",
+                            "utterance_id": msg.get("utterance_id", ""),
+                        }
+                    await ws.send(json.dumps(payload))
+                elif mtype == "frame.push":
+                    seq = msg["frame_seq"]
+                    ack: dict[str, Any] = {"type": "frame.ack", "frame_seq": seq}
+                    if msg.get("trigger") == "stream":
+                        ack["trigger"] = "stream"
+                    await ws.send(json.dumps(ack))
+                elif mtype == "turn.request":
+                    if not resumed_once:
+                        wait_ev.set()
+                        act: dict[str, Any] = {"action": "wait", "duration_ms": 4000}
+                    else:
+                        act = {"action": "done", "reason": f"clean_resume_{first_kind}_{recovery}"}
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "action.proposal",
+                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "revision": msg["revision"],
+                                "frame_seq": seq,
+                                "action_id": "bp-1",
+                                "action": act,
+                            }
+                        )
+                    )
+
+        rt = _SlowCaptureOnceRt(cap_ev)
+        ctrl = MySkyController(
+            rt,
+            cfg,
+            on_transcript=lambda m: tr_ev.set() if m.get("type") == "transcript.final" else None,
+        )
+        ctrl._BARGE_IN_AUTO_RESUME_S = 0.15
+        async with websockets.serve(_gw, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            task = asyncio.create_task(
+                ctrl.run_goal("Bypass reset", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(cap_ev.wait(), timeout=2.0)
+            assert (
+                await ctrl.submit_native_audio(
+                    b"\x01\x02" * 1600,
+                    utterance_id=f"u-{first_kind}",
+                    auto_steer=(first_kind != "draft"),
+                )
+                is True
+            )
+            await asyncio.wait_for(tr_ev.wait(), timeout=1.0)
+            if recovery == "steer":
+                assert ctrl.steer_goal("文字纠偏继续") is True
+            else:
+                assert ctrl.resume_after_barge_in() is True
+            await asyncio.wait_for(wait_ev.wait(), timeout=2.0)
+            # Trigger a second plain barge-in and let _BARGE_IN_AUTO_RESUME_S (0.15s) expire:
+            # must send goal.barge_in #2, auto-resume via goal.resume, and NEVER hang or fail.
+            assert ctrl.barge_in() is True
+            summary = await asyncio.wait_for(task, timeout=2.5)
+        return summary, barge_ins, resumes
+
+    s_draft_steer, bi_ds, res_ds = await _run_bypass_case(first_kind="draft", recovery="steer")
+    assert s_draft_steer.completed is True
+    assert s_draft_steer.reason == "clean_resume_draft_steer"
+    assert bi_ds == 2 and res_ds == 1
+
+    s_err_steer, bi_es, res_es = await _run_bypass_case(first_kind="error", recovery="steer")
+    assert s_err_steer.completed is True
+    assert s_err_steer.reason == "clean_resume_error_steer"
+    assert bi_es == 2 and res_es == 1
+
+    s_err_resume, bi_er, res_er = await _run_bypass_case(first_kind="error", recovery="resume")
+    assert s_err_resume.completed is True
+    assert s_err_resume.reason == "clean_resume_error_resume"
+    assert bi_er == 2 and res_er == 1
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_2_unmocked_oversized_audio_chunk_error_drain_on_resume_and_steer() -> None:
+    """Neon P1-2: 1.2 MB oversized PCM16 triggers audio_chunk_rejected; resume & steer stay clean."""
+    from mysky.config import DuplexSettings
+
+    before_tasks = set(asyncio.all_tasks())
+
+    class _RecoveryPlanner(VisionPlanner):
+        model_name = "neon-p1-2-mock"
+
+        def __init__(self) -> None:
+            self.wait_started = asyncio.Event()
+            self.plan_contexts: list[TurnContext] = []
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        def supports_native_audio_stream(self) -> bool:
+            return True
+
+        async def stream_audio_turn(
+            self, ctx: TurnContext, *, pcm16: bytes, sample_rate_hz: int = 16000
+        ) -> tuple[str, PlannerResult | None]:
+            raise AssertionError("Oversized damaged utterance must never reach stream_audio_turn")
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.plan_contexts.append(ctx)
+            if len(self.plan_contexts) == 1:
+                self.wait_started.set()
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.WAIT, duration_ms=4000, reason="wait"),
+                    latency_ms=2.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.DONE, reason="recovered_after_chunk_reject"),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(host="127.0.0.1", port=0, max_fps=15.0),
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(
+            persistent_session=True, native_audio_input=True, video_stream_fps=0.0
+        ),
+        safety=SafetySettings(mode="autonomous", max_steps=6),
+    )
+    oversized_pcm = b"\x01\x02" * 600_000  # 1.2 MB > 480 KB gateway limit
+
+    for mode in ("resume", "steer"):
+        planner = _RecoveryPlanner()
+        srv, srv_task, port = await _run_with_server(
+            create_gateway_app(cfg, planner=planner, asr=None)
+        )
+        rejected_seen = asyncio.Event()
+        transcripts: list[dict[str, Any]] = []
+
+        def _on_tr(
+            msg: dict[str, Any],
+            _seen: asyncio.Event = rejected_seen,
+            _buf: list[dict[str, Any]] = transcripts,
+        ) -> None:
+            _buf.append(msg)
+            if msg.get("error") == "audio_chunk_rejected":
+                _seen.set()
+
+        try:
+            rt = VirtualDesktopRuntime()
+            ctrl = MySkyController(rt, cfg, on_transcript=_on_tr)
+            run_task = asyncio.create_task(
+                ctrl.run_goal("Oversized recovery", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(planner.wait_started.wait(), timeout=2.0)
+            ok = await ctrl.submit_native_audio(
+                oversized_pcm, sample_rate=16000, utterance_id=f"u-big-{mode}"
+            )
+            assert ok is True
+            await asyncio.wait_for(rejected_seen.wait(), timeout=3.0)
+            if mode == "resume":
+                assert ctrl.resume_after_barge_in() is True
+            else:
+                assert ctrl.steer_goal("改为直接完成") is True
+            summary = await asyncio.wait_for(run_task, timeout=4.0)
+            assert summary.completed is True
+            assert summary.reason == "recovered_after_chunk_reject"
+            assert any(t.get("error") == "audio_chunk_rejected" for t in transcripts)
+            if mode == "steer":
+                assert "改为直接完成" in planner.plan_contexts[-1].goal
+        finally:
+            srv.should_exit = True
+            await srv_task
+
+    assert asyncio.all_tasks() - before_tasks == set()

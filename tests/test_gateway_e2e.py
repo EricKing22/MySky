@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -1911,7 +1912,7 @@ async def test_gateway_ws_native_audio_passthrough_barge_in_suppress_stop_and_st
             await _ws_send(
                 ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-no-frame"}
             )
-            no_frame_final = await _ws_recv(ws)
+            no_frame_final = await _ws_recv(ws, timeout=3.5)
             assert no_frame_final == {
                 "type": "transcript.final",
                 "text": "",
@@ -2459,3 +2460,270 @@ async def test_gateway_ws_native_audio_passthrough_barge_in_suppress_stop_and_st
     finally:
         srv2.should_exit = True
         await task2
+
+
+@pytest.mark.asyncio
+async def test_gateway_audio_commit_first_frame_grace_wait_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P1-1: audio.commit waits non-blockingly for first frame arrival; times out cleanly if absent."""
+    import mysky.gateway.server as gateway_server
+    from mysky.protocol import ActionKind, DesktopAction, FrameRecord, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    assert gateway_server._AUDIO_FIRST_FRAME_WAIT_S == 1.5
+
+    class _GraceAudioPlanner(VisionPlanner):
+        model_name = "grace-audio-mock"
+
+        def __init__(self) -> None:
+            self.audio_calls: list[tuple[TurnContext, bytes, int]] = []
+            self.pushed_stream_seqs: list[int] = []
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        def supports_native_audio_stream(self) -> bool:
+            return True
+
+        async def push_video_frame(self, session_id: str, frame: FrameRecord) -> None:
+            self.pushed_stream_seqs.append(frame.frame_seq)
+
+        async def stream_audio_turn(
+            self, ctx: TurnContext, *, pcm16: bytes, sample_rate_hz: int = 16000
+        ) -> tuple[str, PlannerResult | None]:
+            assert len(ctx.frame.jpeg_bytes) > 0
+            self.audio_calls.append((ctx, pcm16, sample_rate_hz))
+            return f"收到第{ctx.frame.frame_seq}帧", None
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    pcm_bytes = b"\x05\x06" * 320
+    pcm_b64 = base64.b64encode(pcm_bytes).decode("ascii")
+    planner = _GraceAudioPlanner()
+    cfg = replace(AppSettings(), gateway=replace(AppSettings().gateway, max_fps=15.0))
+    server, srv_task, port = await _start_gateway_server(create_gateway_app(cfg, planner=planner))
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            welcome = await _ws_recv(ws)
+            assert welcome["native_audio_stream"] is True
+
+            # 1) audio.commit arrives BEFORE frame.push(seq=1); 150ms later frame.push(seq=1)
+            #    arrives -> succeeds without no_valid_video_frame!
+            await _ws_send(ws, {"type": "goal.set", "goal": "First frame grace", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-early-active",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-early-active"}
+            )
+            await asyncio.sleep(0.15)
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+
+            received_1 = [await _ws_recv(ws), await _ws_recv(ws)]
+            by_type_1 = {m["type"]: m for m in received_1}
+            assert "frame.ack" in by_type_1
+            assert by_type_1["frame.ack"]["frame_seq"] == 1
+            assert "transcript.final" in by_type_1
+            tr1 = by_type_1["transcript.final"]
+            assert "error" not in tr1
+            assert tr1["text"] == "收到第1帧"
+            assert tr1["applied_steer"] is True
+            assert tr1["utterance_id"] == "utt-early-active"
+            assert len(planner.audio_calls) == 1
+            assert planner.audio_calls[0][0].frame.frame_seq == 1
+            assert len(planner.audio_calls[0][0].frame.jpeg_bytes) > 0
+
+            # 2) New revision clears first_frame_event; delayed stream frame (150ms) also unlocks commit.
+            await _ws_send(ws, {"type": "goal.set", "goal": "Stream grace", "revision": 2})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 2,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-early-stream",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 2, "utterance_id": "utt-early-stream"}
+            )
+            await asyncio.sleep(0.15)
+            await _ws_send(ws, _frame_push_msg(rt, 2, trigger="stream"))
+
+            received_2 = [await _ws_recv(ws), await _ws_recv(ws)]
+            by_type_2 = {m["type"]: m for m in received_2}
+            assert by_type_2["frame.ack"]["trigger"] == "stream"
+            tr2 = by_type_2["transcript.final"]
+            assert "error" not in tr2
+            assert tr2["text"] == "收到第2帧"
+            assert tr2["applied_steer"] is True
+            assert len(planner.audio_calls) == 2
+            assert planner.audio_calls[1][0].frame.frame_seq == 2
+            assert planner.pushed_stream_seqs == [2]
+
+            # 3) No frame ever arrives -> WS loop stays non-blocking (ping/pong responds immediately),
+            #    then after grace timeout cleanly emits error="no_valid_video_frame" with 0 audio calls.
+            monkeypatch.setattr(gateway_server, "_AUDIO_FIRST_FRAME_WAIT_S", 0.25)
+            await _ws_send(ws, {"type": "goal.set", "goal": "No frame timeout", "revision": 3})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 3,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-never-frame",
+                },
+            )
+            t_commit = time.monotonic()
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 3, "utterance_id": "utt-never-frame"}
+            )
+            # Prove the WS reader loop is NOT blocked by awaiting first_frame_event.
+            await _ws_send(ws, {"type": "ping"})
+            pong = await _ws_recv(ws, timeout=0.15)
+            assert pong["type"] == "pong"
+
+            timeout_final = await _ws_recv(ws, timeout=1.5)
+            elapsed = time.monotonic() - t_commit
+            assert elapsed >= 0.2
+            assert timeout_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-never-frame",
+                "revision": 3,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "no_valid_video_frame",
+            }
+            assert len(planner.audio_calls) == 2
+
+            # 4) Revision reset / goal.cancel during grace wait exits silently without cross-talk.
+            await _ws_send(ws, {"type": "goal.set", "goal": "Cancel during wait", "revision": 4})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 4,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-cancel-wait",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 4, "utterance_id": "utt-cancel-wait"}
+            )
+            await _ws_send(ws, {"type": "goal.cancel", "revision": 5})
+            cancelled = await _ws_recv(ws)
+            assert cancelled["type"] == "goal.cancelled"
+            assert cancelled["revision"] == 5
+            with pytest.raises(asyncio.TimeoutError):
+                await _ws_recv(ws, timeout=0.35)
+            assert len(planner.audio_calls) == 2
+
+            # 5) Stale revision active/stream frame.push must be rejected as turn.ignored and MUST
+            #    NEVER wake the new revision's first_frame_event.
+            await _ws_send(ws, {"type": "goal.set", "goal": "Stale frame fence", "revision": 6})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 6,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-stale-frame-fence",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 6,
+                    "utterance_id": "utt-stale-frame-fence",
+                },
+            )
+            stale_active = _frame_push_msg(rt, 30, trigger="active")
+            stale_active["revision"] = 5
+            await _ws_send(ws, stale_active)
+            ign_active = await _ws_recv(ws)
+            assert ign_active == {
+                "type": "turn.ignored",
+                "reason": "stale_revision",
+                "revision": 5,
+                "current_revision": 6,
+            }
+
+            stale_stream = _frame_push_msg(rt, 31, trigger="stream")
+            stale_stream["revision"] = 5
+            await _ws_send(ws, stale_stream)
+            ign_stream = await _ws_recv(ws)
+            assert ign_stream == {
+                "type": "turn.ignored",
+                "reason": "stale_revision",
+                "revision": 5,
+                "current_revision": 6,
+            }
+
+            stale_timeout_final = await _ws_recv(ws, timeout=1.5)
+            assert stale_timeout_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-stale-frame-fence",
+                "revision": 6,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "no_valid_video_frame",
+            }
+            assert len(planner.audio_calls) == 2
+
+            # Matching revision active frame unlocks audio.commit cleanly.
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 6,
+                    "pcm16_b64": pcm_b64,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-valid-rev6",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 6, "utterance_id": "utt-valid-rev6"}
+            )
+            valid_active = _frame_push_msg(rt, 32, trigger="active")
+            valid_active["revision"] = 6
+            await _ws_send(ws, valid_active)
+            received_6 = [await _ws_recv(ws), await _ws_recv(ws)]
+            by_type_6 = {m["type"]: m for m in received_6}
+            assert by_type_6["frame.ack"]["frame_seq"] == 32
+            assert by_type_6["transcript.final"]["text"] == "收到第32帧"
+            assert by_type_6["transcript.final"]["applied_steer"] is True
+            assert len(planner.audio_calls) == 3
+            assert planner.audio_calls[-1][0].frame.frame_seq == 32
+    finally:
+        server.should_exit = True
+        await srv_task
