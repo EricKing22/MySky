@@ -1471,3 +1471,991 @@ def test_gateway_audio_ws_allows_single_char_steering_and_emits_suppressed_final
         assert final["is_stop"] is False
         assert final["suppressed"] is True
         assert final["utterance_id"] == barge["utterance_id"]
+
+
+def test_gateway_capabilities_advertise_native_av_and_action_format() -> None:
+    from mysky.protocol import ActionKind, DesktopAction
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _NativeAVPlanner(VisionPlanner):
+        model_name = "aura-native-av-mock"
+
+        def __init__(self, *, persistent: bool = True, native_audio: bool = True) -> None:
+            self._persistent = persistent
+            self._native_audio = native_audio
+
+        def supports_persistent_stream(self) -> bool:
+            return self._persistent
+
+        def supports_native_audio_stream(self) -> bool:
+            return self._native_audio
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.DONE),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    # 1) Non-duplex mock provider defaults to json, native_audio_stream=False, video_stream_fps=0.0.
+    mock_cfg = replace(
+        AppSettings(),
+        model=ModelSettings(provider="mock"),
+        duplex=DuplexSettings(action_format="skydive_17", video_stream_fps=2.0),
+    )
+    with TestClient(create_gateway_app(mock_cfg)) as client:
+        health = client.get("/healthz").json()
+        assert health["action_format"] == "json"
+        assert health["native_audio_stream"] is False
+        assert health["video_stream_fps"] == 0.0
+        assert health["asr_configured"] is False
+        assert health["external_asr_configured"] is False
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["action_format"] == "json"
+            assert welcome["native_audio_stream"] is False
+            assert welcome["video_stream_fps"] == 0.0
+            assert welcome["asr_configured"] is False
+            assert welcome["external_asr_configured"] is False
+
+    # 2) Duplex persistent planner with native audio advertises asr_configured=True and
+    #    external_asr_configured=False when no external ASR backend is configured.
+    duplex_cfg = replace(
+        AppSettings(),
+        model=ModelSettings(provider="duplex"),
+        duplex=DuplexSettings(
+            persistent_session=True,
+            action_format="skydive_17",
+            video_stream_fps=2.0,
+        ),
+    )
+    with TestClient(
+        create_gateway_app(duplex_cfg, planner=_NativeAVPlanner(persistent=True, native_audio=True))
+    ) as client:
+        health = client.get("/healthz").json()
+        assert health["action_format"] == "skydive_17"
+        assert health["native_audio_stream"] is True
+        assert health["video_stream_fps"] == 2.0
+        assert health["asr_configured"] is True
+        assert health["external_asr_configured"] is False
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["action_format"] == "skydive_17"
+            assert welcome["native_audio_stream"] is True
+            assert welcome["video_stream_fps"] == 2.0
+            assert welcome["asr_configured"] is True
+            assert welcome["external_asr_configured"] is False
+
+    # 3) External ASR sets external_asr_configured=True alongside asr_configured=True.
+    with TestClient(
+        create_gateway_app(
+            duplex_cfg,
+            planner=_NativeAVPlanner(persistent=True, native_audio=True),
+            asr=MockASRBackend(["ok"]),
+        )
+    ) as client:
+        health = client.get("/healthz").json()
+        assert health["asr_configured"] is True
+        assert health["external_asr_configured"] is True
+        with client.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["asr_configured"] is True
+            assert welcome["external_asr_configured"] is True
+
+    # 4) Persistent planner with default DuplexSettings tracks configured default format & FPS.
+    default_duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
+    expected_default_fmt = getattr(DuplexSettings(), "action_format", "json")
+    expected_default_fps = float(getattr(DuplexSettings(), "video_stream_fps", 1.5))
+    with TestClient(
+        create_gateway_app(
+            default_duplex_cfg,
+            planner=_NativeAVPlanner(persistent=True, native_audio=False),
+        )
+    ) as client:
+        health = client.get("/healthz").json()
+        assert health["action_format"] == expected_default_fmt
+        assert health["native_audio_stream"] is False
+        assert health["video_stream_fps"] == expected_default_fps
+        assert health["asr_configured"] is False
+        assert health["external_asr_configured"] is False
+
+    # 5) Ephemeral planner advertises video_stream_fps=0.0.
+    with TestClient(
+        create_gateway_app(
+            duplex_cfg, planner=_NativeAVPlanner(persistent=False, native_audio=False)
+        )
+    ) as client:
+        health = client.get("/healthz").json()
+        assert health["video_stream_fps"] == 0.0
+        with client.websocket_connect("/ws/session") as ws:
+            assert ws.receive_json()["video_stream_fps"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_frame_push_stream_rate_limit_and_no_plan_race() -> None:
+    from mysky.protocol import ActionKind, DesktopAction, FrameRecord, NormCoord
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+
+    class _VideoStreamPlanner(VisionPlanner):
+        model_name = "video-stream-mock"
+
+        def __init__(self) -> None:
+            self.pushed_frames: list[tuple[str, int]] = []
+            self.fail_next_push = False
+            self.block_plan = False
+            self.plan_in_flight = asyncio.Event()
+            self.release_plan = asyncio.Event()
+            self.cancel_calls: list[str] = []
+            self.contexts: list[TurnContext] = []
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        async def push_video_frame(self, session_id: str, frame: FrameRecord) -> None:
+            if self.fail_next_push:
+                self.fail_next_push = False
+                raise RuntimeError("transient video frame push failure")
+            self.pushed_frames.append((session_id, frame.frame_seq))
+
+        async def cancel_inflight(self, session_id: str) -> None:
+            self.cancel_calls.append(session_id)
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.contexts.append(ctx)
+            if self.block_plan:
+                self.block_plan = False
+                self.plan_in_flight.set()
+                await self.release_plan.wait()
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(400, 400)),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    planner = _VideoStreamPlanner()
+    cfg = replace(
+        AppSettings(),
+        gateway=replace(AppSettings().gateway, max_fps=1.0),
+    )
+    server, task, port = await _start_gateway_server(create_gateway_app(cfg, planner=planner))
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            welcome = await _ws_recv(ws)
+            sid = welcome["session_id"]
+
+            # 1) Invalid trigger values are rejected cleanly without disconnecting WS.
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="invalid_mode"))
+            err = await _ws_recv(ws)
+            assert err["type"] == "error"
+            assert "trigger" in err["detail"]
+
+            bad_msg = _frame_push_msg(rt, 1)
+            bad_msg["trigger"] = 123
+            await _ws_send(ws, bad_msg)
+            err_type = await _ws_recv(ws)
+            assert err_type["type"] == "error"
+
+            await _ws_send(
+                ws,
+                {"type": "goal.set", "goal": "Watch stream", "revision": 1, "stream_frames": True},
+            )
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+            # 2) Stale revision on trigger="stream" returns turn.ignored without pushing or throttling.
+            stale_stream = _frame_push_msg(rt, 9, trigger="stream")
+            stale_stream["revision"] = 99
+            await _ws_send(ws, stale_stream)
+            ignored_stream = await _ws_recv(ws)
+            assert ignored_stream["type"] == "turn.ignored"
+            assert ignored_stream["reason"] == "stale_revision"
+            assert planner.pushed_frames == []
+
+            # 3) First stream frame is accepted and forwarded to push_video_frame (without populating
+            #    latest_frame); immediate second stream frame exceeds max_fps=1.0 -> dropped=True.
+            valid_stream = _frame_push_msg(rt, 10, trigger="stream")
+            valid_stream["revision"] = 1
+            await _ws_send(ws, valid_stream)
+            ack10 = await _ws_recv(ws)
+            assert ack10["type"] == "frame.ack"
+            assert ack10["frame_seq"] == 10
+            assert ack10["trigger"] == "stream"
+            assert "dropped" not in ack10
+            assert planner.pushed_frames == [(sid, 10)]
+
+            # Stream-only frame MUST NOT satisfy turn.request (latest_frame stays None).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            no_active_frame_err = await _ws_recv(ws)
+            assert no_active_frame_err == {"type": "error", "detail": "No frame received yet"}
+
+            await _ws_send(ws, _frame_push_msg(rt, 11, trigger="stream"))
+            ack11 = await _ws_recv(ws)
+            assert ack11["type"] == "frame.ack"
+            assert ack11["frame_seq"] == 11
+            assert ack11["trigger"] == "stream"
+            assert ack11["dropped"] is True
+            assert planner.pushed_frames == [(sid, 10)]
+            assert len(planner.contexts) == 0  # stream trigger never starts a plan
+
+            # 4) While an active plan is blocked in-flight, a stream frame NEVER cancels it,
+            #    NEVER increments step, and NEVER triggers an extra action.proposal.
+            planner.block_plan = True
+            await _ws_send(ws, _frame_push_msg(rt, 12, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 1, "frame_seq": 12})
+            await asyncio.wait_for(planner.plan_in_flight.wait(), timeout=2.0)
+
+            await _ws_send(ws, _frame_push_msg(rt, 13, trigger="stream"))
+            ack13 = await _ws_recv(ws)
+            assert ack13["type"] == "frame.ack"
+            assert ack13["trigger"] == "stream"
+            assert planner.cancel_calls == []
+
+            planner.release_plan.set()
+            prop = await _ws_recv(ws)
+            assert prop["type"] == "action.proposal"
+            assert prop["frame_seq"] == 12
+            assert planner.contexts[-1].step == 1
+
+            # 5) A passive plan in-flight must also NOT be cancelled by trigger="stream".
+            planner.plan_in_flight.clear()
+            planner.release_plan.clear()
+            planner.block_plan = True
+            await _ws_send(ws, _frame_push_msg(rt, 14, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await asyncio.wait_for(planner.plan_in_flight.wait(), timeout=2.0)
+
+            await _ws_send(ws, _frame_push_msg(rt, 15, trigger="stream"))
+            assert (await _ws_recv(ws))["trigger"] == "stream"
+            assert planner.cancel_calls == []
+
+            planner.release_plan.set()
+            prop_p = await _ws_recv(ws)
+            assert prop_p["type"] == "action.proposal"
+            assert prop_p["frame_seq"] == 14
+    finally:
+        server.should_exit = True
+        await task
+
+    # 6) High-FPS server verifies stream frames NEVER overwrite session.latest_frame,
+    #    turn.request(frame_seq=...) enforces exact match against latest_frame, and transient
+    #    push_video_frame failure survives cleanly without dropping WS or active plans.
+    planner2 = _VideoStreamPlanner()
+    cfg_fast = replace(AppSettings(), gateway=replace(AppSettings().gateway, max_fps=15.0))
+    srv2, task2, port2 = await _start_gateway_server(create_gateway_app(cfg_fast, planner=planner2))
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port2}/ws/session") as ws:
+            welcome2 = await _ws_recv(ws)
+            sid2 = welcome2["session_id"]
+            await _ws_send(ws, {"type": "goal.set", "goal": "Fast stream", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+            planner2.block_plan = True
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 1, "frame_seq": 1})
+            await asyncio.wait_for(planner2.plan_in_flight.wait(), timeout=2.0)
+
+            await _ws_send(ws, _frame_push_msg(rt, 2, trigger="stream"))
+            ack2 = await _ws_recv(ws)
+            assert ack2["type"] == "frame.ack"
+            assert ack2["frame_seq"] == 2
+            assert ack2["trigger"] == "stream"
+            assert "dropped" not in ack2
+            assert planner2.pushed_frames == [(sid2, 2)]
+            assert planner2.cancel_calls == []
+
+            planner2.release_plan.set()
+            prop2 = await _ws_recv(ws)
+            assert prop2["type"] == "action.proposal"
+            assert prop2["frame_seq"] == 1
+            assert len(planner2.contexts) == 1
+
+            # Stream frame 2 MUST NOT overwrite latest_frame (still frame 1):
+            # mismatched frame_seq=2 fails explicitly; matching frame_seq=1 succeeds on frame 1.
+            await _ws_send(ws, {"type": "turn.request", "revision": 1, "frame_seq": 2})
+            mismatch_err = await _ws_recv(ws)
+            assert mismatch_err == {"type": "error", "detail": "frame_seq mismatch (2 != 1)"}
+
+            await _ws_send(ws, {"type": "turn.request", "revision": 1, "frame_seq": 1})
+            prop3 = await _ws_recv(ws)
+            assert prop3["type"] == "action.proposal"
+            assert prop3["frame_seq"] == 1
+            assert planner2.contexts[-1].step == 2
+
+            # Transient push_video_frame failure logs warning and still acks without breaking WS.
+            await asyncio.sleep(0.08)
+            planner2.fail_next_push = True
+            await _ws_send(ws, _frame_push_msg(rt, 3, trigger="stream"))
+            ack3 = await _ws_recv(ws)
+            assert ack3["type"] == "frame.ack"
+            assert ack3["frame_seq"] == 3
+            assert ack3["trigger"] == "stream"
+    finally:
+        srv2.should_exit = True
+        await task2
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_native_audio_passthrough_barge_in_suppress_stop_and_steer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from mysky.protocol import ActionKind, DesktopAction, FrameRecord, NormCoord
+    from mysky.providers import PlannerError, PlannerResult, TurnContext, VisionPlanner
+
+    class _NativeAudioPlanner(VisionPlanner):
+        model_name = "aura-native-audio-mock"
+
+        def __init__(self, *, enable_native_audio: bool = True) -> None:
+            self._enable_native_audio = enable_native_audio
+            self.block_plan = False
+            self.plan_in_flight = asyncio.Event()
+            self.release_plan = asyncio.Event()
+            self.block_audio = False
+            self.audio_in_flight = asyncio.Event()
+            self.release_audio = asyncio.Event()
+            self.cancel_calls: list[str] = []
+            self.plan_contexts: list[TurnContext] = []
+            self.audio_calls: list[tuple[TurnContext, bytes, int]] = []
+            self.audio_responses: list[Any] = []
+            self.pushed_frames: list[int] = []
+
+        def supports_persistent_stream(self) -> bool:
+            return True
+
+        def supports_native_audio_stream(self) -> bool:
+            return self._enable_native_audio
+
+        async def push_video_frame(self, session_id: str, frame: FrameRecord) -> None:
+            self.pushed_frames.append(frame.frame_seq)
+
+        async def cancel_inflight(self, session_id: str) -> None:
+            self.cancel_calls.append(session_id)
+
+        async def stream_audio_turn(
+            self,
+            ctx: TurnContext,
+            *,
+            pcm16: bytes,
+            sample_rate_hz: int = 16000,
+        ) -> tuple[str, PlannerResult | None]:
+            self.audio_calls.append((ctx, pcm16, sample_rate_hz))
+            if self.block_audio:
+                self.block_audio = False
+                self.audio_in_flight.set()
+                await self.release_audio.wait()
+            nxt = self.audio_responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self.plan_contexts.append(ctx)
+            if self.block_plan:
+                self.block_plan = False
+                self.plan_in_flight.set()
+                await self.release_plan.wait()
+            if ctx.passive_frame:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                    latency_ms=1.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(512, 512)),
+                latency_ms=2.0,
+                model=self.model_name,
+            )
+
+    pcm_chunk_a = b"\x01\x02" * 160  # 320 bytes
+    pcm_chunk_b = b"\x03\x04" * 160  # 320 bytes
+    b64_a = base64.b64encode(pcm_chunk_a).decode("ascii")
+    b64_b = base64.b64encode(pcm_chunk_b).decode("ascii")
+
+    planner = _NativeAudioPlanner(enable_native_audio=True)
+    cfg = replace(AppSettings(), gateway=replace(AppSettings().gateway, max_fps=15.0))
+    server, task, port = await _start_gateway_server(create_gateway_app(cfg, planner=planner))
+    rt = VirtualDesktopRuntime()
+    caplog.set_level(logging.INFO, logger="mysky.gateway.server")
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws/session") as ws:
+            welcome = await _ws_recv(ws)
+            sid = welcome["session_id"]
+            assert welcome["native_audio_stream"] is True
+
+            await _ws_send(
+                ws,
+                {
+                    "type": "goal.set",
+                    "goal": "Submit invoice",
+                    "revision": 1,
+                    "stream_frames": True,
+                },
+            )
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+
+            # 0) No valid video frame yet -> audio.commit NEVER constructs a dummy jpeg_bytes=b""
+            #    frame or invokes stream_audio_turn; returns suppressed=False + no_valid_video_frame.
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-no-frame",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-no-frame"}
+            )
+            no_frame_final = await _ws_recv(ws)
+            assert no_frame_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-no-frame",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "no_valid_video_frame",
+            }
+            assert len(planner.audio_calls) == 0
+
+            # Push active frame 1 for remaining scenarios.
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+            # 1) Stale revision rejection on audio.chunk & audio.commit -> audio.ignored.
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 99,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-stale",
+                },
+            )
+            stale_chunk = await _ws_recv(ws)
+            assert stale_chunk == {
+                "type": "audio.ignored",
+                "reason": "stale_revision",
+                "revision": 99,
+                "current_revision": 1,
+            }
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 99, "utterance_id": "utt-stale"}
+            )
+            stale_commit = await _ws_recv(ws)
+            assert stale_commit["type"] == "audio.ignored"
+            assert stale_commit["current_revision"] == 1
+
+            # 2) Strict validation on pcm16_b64 (invalid base64, odd bytes, >15s limit) increments
+            #    audio_chunk_errors so commit returns error="audio_chunk_rejected" (suppressed=False!).
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": "!!!not-b64!!!",
+                    "utterance_id": "utt-bad-chunks",
+                },
+            )
+            assert (await _ws_recv(ws))["type"] == "error"
+
+            odd_b64 = base64.b64encode(b"\x01\x02\x03").decode("ascii")
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": odd_b64,
+                    "utterance_id": "utt-bad-chunks",
+                },
+            )
+            assert (await _ws_recv(ws))["type"] == "error"
+
+            oversized_b64 = base64.b64encode(b"\x00\x00" * 240_001).decode("ascii")  # 480_002 B
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": oversized_b64,
+                    "utterance_id": "utt-bad-chunks",
+                },
+            )
+            assert (await _ws_recv(ws))["type"] == "error"
+
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-bad-chunks"}
+            )
+            rejected_final = await _ws_recv(ws)
+            assert rejected_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-bad-chunks",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "audio_chunk_rejected",
+            }
+            assert len(planner.audio_calls) == 0
+
+            # 2b) Partially damaged utterance (2 valid + 1 bad + 1 valid) rejects the ENTIRE
+            #     utterance on commit without forwarding truncated audio to stream_audio_turn.
+            for chunk_b64 in (b64_a, b64_b, "!!!corrupt-mid-chunk!!!", b64_a):
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "audio.chunk",
+                        "revision": 1,
+                        "pcm16_b64": chunk_b64,
+                        "sample_rate": 16000,
+                        "utterance_id": "utt-partial-bad",
+                    },
+                )
+            assert (await _ws_recv(ws))["type"] == "error"
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-partial-bad"}
+            )
+            partial_rejected = await _ws_recv(ws)
+            assert partial_rejected == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-partial-bad",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "audio_chunk_rejected",
+            }
+            assert len(planner.audio_calls) == 0
+
+            # 3) Clean empty buffer commit (after chunk errors cleared) emits suppressed=True.
+            await _ws_send(ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-empty"})
+            empty_final = await _ws_recv(ws)
+            assert empty_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": True,
+                "is_stop": False,
+                "utterance_id": "utt-empty",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+            }
+
+            # 4) Acoustic barge-in on first audio.chunk cancels in-flight plan; filler ("嗯")
+            #    suppresses cleanly, restores barge_in_paused=False, and keeps goal intact.
+            planner.block_plan = True
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            await asyncio.wait_for(planner.plan_in_flight.wait(), timeout=2.0)
+
+            planner.audio_responses.append(("嗯", None))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-filler",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 1,
+                    "utterance_id": "utt-filler",
+                    "platform_os": "Darwin",
+                },
+            )
+            filler_final = await _ws_recv(ws)
+            assert filler_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": True,
+                "is_stop": False,
+                "utterance_id": "utt-filler",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+            }
+            assert planner.cancel_calls == [sid]
+            assert planner.audio_calls[-1][0].platform_os == "Darwin"
+            assert planner.audio_calls[-1][1] == pcm_chunk_a
+
+            # After filler clears barge_in_paused, passive frame triggers normally.
+            await _ws_send(ws, _frame_push_msg(rt, 2, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            assert (await _ws_recv(ws))["type"] == "turn.silent"
+
+            # 5) Draft mode (auto_steer=False):
+            #    - pauses via barge_in first, verifies non-stop text does NOT mutate goal,
+            #      pending_steering, or barge_in_paused, and emits ZERO proposals/plans;
+            #    - stop phrase ("停止") STILL takes highest priority even with auto_steer=False!
+            await _ws_send(ws, {"type": "goal.barge_in", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.barge_in.ack"
+
+            planner.audio_responses.append(
+                (
+                    "Draft text not applied",
+                    PlannerResult(
+                        action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(99, 99)),
+                        latency_ms=1.0,
+                        model=planner.model_name,
+                    ),
+                )
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-draft",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 1,
+                    "utterance_id": "utt-draft",
+                    "auto_steer": False,
+                    "auto_plan": True,
+                },
+            )
+            draft_final = await _ws_recv(ws)
+            assert draft_final == {
+                "type": "transcript.final",
+                "text": "Draft text not applied",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-draft",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+            }
+            # Zero unsolicited proposal; barge_in_paused stays True (passive frame stays silent).
+            plan_count_draft = len(planner.plan_contexts)
+            await _ws_send(ws, _frame_push_msg(rt, 3, trigger="passive"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.plan_contexts) == plan_count_draft
+
+            # Stop phrase under auto_steer=False MUST still emit is_stop=True.
+            planner.audio_responses.append(("停止", None))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-stop-draft",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 1,
+                    "utterance_id": "utt-stop-draft",
+                    "auto_steer": False,
+                },
+            )
+            stop_final = await _ws_recv(ws)
+            assert stop_final == {
+                "type": "transcript.final",
+                "text": "停止",
+                "suppressed": False,
+                "is_stop": True,
+                "utterance_id": "utt-stop-draft",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+            }
+
+            # 6) Default auto_steer=True, auto_plan=False:
+            #    - concatenates multi-chunk PCM16
+            #    - merges into session.goal + writes pending_steering + logs sanitized steer_len
+            #    - emits ZERO unsolicited action.proposal and ZERO redundant followup plan!
+            secret_steer = "Click SECRET_TOKEN_42 instead"
+            planner.audio_responses.append(
+                (
+                    secret_steer,
+                    PlannerResult(
+                        action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(321, 654)),
+                        latency_ms=4.5,
+                        model=planner.model_name,
+                    ),
+                )
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-steer-default",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_b,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-steer-default",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-steer-default"}
+            )
+            steer_final = await _ws_recv(ws)
+            assert steer_final == {
+                "type": "transcript.final",
+                "text": secret_steer,
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-steer-default",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": True,
+            }
+            assert planner.audio_calls[-1][1] == pcm_chunk_a + pcm_chunk_b
+            assert planner.audio_calls[-1][2] == 16000
+
+            # No unsolicited proposal or followup plan was emitted!
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.plan_contexts) == plan_count_draft
+
+            audit_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert f"steer_len={len(secret_steer)}" in audit_logs
+            assert "SECRET_TOKEN_42" not in audit_logs
+
+            # Next explicit turn.request receives the merged goal + pending_steering (and NOT draft).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1, "frame_seq": 3})
+            prop_after = await _ws_recv(ws)
+            assert prop_after["type"] == "action.proposal"
+            assert prop_after["frame_seq"] == 3
+            assert planner.plan_contexts[-1].goal == f"Submit invoice | {secret_steer}"
+            assert planner.plan_contexts[-1].steering_text == secret_steer
+            assert "Draft text not applied" not in planner.plan_contexts[-1].goal
+
+            # 7) Explicit auto_plan=True emits action.proposal bound strictly to ctx.frame.frame_seq
+            #    (NEVER re-reading a newer active or stream frame that arrived mid-await!).
+            planner.block_audio = True
+            planner.audio_responses.append(
+                (
+                    "Confirm dialog now",
+                    PlannerResult(
+                        action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(222, 333)),
+                        latency_ms=3.0,
+                        model=planner.model_name,
+                    ),
+                )
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-autoplan",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 1,
+                    "utterance_id": "utt-autoplan",
+                    "auto_plan": True,
+                },
+            )
+            await asyncio.wait_for(planner.audio_in_flight.wait(), timeout=2.0)
+
+            # Both a newer active frame (8) and stream frame (9) arrive while audio turn is awaiting.
+            await _ws_send(ws, _frame_push_msg(rt, 8, trigger="active"))
+            assert (await _ws_recv(ws))["frame_seq"] == 8
+            await _ws_send(ws, _frame_push_msg(rt, 9, trigger="stream"))
+            assert (await _ws_recv(ws))["frame_seq"] == 9
+
+            planner.release_audio.set()
+            ap_final = await _ws_recv(ws)
+            assert ap_final["type"] == "transcript.final"
+            assert ap_final["applied_steer"] is True
+            ap_prop = await _ws_recv(ws)
+            assert ap_prop["type"] == "action.proposal"
+            # Model saw frame_seq=3 at commit time, so proposal MUST bind frame_seq=3 (NOT 8 or 9!).
+            assert ap_prop["frame_seq"] == 3
+            assert ap_prop["action"]["x"] == 222
+
+            # Even with auto_plan=True, None/NOOP result MUST NOT spawn a redundant followup plan.
+            plan_count_before_noop = len(planner.plan_contexts)
+            planner.audio_responses.append(("Wait a moment", None))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "sample_rate": 16000,
+                    "utterance_id": "utt-autoplan-none",
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.commit",
+                    "revision": 1,
+                    "utterance_id": "utt-autoplan-none",
+                    "auto_plan": True,
+                },
+            )
+            none_final = await _ws_recv(ws)
+            assert none_final["type"] == "transcript.final"
+            assert none_final["applied_steer"] is True
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            assert len(planner.plan_contexts) == plan_count_before_noop
+
+            # 8) PlannerError during stream_audio_turn returns sanitized transcript.final with
+            #    suppressed=False and non-empty error (never suppressed=True or fatal error frame).
+            planner.audio_responses.append(PlannerError("failed http://internal-omni.invalid/v1"))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "utterance_id": "utt-err",
+                },
+            )
+            await _ws_send(ws, {"type": "audio.commit", "revision": 1, "utterance_id": "utt-err"})
+            err_final = await _ws_recv(ws)
+            assert err_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": False,
+                "is_stop": False,
+                "utterance_id": "utt-err",
+                "revision": 1,
+                "native_audio": True,
+                "applied_steer": False,
+                "error": "native_audio_error:PlannerError",
+            }
+            assert "internal-omni.invalid" not in err_final["error"]
+
+            # 9) Stale plan_seq cancellation guard: goal.cancel during in-flight audio.commit
+            #    drops late transcript.final and never leaks or corrupts the new revision!
+            planner.audio_in_flight.clear()
+            planner.release_audio.clear()
+            planner.block_audio = True
+            planner.audio_responses.append(("Stale late steer", None))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 1,
+                    "pcm16_b64": b64_a,
+                    "utterance_id": "utt-stale-inflight",
+                },
+            )
+            await _ws_send(
+                ws,
+                {"type": "audio.commit", "revision": 1, "utterance_id": "utt-stale-inflight"},
+            )
+            await asyncio.wait_for(planner.audio_in_flight.wait(), timeout=2.0)
+
+            await _ws_send(ws, {"type": "goal.cancel", "revision": 2})
+            cancelled = await _ws_recv(ws)
+            assert cancelled["type"] == "goal.cancelled"
+            assert cancelled["revision"] == 2
+            planner.release_audio.set()
+            await _ws_send(ws, {"type": "ping"})
+            assert (await _ws_recv(ws))["type"] == "pong"
+            with pytest.raises(asyncio.TimeoutError):
+                await _ws_recv(ws, timeout=0.08)
+
+            # 10) Stream-only frame (latest_frame is None, latest_stream_frame present) satisfies
+            #     audio.commit without dummy jpeg_bytes=b"".
+            planner.audio_responses.clear()
+            await _ws_send(ws, {"type": "goal.set", "goal": "Stream audio", "revision": 3})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 21, trigger="stream"))
+            assert (await _ws_recv(ws))["trigger"] == "stream"
+            planner.audio_responses.append(("Open calendar", None))
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 3,
+                    "pcm16_b64": b64_a,
+                    "utterance_id": "utt-stream-frame",
+                },
+            )
+            await _ws_send(
+                ws, {"type": "audio.commit", "revision": 3, "utterance_id": "utt-stream-frame"}
+            )
+            sf_final = await _ws_recv(ws)
+            assert sf_final["type"] == "transcript.final"
+            assert sf_final["text"] == "Open calendar"
+            assert sf_final["applied_steer"] is True
+            assert planner.audio_calls[-1][0].frame.frame_seq == 21
+            assert len(planner.audio_calls[-1][0].frame.jpeg_bytes) > 0
+    finally:
+        server.should_exit = True
+        await task
+
+    # 11) Unsupported planner (supports_native_audio_stream=False) degrades cleanly to suppressed final.
+    unsupported_planner = _NativeAudioPlanner(enable_native_audio=False)
+    srv2, task2, port2 = await _start_gateway_server(
+        create_gateway_app(AppSettings(), planner=unsupported_planner)
+    )
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port2}/ws/session") as ws:
+            welcome2 = await _ws_recv(ws)
+            assert welcome2["native_audio_stream"] is False
+            await _ws_send(
+                ws,
+                {
+                    "type": "audio.chunk",
+                    "revision": 0,
+                    "pcm16_b64": b64_a,
+                    "utterance_id": "utt-nosup",
+                },
+            )
+            await _ws_send(ws, {"type": "audio.commit", "revision": 0, "utterance_id": "utt-nosup"})
+            nosup_final = await _ws_recv(ws)
+            assert nosup_final == {
+                "type": "transcript.final",
+                "text": "",
+                "suppressed": True,
+                "is_stop": False,
+                "utterance_id": "utt-nosup",
+                "revision": 0,
+                "native_audio": True,
+                "applied_steer": False,
+            }
+            assert len(unsupported_planner.audio_calls) == 0
+    finally:
+        srv2.should_exit = True
+        await task2
