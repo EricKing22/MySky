@@ -1038,6 +1038,7 @@ async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
 ) -> None:
     """Astra P1 + Neon P2: AppleScript fallback enforces bundle_id & fails closed when missing."""
     import asyncio
+    import contextlib
     import socket
 
     import uvicorn
@@ -1106,7 +1107,17 @@ async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
         uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
         srv = uvicorn.Server(uv_cfg)
         srv_task = asyncio.create_task(srv.serve())
+        start_deadline = asyncio.get_running_loop().time() + 5.0
         while not srv.started:
+            if srv_task.done():
+                exc = None if srv_task.cancelled() else srv_task.exception()
+                raise RuntimeError(f"uvicorn test server exited before starting: {exc!r}") from exc
+            if asyncio.get_running_loop().time() >= start_deadline:
+                srv.should_exit = True
+                srv_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await srv_task
+                raise RuntimeError("Timed out waiting for uvicorn test server to start")
             await asyncio.sleep(0.02)
         try:
             with (

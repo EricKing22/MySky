@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from typing import Protocol
@@ -51,14 +52,42 @@ FILLER_NOISE_PHRASES: frozenset[str] = frozenset(
         "hmm",
         "mm",
         "mhm",
+        "erm",
+        "er",
+        "ん",
+        "うん",
+        "うーん",
+        "えー",
+        "あー",
+        "응",
+        "음",
+        "으음",
+        "เอ็น",
+        "เอ่อ",
+        "อืม",
+        "อือ",
+        "อ่า",
+        "эм",
+        "мм",
+        "хм",
+        "إم",
+        "هم",
+        "हम्म",
     }
 )
-_PUNCT_RE = re.compile(r"[\s,.!?;:，。！？；：、\-]+")
+_STRIP_UNICODE_CATEGORIES: frozenset[str] = frozenset({"P", "S", "Z", "C"})
+_KEEP_SYMBOL_CHARS: frozenset[str] = frozenset("&@#+/%$¥€£")
+_REPEAT_CHAR_RE = re.compile(r"(.)\1+")
+_TRIPLE_REPEAT_CHAR_RE = re.compile(r"(.)\1{2,}")
 MIN_PARTIAL_INTERVAL_MS = 250
 
 
 def normalize_phrase(text: str) -> str:
-    return _PUNCT_RE.sub("", (text or "").strip().lower())
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFKC", text or "").lower()
+        if ch in _KEEP_SYMBOL_CHARS or unicodedata.category(ch)[0] not in _STRIP_UNICODE_CATEGORIES
+    )
 
 
 def is_stop_phrase(text: str) -> bool:
@@ -75,7 +104,13 @@ def should_suppress_transcript(text: str, *, active: bool) -> bool:
         return True
     if is_stop_phrase(norm):
         return False
-    return bool(active and norm in FILLER_NOISE_PHRASES)
+    if not active:
+        return False
+    return (
+        norm in FILLER_NOISE_PHRASES
+        or _REPEAT_CHAR_RE.sub(r"\1", norm) in FILLER_NOISE_PHRASES
+        or _TRIPLE_REPEAT_CHAR_RE.sub(r"\1\1", norm) in FILLER_NOISE_PHRASES
+    )
 
 
 class DenoiserHook(Protocol):

@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import websockets
 
-from ..audio.pipeline import is_stop_phrase
+from ..audio import is_stop_phrase, should_suppress_transcript
 from ..config import DuplexMode, DuplexSettings
 from ..protocol import (
     ActionKind,
@@ -1167,12 +1167,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
             return (
                 f"Previous output failed Skydive-17 validation ({exc}). "
                 "Output ONLY valid Skydive-17 command line(s) with integer coordinates in "
-                "[0, 1000] (always `move X,Y` before `click`/`drag`), zero JSON and zero prose."
+                "[0, 1000] (always `move X,Y` before `click`/`drag`), zero JSON and zero prose. "
+                "If the goal is already completed on the current screen, output ONLY `stop`."
             )
         return (
             f"Previous output failed schema validation ({exc}). "
             "Respond with ONLY one valid mysky.v1 JSON action object using integer "
-            "coordinates in [0, 1000]."
+            "coordinates in [0, 1000]. "
+            'If the goal is already completed on the current screen, output {"action": "done"}.'
         )
 
     async def _execute_audio_stream_ws_turn(
@@ -1328,6 +1330,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if not transcript:
             return "", None
         if is_stop_phrase(transcript):
+            return transcript, None
+        if should_suppress_transcript(transcript, active=bool(ctx.goal)):
             return transcript, None
         if ctx.utterance_id:
             self.utterance_cache.put(ctx.session_id, ctx.revision, ctx.utterance_id, transcript)
