@@ -750,6 +750,39 @@ class UiControlHub:
         self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=250)
         self._trace_lock = threading.Lock()
         self._trace_seq: int = 0
+        self._latest_trace_run_id: int = 0
+        self._latest_trace_path = self._store.state_dir / "latest_trace.jsonl"
+
+    @property
+    def latest_trace_path(self) -> pathlib.Path:
+        return self._latest_trace_path
+
+    def _persist_trace_locked(self, entry: dict[str, Any]) -> None:
+        kind = entry.get("kind")
+        run_id = int(entry.get("run_id") or 0)
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with contextlib.suppress(OSError):
+            if kind == "run.start":
+                self._latest_trace_run_id = run_id
+                self._latest_trace_path.parent.mkdir(parents=True, exist_ok=True)
+                self._latest_trace_path.unlink(missing_ok=True)
+                fd = os.open(
+                    self._latest_trace_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                    0o600,
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+            elif run_id and run_id == self._latest_trace_run_id:
+                fd = os.open(
+                    self._latest_trace_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
 
     def traces_list(self) -> list[dict[str, Any]]:
         with self._trace_lock:
@@ -764,6 +797,7 @@ class UiControlHub:
                 **event,
             }
             self._traces.append(entry)
+            self._persist_trace_locked(entry)
             return entry
 
     def record_trace_sync(
@@ -790,6 +824,9 @@ class UiControlHub:
     async def clear_traces(self) -> None:
         with self._trace_lock:
             self._traces.clear()
+            self._latest_trace_run_id = 0
+            with contextlib.suppress(OSError):
+                self._latest_trace_path.unlink(missing_ok=True)
         await self.broadcast({"type": "trace.cleared"})
 
     @property

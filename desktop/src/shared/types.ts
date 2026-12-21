@@ -159,6 +159,7 @@ export interface HudMenuState {
 
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
+  copyText?: (text: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;

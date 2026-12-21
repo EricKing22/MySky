@@ -8,7 +8,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const electron = require("electron");
 
-const { app, BrowserWindow, Menu, ipcMain, screen } = electron;
+const { app, BrowserWindow, Menu, clipboard, ipcMain, screen } = electron;
 const dialog = electron.dialog;
 const globalShortcut = electron.globalShortcut;
 const session = electron.session;
@@ -595,6 +595,17 @@ function registerIpcEndpoints() {
       runtime: shell.runtimeKind,
       platform: process.platform,
     };
+  });
+
+  ipcMain.handle("shell:copy-text", (event, rawText) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      return false;
+    }
+    clipboard.writeText(String(rawText ?? ""));
+    return true;
   });
 
   ipcMain.on("hud:set-layout", (event, layout) => {

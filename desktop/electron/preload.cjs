@@ -10,6 +10,7 @@ function bindChannel(channel, listener) {
 
 contextBridge.exposeInMainWorld("myskyDesktop", {
   getConfig: () => ipcRenderer.invoke("shell:get-config"),
+  copyText: (text) => ipcRenderer.invoke("shell:copy-text", String(text ?? "")),
   setHudLayout: (layout) => ipcRenderer.sendSync("hud:set-layout", layout),
   moveHudBy: (dx, dy) => ipcRenderer.send("hud:move-by", { dx, dy }),
   showHudMenu: (state) => ipcRenderer.send("hud:show-menu", state),

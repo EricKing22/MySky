@@ -270,10 +270,20 @@ export function TraceApp() {
   }, []);
 
   const handleCopyAll = useCallback(async () => {
+    const payload = JSON.stringify(events, null, 2);
     try {
-      await navigator.clipboard.writeText(JSON.stringify(events, null, 2));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      let ok = false;
+      if (window.myskyDesktop?.copyText) {
+        ok = await window.myskyDesktop.copyText(payload);
+      }
+      if (!ok && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(payload);
+        ok = true;
+      }
+      if (ok) {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      }
     } catch {
       // ignore
     }

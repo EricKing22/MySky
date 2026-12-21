@@ -2091,3 +2091,50 @@ async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
         finally:
             ui_server.should_exit = True
             await ui_task
+
+
+@pytest.mark.asyncio
+async def test_ui_latest_trace_persisted_and_replaced_per_run(tmp_path: pathlib.Path) -> None:
+    gw_app = create_gateway_app(AppSettings(), planner=ScriptedPlanner())
+    gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_server.serve())
+    while not gw_server.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+    state_dir = tmp_path / "trace_disk"
+    ui_cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+    ui_app = create_ui_app(ui_cfg, virtual_runtime=True, state_dir=state_dir)
+    hub = ui_app.state.mysky_ui_hub
+    trace_file = state_dir / "latest_trace.jsonl"
+
+    try:
+        assert not trace_file.exists()
+        await hub.start_goal("First goal")
+        assert hub._task is not None
+        await asyncio.wait_for(hub._task, timeout=5.0)
+        assert trace_file.exists()
+        run1_lines = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines()]
+        assert run1_lines[0]["kind"] == "run.start"
+        assert run1_lines[0]["goal"] == "First goal"
+        assert run1_lines[-1]["kind"] == "run.end"
+        assert any(ev["kind"] == "step.proposal" for ev in run1_lines)
+        assert any(ev["kind"] == "step.result" for ev in run1_lines)
+
+        # Starting a new goal replaces the previous file with only the new run's events.
+        await hub.start_goal("Second goal")
+        assert hub._task is not None
+        await asyncio.wait_for(hub._task, timeout=5.0)
+        run2_lines = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines()]
+        assert run2_lines[0]["kind"] == "run.start"
+        assert run2_lines[0]["goal"] == "Second goal"
+        assert all(ev["run_id"] == run2_lines[0]["run_id"] for ev in run2_lines)
+        assert run2_lines[-1]["kind"] == "run.end"
+
+        # Clearing traces removes latest_trace.jsonl.
+        await hub.clear_traces()
+        assert not trace_file.exists()
+        await hub.close()
+    finally:
+        gw_server.should_exit = True
+        await gw_task
