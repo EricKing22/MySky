@@ -19,6 +19,7 @@ export interface HudStatus {
   gateway_url: string;
   work_mode: WorkMode;
   duplex_mode?: DuplexMode;
+  barge_in?: boolean;
   confirmation: ConfirmRequest | null;
   run_id?: number;
   status_seq?: number;
@@ -71,6 +72,8 @@ export interface GatewayProbeResult {
   duplex_profile?: string;
   duplex_mode?: string;
   duplex_modes?: string[];
+  duplex_streaming?: boolean;
+  live_steering?: boolean;
   grounding_model?: string;
   error?: string;
 }

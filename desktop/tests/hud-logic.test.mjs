@@ -6,23 +6,35 @@ import path from "node:path";
 import vm from "node:vm";
 
 import {
+  BARGE_IN_DRAFT_HINT,
+  BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
   humanizeProbeError,
   isEmergencyStopUtterance,
   isIdleVoiceNoise,
+  STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
 import {
+  AudioStreamHandle,
   buildUiAuthHeaders,
   buildWsProtocols,
+  MySkyHudClient,
   UI_TOKEN_HEADER,
   WS_SUBPROTOCOL,
   WS_TICKET_PREFIX,
 } from "../src/shared/client.ts";
 import {
   classifyHudKeyAction,
+  decideSpeechStartAction,
+  decideTextSubmitRoute,
+  decideVoiceFinalRoute,
+  deriveBriefText,
+  deriveHudMood,
   joinUtteranceParts,
   mergeUtteranceChunk,
   rememberBoundedId,
+  shouldClearLocalBargeInOnStatus,
+  shouldResumeBargeInOnTeardown,
 } from "../src/hud/hudHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -477,4 +489,581 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   assert.ok(
     trace.some((item) => item[0] === "wc.send" && item[1] === "hud:set-duplex-mode" && item[2] === "dual"),
   );
+});
+
+test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/resume", () => {
+  // 1. Idle state: voice and manual text route to `start`, noise/empty ignored.
+  assert.equal(
+    decideSpeechStartAction({ statusActive: false, bargeInActive: false }),
+    "listen",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "打开设置",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: isEmergencyStopUtterance("打开设置"),
+      isNoise: isIdleVoiceNoise("打开设置"),
+    }),
+    "start",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise("嗯"),
+    }),
+    "ignore",
+  );
+  assert.equal(decideTextSubmitRoute({ text: "打开终端", statusActive: false }), "start");
+  assert.equal(decideTextSubmitRoute({ text: "   ", statusActive: false }), "ignore");
+
+  // 2. Active state speech onset: first onset sends `barge_in`, repeated onset stays `listen`.
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: false }),
+    "barge_in",
+  );
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: true }),
+    "listen",
+  );
+
+  // 3. Active state non-stop voice final: ALWAYS routes to `steer` (never `start`),
+  //    whether it looks like a tweak or a full pivot (no keyword-list guessing).
+  for (const utterance of ["点下面那个", "帮我改查明天天气", "不要点这个，点左边", "下"]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: utterance,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(utterance),
+        isNoise: isIdleVoiceNoise(utterance),
+      }),
+      "steer",
+    );
+  }
+
+  // 4. Active state emergency stop: `stop` ALWAYS outranks `steer` and `resume`.
+  for (const stopPhrase of ["停下", "停止", "stop", "别操作了"]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: stopPhrase,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(stopPhrase),
+        isNoise: isIdleVoiceNoise(stopPhrase),
+      }),
+      "stop",
+    );
+  }
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      audioIncomplete: true,
+    }),
+    "stop",
+  );
+
+  // 5. Active state empty / noise / audioIncomplete / discarded after barge-in -> `resume`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise(""),
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise("嗯"),
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点下面那个",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      audioIncomplete: true,
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "被丢弃的片段",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      discarded: true,
+    }),
+    "resume",
+  );
+  // If a newer speech utterance is already active, an earlier empty final must NOT prematurely resume.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      hasNewerActiveSpeech: true,
+    }),
+    "ignore",
+  );
+  // Without prior barge-in, empty/noise must NOT emit spurious `resume`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+    }),
+    "ignore",
+  );
+
+  // 6. Active state manual confirm mode (`voice_auto_send === false`) drafts to input,
+  //    then manual Enter while active routes to `steer`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改成发给张三",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      isNoise: false,
+    }),
+    "draft",
+  );
+  assert.equal(decideTextSubmitRoute({ text: "改成发给张三", statusActive: true }), "steer");
+  assert.equal(decideTextSubmitRoute({ text: "   ", statusActive: true }), "ignore");
+
+  // 7. Active state teardown / mic-off / disconnect fallback -> `resume` (unless stopping task).
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: true }),
+    true,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: true, stoppingTask: true }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: false, bargeInActive: true }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: false }),
+    false,
+  );
+});
+
+test("HUD mood and brief text surface barge-in cleanly without regressing existing states", () => {
+  const baseStatus = {
+    state: "running",
+    active: true,
+    goal: "测试任务",
+    step: 2,
+    runtime: "virtual",
+    gateway_url: "http://127.0.0.1:8000",
+    work_mode: "continuous",
+    confirmation: null,
+  };
+
+  // Existing moods unchanged when barge_in is absent/false
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+    }),
+    "running",
+  );
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+    }),
+    "listening",
+  );
+
+  // Active barge-in (from backend status or local VAD onset) shifts mood to `waiting`
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...baseStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "waiting",
+  );
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+      bargeInActive: true,
+    }),
+    "waiting",
+  );
+  // Stale barge_in while idle must never override idle mood
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: { ...baseStatus, state: "idle", active: false, barge_in: true },
+      hasPendingStart: false,
+      bargeInActive: true,
+    }),
+    "idle",
+  );
+
+  // Brief text shows barge-in prompt while active, but live partial & toast still win
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInText: BARGE_IN_VOICE_HINT,
+      noticeText: "点击「按钮」",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: BARGE_IN_VOICE_HINT,
+    }),
+    "打断中，请说纠偏…",
+  );
+  assert.equal(
+    deriveBriefText({
+      livePartial: "点下面…",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInText: BARGE_IN_VOICE_HINT,
+      noticeText: "点击「按钮」",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: BARGE_IN_VOICE_HINT,
+    }),
+    "点下面…",
+  );
+  assert.equal(BARGE_IN_DRAFT_HINT, "已打断，确认后回车纠偏");
+  assert.equal(STEER_SENT_TOAST, "已发送纠偏");
+});
+
+test("MySkyHudClient sends exact duplex steer/barge_in/resume wire payloads", () => {
+  const sent = [];
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = FakeWebSocket.OPEN;
+    }
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+
+  globalThis.WebSocket = FakeWebSocket;
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+
+  try {
+    const client = new MySkyHudClient(
+      "http://127.0.0.1:8000",
+      "ws://127.0.0.1:8000/ws/hud",
+      {
+        onConnectionChange() {},
+        onSnapshot() {},
+        onStatus() {},
+        onSettings() {},
+        onConfirmRequest() {},
+        onConfirmResolved() {},
+        onNotice() {},
+      },
+      "",
+    );
+
+    // Before connect, all sends fail safely
+    assert.equal(client.bargeIn(), false);
+    assert.equal(client.steerGoal("纠偏"), false);
+    assert.equal(client.resumeAfterBargeIn(), false);
+    assert.deepEqual(sent, []);
+
+    client.connect();
+    assert.equal(client.bargeIn(), true);
+    assert.equal(client.steerGoal("  点下面那个按钮  "), true);
+    assert.equal(client.steerGoal("   "), false);
+    assert.equal(client.resumeAfterBargeIn(), true);
+
+    assert.deepEqual(sent, [
+      { type: "task.barge_in" },
+      { type: "task.steer", text: "点下面那个按钮" },
+      { type: "task.resume" },
+    ]);
+
+    client.disconnect();
+    assert.equal(client.bargeIn(), false);
+    assert.equal(client.steerGoal("断连测试"), false);
+    assert.equal(client.resumeAfterBargeIn(), false);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("graceful mic-off drain defers resume, guards run_id cross-talk, and syncs backend barge_in reset", async () => {
+  // 1. Graceful mic-off with an open draining stream must NEVER prematurely resume before tail final.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: true,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  // Non-graceful disconnect/teardown on the same active run_id DOES resume immediately.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    true,
+  );
+  // Cross-run protection: switched run_id or inactive task must NEVER receive a stale resume.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: false,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    "resume",
+  );
+
+  // 2. Backend status sync (`shouldClearLocalBargeInOnStatus`):
+  //    - `false -> false` right after local barge-in before backend ack must NOT clear early.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  //    - `false -> true` backend ack keeps local bargeInActive true.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: true,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  //    - `true -> false` backend auto-resume / external resume clears local bargeInActive immediately,
+  //      re-arming subsequent speech onset to emit `"barge_in"` again!
+  const clearedOnAutoResume = shouldClearLocalBargeInOnStatus({
+    bargeInActive: true,
+    statusActive: true,
+    prevBackendBargeIn: true,
+    backendBargeIn: false,
+    bargeInRunId: 5,
+    currentRunId: 5,
+  });
+  assert.equal(clearedOnAutoResume, true);
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: !clearedOnAutoResume }),
+    "barge_in",
+  );
+  //    - `run_id` change or `active=false` always clears local bargeInActive.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: false,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    true,
+  );
+
+  // 3. AudioStreamHandle graceful close: fires onFinal (suppressing onClose) when final arrives
+  //    within drain window, and fires onClose when the drain timeout expires with no final.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      this.sent = [];
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = FakeAudioSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    // Case A: drain timeout expires with no final -> onClose fires so draining barge-in resumes.
+    let closeCount = 0;
+    const hTimeout = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose() {
+        closeCount += 1;
+      },
+    });
+    assert.equal(hTimeout.close({ graceful: true, drainTimeoutMs: 15 }), true);
+    assert.equal(closeCount, 0);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(closeCount, 1);
+
+    // Case B: trailing transcript.final arrives during drain -> onFinal runs, onClose does NOT fire.
+    let finalText = "";
+    let closeCountB = 0;
+    const hFinal = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        finalText = payload.text;
+      },
+      onUnavailable() {},
+      onClose() {
+        closeCountB += 1;
+      },
+    });
+    assert.equal(hFinal.close({ graceful: true, drainTimeoutMs: 50 }), true);
+    lastSocket.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "停止", is_stop: true }),
+    });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(finalText, "停止");
+    assert.equal(closeCountB, 0);
+
+    // Case C: already-closed socket returns false from graceful close (no drain window entered).
+    assert.equal(hFinal.close({ graceful: true, drainTimeoutMs: 50 }), false);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
 });

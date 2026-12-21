@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelSpeech, speakText } from "../shared/audio";
 import { MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
-import { humanizeNoticeText } from "../shared/copy";
+import {
+  BARGE_IN_DRAFT_HINT,
+  BARGE_IN_VOICE_HINT,
+  humanizeNoticeText,
+  STEER_SENT_TOAST,
+} from "../shared/copy";
 import type {
   ConfirmRequest,
   DuplexMode,
@@ -12,6 +17,7 @@ import type {
 import {
   classifyHudKeyAction,
   computeHudLayout,
+  decideTextSubmitRoute,
   deriveBriefText,
   deriveHudMood,
   rememberBoundedId,
@@ -66,6 +72,7 @@ export function HudApp() {
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0 });
   const toastTimerRef = useRef<number | null>(null);
   const idleNoticeTimerRef = useRef<number | null>(null);
+  const clearBargeInRef = useRef<() => void>(() => {});
 
   statusRef.current = status;
   settingsRef.current = settings;
@@ -228,11 +235,53 @@ export function HudApp() {
     pendingConfirmTimerRef.current = null;
   }, []);
 
+  const submitSteer = useCallback(
+    (text: string, steerOpts?: { isManualText?: boolean }): boolean => {
+      const clean = text.trim();
+      if (!clean || !clientRef.current) return false;
+      const isManualText = Boolean(steerOpts?.isManualText);
+      stopSpeech();
+      setDispatchError("");
+      setNotice((prev) => (prev?.kind === "error" ? null : prev));
+      clearToast();
+      if (!clientRef.current.isConnected()) {
+        expandHud();
+        setDispatchError("连接已断开，指令未发送。");
+        return false;
+      }
+      // Yield macOS HUD focus synchronously so the target application regains focus right away.
+      if (isManualText || expandedRef.current) {
+        collapseHud(0);
+      }
+      const sent = clientRef.current.steerGoal(clean);
+      if (!sent) {
+        expandHud({ focus: true });
+        setDispatchError("连接已断开，指令未发送。");
+        return false;
+      }
+      clearBargeInRef.current();
+      if (isManualText) {
+        setInput("");
+        showToast(STEER_SENT_TOAST, 2000, { tone: "info" });
+      }
+      return true;
+    },
+    [clearToast, collapseHud, expandHud, showToast, stopSpeech],
+  );
+
   const submitGoal = useCallback(
     (rawText?: string) => {
       const text = (rawText ?? inputRef.current?.value ?? "").trim();
-      if (!text || !clientRef.current) return;
       const isManualText = rawText === undefined;
+      const route = decideTextSubmitRoute({
+        text,
+        statusActive: Boolean(statusRef.current?.active),
+      });
+      if (route === "ignore" || !clientRef.current) return;
+      if (route === "steer") {
+        submitSteer(text, { isManualText });
+        return;
+      }
       stopSpeech();
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
@@ -267,7 +316,7 @@ export function HudApp() {
         setHasPendingStart(true);
       }
     },
-    [clearToast, collapseHud, expandHud, stopSpeech],
+    [clearToast, collapseHud, expandHud, stopSpeech, submitSteer],
   );
 
   const stopTaskCore = useCallback(
@@ -288,6 +337,9 @@ export function HudApp() {
     [clearPendingConfirmTimer, clearPendingStart, stopSpeech],
   );
 
+  const statusActive = Boolean(status?.active);
+  const statusBargeIn = Boolean(status?.barge_in);
+  const statusRunId = status?.run_id;
   const isRunning = Boolean(status?.active && status?.state === "running");
   const voice = useHudVoice({
     clientRef,
@@ -295,11 +347,15 @@ export function HudApp() {
     settingsRef,
     ttsSpeakingRef,
     inputRef,
+    statusActive,
+    statusBargeIn,
+    statusRunId,
     isRunning,
     ttsSpeaking,
     stopSpeech,
     stopTaskCore,
     submitGoal,
+    steerGoal: submitSteer,
     expandHud,
     scheduleDomFocus,
     clearToast,
@@ -314,6 +370,7 @@ export function HudApp() {
     micStarting,
     micOnRef,
     micStartingRef,
+    bargeInActive,
     audioLevel,
     voiceHint,
     livePartial,
@@ -322,9 +379,12 @@ export function HudApp() {
     teardownAudio,
     toggleVoice,
     resetForStop,
+    clearBargeInState,
+    resumeBargeInIfIdleSpeech,
     hasLiveCapture,
     cleanupVoice,
   } = voice;
+  clearBargeInRef.current = clearBargeInState;
 
   const stopAll = useCallback(
     (reason: string, opts?: { keepMic?: boolean }): boolean => {
@@ -364,12 +424,14 @@ export function HudApp() {
     [clearPendingConfirmTimer, collapseHud],
   );
 
+  const isBargeIn = Boolean(status?.active && (status?.barge_in || bargeInActive));
   const canStopTask = Boolean(status?.active || hasPendingStart);
   const isOpen = expanded || Boolean(confirmReq);
   const isCollapsedActive =
     !isOpen &&
     (voiceActive ||
       canStopTask ||
+      isBargeIn ||
       Boolean(toastText) ||
       Boolean(livePartial) ||
       Boolean(lastRecognized));
@@ -396,7 +458,7 @@ export function HudApp() {
 
   useLayoutEffect(() => {
     syncLayout();
-  }, [syncLayout, notice, voiceHint, toastText, dispatchError, status?.state]);
+  }, [syncLayout, notice, voiceHint, toastText, dispatchError, status?.state, status?.barge_in, bargeInActive]);
 
   useEffect(() => {
     if (!isOpen || !stackRef.current || typeof ResizeObserver === "undefined") return;
@@ -727,24 +789,34 @@ export function HudApp() {
     engineState,
     status,
     hasPendingStart,
+    bargeInActive,
   });
 
   const noticeText = notice
     ? humanizeNoticeText(notice.text, { ok: notice.ok, kind: notice.kind }) || notice.text
     : "";
+  const bargeInCopy =
+    voiceHint === BARGE_IN_DRAFT_HINT ? BARGE_IN_DRAFT_HINT : BARGE_IN_VOICE_HINT;
   const briefText = deriveBriefText({
     livePartial,
     toastText,
     lastRecognized,
     engineState,
     statusActive: Boolean(status?.active),
+    statusBargeIn: isBargeIn,
+    bargeInText: bargeInCopy,
     noticeText,
     hasPendingStart,
     voiceActive,
     voiceHint,
   });
 
-  const expandedVoiceText = livePartial || toastText || lastRecognized || voiceHint || "聆听中";
+  const expandedVoiceText =
+    livePartial ||
+    toastText ||
+    lastRecognized ||
+    (isBargeIn ? voiceHint || BARGE_IN_VOICE_HINT : voiceHint) ||
+    "聆听中";
   const showNoticeSheet = Boolean(
     isOpen &&
       !confirmReq &&
@@ -822,7 +894,10 @@ export function HudApp() {
           onStop={() => stopAll("user")}
           onToggleVoice={() => void toggleVoice()}
           onOpenMenu={openMenu}
-          onCollapse={() => collapseHud()}
+          onCollapse={() => {
+            resumeBargeInIfIdleSpeech();
+            collapseHud();
+          }}
           onExpandCollapsed={() => {
             expandHud({ focus: true });
             scheduleDomFocus(() => inputRef.current?.focus(), 60);

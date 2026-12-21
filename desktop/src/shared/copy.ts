@@ -2,6 +2,10 @@
  * Clean-room voice stop-phrase matcher & Chinese UI copy normalizer for MySky.
  */
 
+export const BARGE_IN_VOICE_HINT = "打断中，请说纠偏…";
+export const BARGE_IN_DRAFT_HINT = "已打断，确认后回车纠偏";
+export const STEER_SENT_TOAST = "已发送纠偏";
+
 const ZH_IMMEDIATE_STOP_UNITS = [
   "停止执行",
   "停止操作",

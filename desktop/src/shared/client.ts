@@ -286,19 +286,23 @@ export class AudioStreamHandle {
   /**
    * Close cleanly: when `graceful` is true, flush buffered audio and allow a brief
    * drain window for the trailing `transcript.final` before closing; otherwise abort immediately.
+   * Returns `true` when the socket entered the graceful drain window, `false` if closed immediately.
    */
-  close(opts?: { graceful?: boolean; drainTimeoutMs?: number }): void {
+  close(opts?: { graceful?: boolean; drainTimeoutMs?: number }): boolean {
     const graceful = Boolean(opts?.graceful);
     if (graceful && this.ws && this.ws.readyState === WebSocket.OPEN && !this.disposed) {
       this.flush();
       this.clearDrainTimer();
       const timeoutMs = opts?.drainTimeoutMs ?? 1200;
       this.drainTimer = window.setTimeout(() => {
+        if (this.disposed) return;
         this.closeImmediate();
+        this.cb.onClose();
       }, timeoutMs);
-      return;
+      return true;
     }
     this.closeImmediate();
+    return false;
   }
 
   closeImmediate(): void {
@@ -500,6 +504,20 @@ export class MySkyHudClient {
     const payload: Record<string, unknown> = { type: "task.start", goal: clean };
     if (clientReqId) payload.client_req_id = clientReqId;
     return this.sendJson(payload);
+  }
+
+  steerGoal(text: string): boolean {
+    const clean = text.trim();
+    if (!clean) return false;
+    return this.sendJson({ type: "task.steer", text: clean });
+  }
+
+  bargeIn(): boolean {
+    return this.sendJson({ type: "task.barge_in" });
+  }
+
+  resumeAfterBargeIn(): boolean {
+    return this.sendJson({ type: "task.resume" });
   }
 
   stopGoal(reason = "stopped_by_user", opts?: { cancelReqId?: string }): boolean {
