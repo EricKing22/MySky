@@ -49,6 +49,8 @@ from mysky.runtime import (
     parse_macos_window_pid,
 )
 from mysky.runtime.macos_ax import (
+    _K_AX_ERROR_ATTR_UNSUPPORTED,
+    _K_AX_ERROR_FAILURE,
     _K_AX_ERROR_NO_VALUE,
     _K_AX_ERROR_NOT_IMPLEMENTED,
     _K_AX_ERROR_SUCCESS,
@@ -2082,6 +2084,383 @@ def test_ctypes_provider_text_area_cfnull_and_not_implemented_vs_ipc_fail_closed
     )
 
     # 5. Every temporary CoreFoundation allocation (including CFNull refs) was released cleanly.
+    cached_ptrs = set(provider._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
+        else:
+            assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
+
+
+def test_ctypes_provider_textedit_textarea_desc_failure_narrow_carveout() -> None:
+    """Blank TextEdit AXTextArea AXDescription=-25200 emits text_area; all other errors stay fail-closed."""
+    guard = SafetyGuard(SafetySettings())
+    type_ids = {
+        "str": 1,
+        "arr": 2,
+        "bool": 3,
+        "num": 4,
+        "elem": 5,
+        "val": 6,
+    }
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+    next_id = 700
+    copied_attrs: list[tuple[int, str]] = []
+    win_ids: dict[int, int] = {}
+
+    def alloc(kind: str, payload: Any) -> int:
+        nonlocal next_id
+        next_id += 1
+        objects[next_id] = (kind, payload)
+        refcounts[next_id] = 1
+        return next_id
+
+    ta_blank_textedit = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXValue": ("str", "PrivateTextEditBody"),
+            "AXFrame": ("rect", (100.0, 100.0, 400.0, 120.0)),
+            "AXFocused": ("bool", True),
+        },
+    )
+    ta_desc_ipc_timeout = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", -25204),
+            "AXValue": ("str", "SecretOnDescTimeout"),
+            "AXFrame": ("rect", (100.0, 240.0, 400.0, 60.0)),
+        },
+    )
+    ta_desc_illegal_arg = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", -25201),
+            "AXFrame": ("rect", (100.0, 310.0, 400.0, 60.0)),
+        },
+    )
+    ta_desc_invalid_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", -25202),
+            "AXFrame": ("rect", (100.0, 380.0, 400.0, 60.0)),
+        },
+    )
+    ta_desc_cfnumber = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("num", 7),
+            "AXFrame": ("rect", (100.0, 450.0, 400.0, 60.0)),
+        },
+    )
+    tf_desc_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextField"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXValue": ("str", "SecretTextField"),
+            "AXFrame": ("rect", (100.0, 520.0, 400.0, 40.0)),
+        },
+    )
+    cb_desc_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXComboBox"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXFrame": ("rect", (100.0, 570.0, 400.0, 40.0)),
+        },
+    )
+    sf_desc_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXSearchField"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXFrame": ("rect", (100.0, 620.0, 400.0, 40.0)),
+        },
+    )
+    ta_subrole_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_FAILURE),
+            "AXTitle": ("str", "MustNotReadTitleOnSubroleFailure"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXValue": ("str", "SecretSubroleFail"),
+            "AXFrame": ("rect", (100.0, 670.0, 400.0, 40.0)),
+        },
+    )
+    ta_title_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("err", _K_AX_ERROR_FAILURE),
+            "AXDescription": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXValue": ("str", "SecretTitleFail"),
+            "AXFrame": ("rect", (100.0, 720.0, 400.0, 40.0)),
+        },
+    )
+    ta_protected_title_desc_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "Account Password"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXFrame": ("rect", (100.0, 770.0, 400.0, 40.0)),
+        },
+    )
+    all_inputs = (
+        ta_blank_textedit,
+        ta_desc_ipc_timeout,
+        ta_desc_illegal_arg,
+        ta_desc_invalid_elem,
+        ta_desc_cfnumber,
+        tf_desc_failure,
+        cb_desc_failure,
+        sf_desc_failure,
+        ta_subrole_failure,
+        ta_title_failure,
+        ta_protected_title_desc_failure,
+    )
+    root_win = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("str", "Untitled"),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": ("arr", list(all_inputs)),
+        },
+    )
+    win_desc_failure = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("str", "Untitled"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": ("arr", [ta_blank_textedit]),
+        },
+    )
+    win_ids[root_win] = 901
+    win_ids[win_desc_failure] = 902
+    focused_win_box = [root_win]
+    app_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXApplication"),
+            "AXTitle": ("str", "TextEdit"),
+        },
+    )
+    initial_live = dict(refcounts)
+
+    class _Fn:
+        def __init__(self, impl: Any) -> None:
+            self.impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    def _cf_retain(ptr: int) -> int:
+        assert ptr in refcounts and refcounts[ptr] > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def _cf_release(ptr: int) -> None:
+        assert ptr in refcounts and refcounts[ptr] > 0, f"Invalid CFRelease({ptr})"
+        refcounts[ptr] -= 1
+
+    def _cf_str_create(_alloc: Any, cstr: bytes, _enc: int) -> int:
+        return alloc("str", cstr.decode("utf-8"))
+
+    def _cf_str_get_cstring(ptr: int, buf: Any, buf_len: int, _enc: int) -> int:
+        raw = objects[ptr][1].encode("utf-8")
+        if len(raw) + 1 > buf_len:
+            return 0
+        buf.value = raw
+        return 1
+
+    def _cf_num_get_value(ptr: int, _ntype: int, out_ptr: Any) -> int:
+        out_ptr._obj.value = int(objects[ptr][1])
+        return 1
+
+    def _ax_get_window(ptr: int, out_wid: Any) -> int:
+        if ptr in win_ids:
+            out_wid._obj.value = win_ids[ptr]
+            return _K_AX_ERROR_SUCCESS
+        return _K_AX_ERROR_NO_VALUE
+
+    def _ax_copy_attr(node_ptr: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        copied_attrs.append((node_ptr, attr_name))
+        if node_ptr == app_elem and attr_name == "AXFocusedWindow":
+            out_ref._obj.value = _cf_retain(focused_win_box[0])
+            return _K_AX_ERROR_SUCCESS
+        node_map = objects[node_ptr][1]
+        if attr_name not in node_map:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = node_map[attr_name]
+        if kind == "err":
+            return int(val)
+        if kind == "arr":
+            out_ref._obj.value = alloc("arr", list(val))
+            return _K_AX_ERROR_SUCCESS
+        if kind == "rect":
+            out_ref._obj.value = alloc("val", (kind, val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def _ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        target = out_ptr._obj
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        return 0
+
+    cf_lib = type(
+        "FakeCFTextEdit",
+        (),
+        {
+            "CFRetain": _Fn(_cf_retain),
+            "CFRelease": _Fn(_cf_release),
+            "CFGetTypeID": _Fn(lambda ptr: type_ids[objects[ptr][0]]),
+            "CFEqual": _Fn(lambda a, b: 1 if a == b else 0),
+            "CFStringGetTypeID": _Fn(lambda: type_ids["str"]),
+            "CFArrayGetTypeID": _Fn(lambda: type_ids["arr"]),
+            "CFBooleanGetTypeID": _Fn(lambda: type_ids["bool"]),
+            "CFNumberGetTypeID": _Fn(lambda: type_ids["num"]),
+            "CFStringCreateWithCString": _Fn(_cf_str_create),
+            "CFStringGetLength": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFStringGetMaximumSizeForEncoding": _Fn(lambda n, _enc: n * 4),
+            "CFStringGetCString": _Fn(_cf_str_get_cstring),
+            "CFArrayGetCount": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFArrayGetValueAtIndex": _Fn(lambda ptr, idx: objects[ptr][1][idx]),
+            "CFBooleanGetValue": _Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+            "CFNumberGetValue": _Fn(_cf_num_get_value),
+        },
+    )()
+    as_lib = type(
+        "FakeASTextEdit",
+        (),
+        {
+            "AXIsProcessTrusted": _Fn(lambda: 1),
+            "AXUIElementGetTypeID": _Fn(lambda: type_ids["elem"]),
+            "AXValueGetTypeID": _Fn(lambda: type_ids["val"]),
+            "AXUIElementCreateApplication": _Fn(lambda _pid: _cf_retain(app_elem)),
+            "AXUIElementSetMessagingTimeout": _Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+            "AXUIElementCopyAttributeValue": _Fn(_ax_copy_attr),
+            "AXValueGetType": _Fn(lambda _ptr: _K_AX_VALUE_CGRECT),
+            "AXValueGetValue": _Fn(_ax_val_get),
+            "_AXUIElementGetWindow": _Fn(_ax_get_window),
+        },
+    )()
+
+    provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    tree = extract_ax_tree_from_provider(
+        provider,
+        pid=909,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=901,
+        expected_window_title="Untitled",
+        is_protected_title=guard.is_protected_window,
+    )
+
+    # 1. Blank TextEdit AXTextArea with AXDescription=-25200 emits text_area (0 AXValue/children reads).
+    assert "[e1] text_area @(300,160) [100,100,500,220] focused" in tree
+    # 2. All other AXTextArea description errors (-25204/-25201/-25202/CFNumber) stay secure_field.
+    assert "[e2] secure_field @(300,270) [100,240,500,300]" in tree
+    assert "[e3] secure_field @(300,340) [100,310,500,370]" in tree
+    assert "[e4] secure_field @(300,410) [100,380,500,440]" in tree
+    assert "[e5] secure_field @(300,480) [100,450,500,510]" in tree
+    # 3. Non-AXTextArea inputs (AXTextField/AXComboBox/AXSearchField) with -25200 stay secure_field.
+    assert "[e6] secure_field @(300,540) [100,520,500,560]" in tree
+    assert "[e7] secure_field @(300,590) [100,570,500,610]" in tree
+    assert "[e8] secure_field @(300,640) [100,620,500,660]" in tree
+    # 4. AXTextArea AXSubrole=-25200, AXTitle=-25200, or protected title stay secure_field.
+    assert "[e9] secure_field @(300,690) [100,670,500,710]" in tree
+    assert "[e10] secure_field @(300,740) [100,720,500,760]" in tree
+    assert "[e11] secure_field @(300,790) [100,770,500,810]" in tree
+    assert tree.count("text_area ") == 1
+    assert tree.count("secure_field ") == 10
+
+    for forbidden in (
+        "PrivateTextEditBody",
+        "SecretOnDescTimeout",
+        "SecretTextField",
+        "MustNotReadTitleOnSubroleFailure",
+        "SecretSubroleFail",
+        "SecretTitleFail",
+        "Account Password",
+    ):
+        assert forbidden not in tree
+
+    for elem_ptr in all_inputs:
+        attrs = {attr for ptr, attr in copied_attrs if ptr == elem_ptr}
+        assert attrs.isdisjoint({"AXValue", "AXChildren", "AXVisibleChildren"})
+    assert {attr for ptr, attr in copied_attrs if ptr == ta_subrole_failure}.isdisjoint(
+        {"AXTitle", "AXDescription", "AXPlaceholderValue"}
+    )
+
+    # 5. Direct _copy_str_status preserves failed=True, equality (compare=False), and exact error_code.
+    res_fail = provider._copy_str_status(ta_blank_textedit, "AXDescription")
+    assert res_fail.failed is True
+    assert res_fail == AttrResult(value="", ok=False, missing=False)
+    assert res_fail.error_code == _K_AX_ERROR_FAILURE
+
+    res_timeout = provider._copy_str_status(ta_desc_ipc_timeout, "AXDescription")
+    assert res_timeout.failed is True
+    assert res_timeout == AttrResult(value="", ok=False, missing=False)
+    assert res_timeout.error_code == -25204
+
+    res_cfnum = provider._copy_str_status(ta_desc_cfnumber, "AXDescription")
+    assert res_cfnum.failed is True
+    assert res_cfnum == AttrResult(value="", ok=False, missing=False)
+    assert res_cfnum.error_code == 0
+
+    # 6. AXWindow container with AXDescription=-25200 still aborts extraction (fail-closed "").
+    focused_win_box[0] = win_desc_failure
+    assert (
+        extract_ax_tree_from_provider(
+            provider,
+            pid=909,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=902,
+            expected_window_title="Untitled",
+            is_protected_title=guard.is_protected_window,
+        )
+        == ""
+    )
+
+    # 7. CoreFoundation refcount balance across all temporary allocations.
     cached_ptrs = set(provider._attr_cache.values())
     for ptr, rc in refcounts.items():
         if ptr in cached_ptrs:

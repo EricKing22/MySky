@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..protocol import COORD_MAX, COORD_MIN, truncate_ax_tree
@@ -46,6 +46,7 @@ _K_CF_STRING_ENCODING_UTF8 = 0x08000100
 _K_CF_NUMBER_SINT64_TYPE = 4
 
 _K_AX_ERROR_SUCCESS = 0
+_K_AX_ERROR_FAILURE = -25200
 _K_AX_ERROR_ATTR_UNSUPPORTED = -25205
 _K_AX_ERROR_NOT_IMPLEMENTED = -25208
 _K_AX_ERROR_NO_VALUE = -25212
@@ -171,6 +172,7 @@ class AttrResult:
     value: str = ""
     ok: bool = True
     missing: bool = False
+    error_code: int = field(default=0, compare=False)
 
     @property
     def failed(self) -> bool:
@@ -608,9 +610,12 @@ class _AXTreeCollector:
         if self._is_timed_out():
             self._truncated = True
             return
+        desc_failed = desc_res.failed and not (
+            ax_role == "AXTextArea" and desc_res.error_code == _K_AX_ERROR_FAILURE
+        )
         if (
             title_res.failed
-            or desc_res.failed
+            or desc_failed
             or any(self._is_protected(cand) for cand in (title_res.value, desc_res.value, raw_ph))
         ):
             self._emit_secure_field(node, ax_role=ax_role, box=box, indent_level=indent_level)
@@ -1036,7 +1041,7 @@ class _MacOSCTypesAXProvider:
     def _copy_attr_raw(self, node: Any, attr_name: str) -> tuple[int, int | None]:
         attr_ref = self._attr_ref(attr_name)
         if not attr_ref:
-            return (-25200, None)
+            return (-1, None)
         out = ctypes.c_void_p(None)
         err = int(self._as.AXUIElementCopyAttributeValue(node, attr_ref, ctypes.byref(out)))
         if err != _K_AX_ERROR_SUCCESS or not out.value:
@@ -1087,7 +1092,7 @@ class _MacOSCTypesAXProvider:
         if err in _MISSING_AX_ERRORS:
             return AttrResult(value="", ok=False, missing=True)
         if err != _K_AX_ERROR_SUCCESS:
-            return AttrResult(value="", ok=False, missing=False)
+            return AttrResult(value="", ok=False, missing=False, error_code=err)
         if ref is None:
             return AttrResult(value="", ok=False, missing=True)
         try:
