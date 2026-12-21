@@ -39,9 +39,16 @@ On `response.done` / `response.completed`, the adapter strictly requires an expl
 
 A single `mysky gateway --provider duplex` instance supports dynamic per-goal/per-turn switching between **`single` (default)** and **`dual`** whenever a grounding vision model is configured (`MYSKY_MODEL_BASE_URL` + `MYSKY_MODEL_NAME`):
 
-- **`single` mode (default)**: The external Omni backend emits canonical `mysky.v1` JSON actions directly (`click`, `type_text`, `hotkey`, `done`, `noop`).
+- **`single` mode (default, `MYSKY_DUPLEX_ACTION_FORMAT=skydive_17`)**: Emits compact, zero-JSON line-oriented **Skydive-17** desktop commands (`move X,Y`, `click [left|right]`, `drag`, `scroll DY[,DX]`, `press`, `hold`, `release`, `text`, `hotkey`, `sleep`, `wait`, `confirm`, `confirm cancel`, `inspect`, `stop`, `hangup`, plus `<|silent|>`) decoded losslessly into canonical `DesktopAction`s (`src/mysky/skydive_dsl.py`). Numeric fields tolerate finite float outputs (e.g. `move 498.0,731.0`, `scroll -3.0`, `sleep 500.0`) rounded to integers while strictly rejecting `NaN`/`Inf`/overflows, out-of-range coordinates, bare `click` without a preceding `move X,Y`, unsupported mouse buttons (`click middle`, `drag right`/`middle`), invalid multi-click merges, illegal trailing/out-of-order sequences, and unbalanced `hold`/`drag` blocks. Pass `MYSKY_DUPLEX_ACTION_FORMAT=json` (or `--duplex-action-format json`) to retain legacy `mysky.v1` JSON single-brain mode.
 - **`dual` mode**: The external Omni backend filters silent screens or extracts spoken/visual intent; whenever a turn passes the silent gate, precision `0..1000` coordinate grounding is delegated to the configured `VisionPlanner`.
 - **Capability discovery & selection**: `/healthz` and `/ws/session` `welcome` advertise `duplex_mode` (default) and `duplex_modes` (`["single"]` or `["single", "dual"]`). Clients select the mode via `goal.set` / `turn.request` / `POST /v1/plan` (`duplex_mode`), `mysky run --duplex-mode single|dual`, or the desktop HUD / Preferences switcher. Requesting `dual` on a gateway without a configured grounding backend fails closed with a clear error.
+
+## Native Audio & Video Streaming (`aura_silent`)
+
+When `profile="aura_silent"`, `persistent_session=True`, and `MYSKY_DUPLEX_NATIVE_AUDIO=true` (default):
+
+- **Bounded 2-frame visual sliding window (`push_video_frame`)**: Each persistent session keeps a deduplicated 2-frame `deque(maxlen=2)` of JPEG base64 frames (plus a bounded 16-session LRU pre-session buffer before Turn 1). Subsequent planning or audio turns attach up to 2 distinct frames in `video_frames` so the multimodal backend observes real inter-frame changes.
+- **Native PCM16 audio turns (`stream_audio_turn`)**: Streams spoken PCM16 audio in ~400 ms chunks (`12800` bytes at 16 kHz) via `input_audio_buffer.append`, attaching non-empty `video_frames` (failing fast if no valid JPEG frame is available), `format="pcm16"`, `sample_rate_hz`, and `is_speech=True` on **every** chunk, followed by `{"type": "input_audio_buffer.commit", "is_speech": True}`. Collects Stage-0 ASR transcript and Stage-1 response under strict `response_id` isolation and zero-audio-output enforcement (`disable_tts=True`). Deterministic stop phrases (`is_stop_phrase`) short-circuit immediately to `(transcript, None)` without triggering a retry; otherwise, if Stage-1 replies with non-command prose for a non-empty transcript, the adapter runs one automatic format-correction retry on the same persistent WebSocket.
 
 ## Continuous-Mode Utterance ASR Caching
 
@@ -56,6 +63,7 @@ When a multi-step desktop goal carries an `utterance_id` and PCM16 audio clip:
 ```bash
 # Run the self-contained offline benchmark (verifies 3 turns reuse ws_connections=1)
 mysky duplex-bench --profile aura_silent --mode single
+mysky duplex-bench --profile aura_silent --mode single --duplex-action-format json
 mysky duplex-bench --profile minicpm_tdm --mode dual
 
 # Launch gateway targeting a separate external Realtime Omni backend via env or CLI flags
@@ -64,7 +72,10 @@ export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1
 export MYSKY_DUPLEX_MODEL="your-duplex-omni-model"
 export MYSKY_DUPLEX_PROFILE=aura_silent
 export MYSKY_DUPLEX_MODE=single
+export MYSKY_DUPLEX_ACTION_FORMAT=skydive_17
+export MYSKY_DUPLEX_NATIVE_AUDIO=true
+export MYSKY_VIDEO_STREAM_FPS=1.5
 export MYSKY_DUPLEX_PERSISTENT_SESSION=true
 export MYSKY_DUPLEX_MAX_SESSION_TURNS=20
-mysky gateway --host 127.0.0.1 --port 8000 --duplex-persistent-session --duplex-max-session-turns 20
+mysky gateway --host 127.0.0.1 --port 8000 --duplex-action-format skydive_17 --duplex-native-audio --duplex-video-stream-fps 1.5
 ```

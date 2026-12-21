@@ -8,7 +8,7 @@ from typing import Any
 
 import websockets
 
-from ..config import DuplexMode, DuplexProfile, DuplexSettings
+from ..config import ActionFormat, DuplexMode, DuplexProfile, DuplexSettings
 from ..protocol import ActionKind
 from ..providers.base import TurnContext
 from ..providers.mock import ScriptedPlanner
@@ -21,6 +21,7 @@ async def _emit_mock_response(
     *,
     is_aura: bool,
     is_dual: bool,
+    action_format: ActionFormat,
     saw_speech: bool,
     user_text: str,
 ) -> None:
@@ -40,6 +41,8 @@ async def _emit_mock_response(
         delta = "<|silent|>"
     elif is_dual:
         delta = "Click CONFIRM button"
+    elif action_format == "skydive_17":
+        delta = "move 500,500\nclick" if "Step: 1" in user_text else "stop"
     elif "Step: 1" in user_text:
         delta = json.dumps({"action": "click", "x": 500, "y": 500, "label": "CONFIRM"})
     else:
@@ -53,7 +56,9 @@ async def _emit_mock_response(
     await ws.send(json.dumps({"type": "response.done", "response": {"status": "completed"}}))
 
 
-def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
+def _make_mock_realtime_handler(
+    stats: dict[str, int], *, action_format: ActionFormat = "skydive_17"
+) -> Any:
     """Create an in-process mock `/v1/realtime?duplex=1` server supporting `aura_silent` & `minicpm_tdm`."""
 
     async def _handler(ws: Any) -> None:
@@ -105,6 +110,7 @@ def _make_mock_realtime_handler(stats: dict[str, int]) -> Any:
                     ws,
                     is_aura=is_aura,
                     is_dual=is_dual,
+                    action_format=action_format,
                     saw_speech=saw_speech,
                     user_text=aura_user_text if is_aura else last_item_text,
                 )
@@ -117,16 +123,24 @@ async def run_duplex_bench(
     *,
     profile: DuplexProfile = "aura_silent",
     mode: DuplexMode = "single",
+    action_format: ActionFormat = "skydive_17",
+    native_audio_input: bool = True,
+    video_stream_fps: float = 1.5,
 ) -> dict[str, Any]:
     """Run an offline 3-turn benchmark (silent gate + Step 1 audio + Step 2 cached visual)."""
     stats = {"audio_uploads": 0, "ws_connections": 0}
-    async with websockets.serve(_make_mock_realtime_handler(stats), "127.0.0.1", 0) as server:
+    async with websockets.serve(
+        _make_mock_realtime_handler(stats, action_format=action_format), "127.0.0.1", 0
+    ) as server:
         port = server.sockets[0].getsockname()[1]
         cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
             model=f"synthetic-{profile}",
             profile=profile,
             mode=mode,
+            action_format=action_format,
+            native_audio_input=native_audio_input,
+            video_stream_fps=max(0.0, min(4.0, video_stream_fps)),
         )
         grounder = ScriptedPlanner() if mode == "dual" else None
         planner = RealtimeDuplexPlanner(cfg, grounding_planner=grounder)
@@ -176,6 +190,7 @@ async def run_duplex_bench(
         return {
             "profile": profile,
             "mode": mode,
+            "action_format": action_format,
             "silent_gate_noop": silent_res.action.kind is ActionKind.NOOP,
             "step1_action": step1_res.action.kind.value,
             "step2_action": step2_res.action.kind.value,

@@ -5,30 +5,41 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import math
 import struct
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import websockets
 
+from ..audio.pipeline import is_stop_phrase
 from ..config import DuplexMode, DuplexSettings
-from ..protocol import ActionKind, DesktopAction, ProtocolError, parse_action_payload
+from ..protocol import ActionKind, DesktopAction, FrameRecord, ProtocolError, parse_action_payload
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
 from ..providers.openai_compat import SYSTEM_PROMPT
+from ..skydive_dsl import (
+    SKYDIVE_17_SYSTEM_PROMPT,
+    build_skydive_user_prompt,
+    format_history_entry_skydive,
+    parse_skydive_to_desktop_action,
+)
 from .gating import UtteranceCache, is_silent_output, strip_duplex_control_tags
 
 _SILENT_MODALITIES: tuple[str, ...] = ("text",)
 _AURA_ALLOWED_MODALITIES: frozenset[str] = frozenset({"text", "audio"})
 _AURA_SAMPLE_RATE_HZ = 16000
+_AURA_AUDIO_CHUNK_SECONDS = 0.4
 _AURA_SILENT_PAD_BYTES = int(_AURA_SAMPLE_RATE_HZ * 0.12) * 2  # 120ms PCM16 silence (3840 bytes)
 _AURA_SILENT_PAD_B64 = base64.b64encode(b"\x00" * _AURA_SILENT_PAD_BYTES).decode("ascii")
 _AURA_MIN_SPEECH_BYTES = 320
 _AURA_MIN_SPEECH_RMS = 0.002
 _CANCEL_DRAIN_TIMEOUT_S = 0.5
 _MAX_RETIRED_RESPONSE_IDS = 256
+_MAX_PENDING_VIDEO_SESSIONS = 16
 
 _TEXT_DELTA_EVENTS: frozenset[str] = frozenset(
     {
@@ -52,6 +63,8 @@ _DONE_EVENTS: frozenset[str] = frozenset({"response.done", "response.completed"}
 _FAILED_EVENTS: frozenset[str] = frozenset(
     {"response.cancelled", "response.failed", "response.incomplete"}
 )
+_STALE_TERMINAL_EVENTS: frozenset[str] = _DONE_EVENTS | _LISTEN_EVENTS | _FAILED_EVENTS
+_MAX_STALE_TERMINAL_DRAINS = 8
 _ASR_EVENTS: frozenset[str] = frozenset(
     {"conversation.item.input_audio_transcription.completed", "asr.text"}
 )
@@ -77,6 +90,25 @@ _SILENT_RETRY_NOTE = (
     "zero completed actions. Do NOT output <|silent|>. Output exactly one "
     "valid mysky.v1 JSON action now (use open_app with a canonical app name "
     "or https://... URL if the target is not visible, or ask if impossible)."
+)
+
+_SKYDIVE_SILENT_RETRY_NOTE = (
+    "Previous turn returned silence while this explicit user goal still has "
+    "zero completed actions. Do NOT output <|silent|>. Output valid Skydive-17 "
+    "command line(s) only (e.g. `move 420,310\\nclick` or "
+    "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter`), with no JSON."
+)
+
+_STEER_SILENT_RETRY_NOTE = (
+    "Previous turn returned silence while a new [Live user steering] instruction "
+    "has NOT been executed yet. Do NOT output <|silent|>. Output exactly one "
+    "valid mysky.v1 JSON action now to execute the latest steering instruction."
+)
+
+_SKYDIVE_STEER_SILENT_RETRY_NOTE = (
+    "Previous turn returned silence while a new [Live user steering] instruction "
+    "has NOT been executed yet. Do NOT output <|silent|>. Execute the latest "
+    "steering instruction now using valid Skydive-17 command line(s) only, with no JSON."
 )
 
 DUPLEX_DUAL_PROMPT = (
@@ -113,6 +145,8 @@ class _PersistentDuplexSession:
     in_flight: bool = False
     cancel_requested: bool = False
     retired_response_ids: set[str] = field(default_factory=set)
+    video_ring: deque[str] = field(default_factory=lambda: deque(maxlen=2))
+    last_video_digest: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -180,6 +214,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self.grounding_planner = grounding_planner
         self.utterance_cache = UtteranceCache()
         self._sessions: dict[str, _PersistentDuplexSession] = {}
+        self._pending_video_rings: OrderedDict[str, tuple[deque[str], str]] = OrderedDict()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     def supported_duplex_modes(self) -> tuple[str, ...]:
@@ -192,6 +227,61 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
     def supports_persistent_stream(self) -> bool:
         return bool(self.settings.persistent_session)
+
+    def supports_native_audio_stream(self) -> bool:
+        return (
+            self.settings.profile == "aura_silent"
+            and bool(self.settings.persistent_session)
+            and bool(self.settings.native_audio_input)
+        )
+
+    def _uses_skydive_17(self, mode: DuplexMode) -> bool:
+        return mode == "single" and self.settings.action_format == "skydive_17"
+
+    async def push_video_frame(self, session_id: str, frame: FrameRecord) -> bool:
+        sid = (session_id or "").strip()
+        if not sid or sid == "stateless" or not frame.jpeg_bytes:
+            return False
+        digest, frame_b64 = _frame_digest_and_b64(frame)
+        sess = self._sessions.get(sid)
+        if sess is not None and not sess.closed:
+            if digest == sess.last_video_digest:
+                return False
+            sess.video_ring.append(frame_b64)
+            sess.last_video_digest = digest
+            return True
+
+        existing = self._pending_video_rings.get(sid)
+        if existing is not None:
+            ring, last_digest = existing
+            if digest == last_digest:
+                self._pending_video_rings.move_to_end(sid)
+                return False
+            ring.append(frame_b64)
+            self._pending_video_rings[sid] = (ring, digest)
+            self._pending_video_rings.move_to_end(sid)
+            return True
+
+        ring = deque([frame_b64], maxlen=2)
+        self._pending_video_rings[sid] = (ring, digest)
+        while len(self._pending_video_rings) > _MAX_PENDING_VIDEO_SESSIONS:
+            self._pending_video_rings.popitem(last=False)
+        return True
+
+    def _collect_video_frames(
+        self, sess: _PersistentDuplexSession | None, frame: FrameRecord
+    ) -> list[str]:
+        if frame.jpeg_bytes:
+            digest, frame_b64 = _frame_digest_and_b64(frame)
+            if sess is None:
+                return [frame_b64]
+            if not sess.video_ring or digest != sess.last_video_digest:
+                sess.video_ring.append(frame_b64)
+                sess.last_video_digest = digest
+            return [item for item in sess.video_ring if item]
+        if sess is None:
+            return []
+        return [item for item in sess.video_ring if item]
 
     def _schedule_close(self, ws: Any) -> None:
         if ws is None:
@@ -216,10 +306,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
     def on_revision_reset(self, session_id: str, revision: int) -> None:
         self.utterance_cache.invalidate_session(session_id)
+        self._pending_video_rings.pop(session_id, None)
         self._evict_session_sync(session_id)
 
     def on_session_close(self, session_id: str) -> None:
         self.utterance_cache.invalidate_session(session_id)
+        self._pending_video_rings.pop(session_id, None)
         self._evict_session_sync(session_id)
 
     async def cancel_inflight(self, session_id: str) -> None:
@@ -235,6 +327,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
     async def close(self) -> None:
         sessions = list(self._sessions.values())
         self._sessions.clear()
+        self._pending_video_rings.clear()
         close_coros = []
         for sess in sessions:
             sess.closed = True
@@ -266,6 +359,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
 
+    def _system_prompt_for_mode(self, mode: DuplexMode) -> str:
+        if mode == "dual":
+            return DUPLEX_DUAL_PROMPT
+        if self._uses_skydive_17(mode):
+            return SKYDIVE_17_SYSTEM_PROMPT
+        return SYSTEM_PROMPT
+
     def _build_session_update(
         self,
         *,
@@ -274,6 +374,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         force_respond: bool | None = None,
         incremental: bool = False,
     ) -> dict[str, Any]:
+        effective_mode = mode or self.settings.mode
         effective_force_respond = (
             self.settings.force_respond if force_respond is None else bool(force_respond)
         )
@@ -286,12 +387,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
                         "extra_body": {
                             "aura_user_text": user_text,
                             "aura_force_respond": bool(effective_force_respond),
+                            "disable_tts": True,
                         },
                     },
                 }
-            instructions = (
-                DUPLEX_DUAL_PROMPT if (mode or self.settings.mode) == "dual" else SYSTEM_PROMPT
-            )
+            instructions = self._system_prompt_for_mode(effective_mode)
             session: dict[str, Any] = {
                 "modalities": list(_SILENT_MODALITIES),
                 "instructions": instructions,
@@ -306,9 +406,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             }
             return {"type": "session.update", "session": session}
 
-        instructions = (
-            DUPLEX_DUAL_PROMPT if (mode or self.settings.mode) == "dual" else SYSTEM_PROMPT
-        )
+        instructions = self._system_prompt_for_mode(effective_mode)
         session = {
             "model": self.settings.model,
             "modalities": list(_SILENT_MODALITIES),
@@ -325,7 +423,22 @@ class RealtimeDuplexPlanner(VisionPlanner):
             return cached, False
         return ctx.goal, bool(ctx.audio_pcm16)
 
-    def _format_user_turn(self, ctx: TurnContext, effective_goal: str) -> str:
+    def _format_user_turn(
+        self, ctx: TurnContext, effective_goal: str, *, mode: DuplexMode | None = None
+    ) -> str:
+        effective_mode = mode or self.settings.mode
+        if self._uses_skydive_17(effective_mode):
+            return build_skydive_user_prompt(
+                goal=effective_goal,
+                step=ctx.step,
+                window_title=ctx.frame.window_title or "unknown",
+                platform_os=ctx.platform_os,
+                steering_text=ctx.steering_text,
+                extra_instructions=ctx.extra_instructions,
+                history=ctx.history,
+                passive_frame=ctx.passive_frame,
+                has_progress=_has_succeeded_mutating_history(ctx.history),
+            )
         steering = ctx.steering_text.strip()
         lines = [
             f"Goal: {effective_goal}",
@@ -336,6 +449,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
             lines.append(f"Target OS: {ctx.platform_os}")
         if steering:
             lines.append(f"[Live user steering]: {steering}")
+            lines.append(
+                "Action required: follow the [Live user steering] instruction immediately. "
+                "Do NOT output <|silent|>."
+            )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
@@ -370,10 +487,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
         *,
         last_goal: str,
         has_speech: bool,
+        mode: DuplexMode | None = None,
     ) -> str:
         steering = ctx.steering_text.strip()
         if ctx.passive_frame and not steering and not has_speech:
             return ""
+        effective_mode = mode or self.settings.mode
         lines: list[str] = []
         cleaned_goal = effective_goal.strip()
         if cleaned_goal and cleaned_goal != last_goal.strip():
@@ -382,14 +501,24 @@ class RealtimeDuplexPlanner(VisionPlanner):
         lines.append(f"Foreground window: {ctx.frame.window_title or 'unknown'}")
         if steering:
             lines.append(f"[Live user steering]: {steering}")
+            lines.append(
+                "Action required: follow the [Live user steering] instruction immediately. "
+                "Do NOT output <|silent|>."
+            )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
-            lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
+            if self._uses_skydive_17(effective_mode):
+                lines.append(
+                    "Recent command: "
+                    f"{format_history_entry_skydive(ctx.history[-1], platform_os=ctx.platform_os)}"
+                )
+            else:
+                lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
         return "\n".join(lines)
 
     async def _send_aura_inputs(
-        self, ws: Any, ctx: TurnContext, *, frame_b64: str, upload_audio: bool
+        self, ws: Any, ctx: TurnContext, *, video_frames: list[str], upload_audio: bool
     ) -> None:
         audio = ctx.audio_pcm16 if upload_audio else None
         has_speech = _has_speech_audio(audio)
@@ -406,7 +535,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 "format": "pcm16",
                 "sample_rate_hz": _AURA_SAMPLE_RATE_HZ,
                 "is_speech": has_speech,
-                "video_frames": [frame_b64],
+                "video_frames": video_frames,
             },
         )
         await _send_json(ws, {"type": "input_audio_buffer.commit", "create_response": True})
@@ -495,6 +624,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
         ):
             return existing
         sess = _PersistentDuplexSession(ws=None, revision=revision, mode=mode)
+        pending = self._pending_video_rings.pop(session_id, None)
+        if existing is None and pending is not None:
+            pending_ring, pending_digest = pending
+            sess.video_ring = deque(pending_ring, maxlen=2)
+            sess.last_video_digest = pending_digest
         self._sessions[session_id] = sess
         if existing is not None:
             existing.closed = True
@@ -647,16 +781,22 @@ class RealtimeDuplexPlanner(VisionPlanner):
             else bool(upload_audio and ctx.audio_pcm16)
         )
         user_text = (
-            self._format_delta_turn(ctx, effective_goal, last_goal=last_goal, has_speech=has_speech)
+            self._format_delta_turn(
+                ctx, effective_goal, last_goal=last_goal, has_speech=has_speech, mode=mode
+            )
             if incremental
-            else self._format_user_turn(ctx, effective_goal)
+            else self._format_user_turn(ctx, effective_goal, mode=mode)
         )
-        effective_force_respond = (
-            False
-            if (ctx.passive_frame and not ctx.steering_text.strip() and not has_speech)
-            else force_respond
-        )
-        frame_b64 = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
+        has_steering = bool(ctx.steering_text.strip())
+        if ctx.passive_frame and not has_steering and not has_speech:
+            effective_force_respond: bool | None = False
+        elif has_steering:
+            effective_force_respond = True
+        else:
+            effective_force_respond = force_respond
+        video_frames = [item for item in self._collect_video_frames(sess, ctx.frame) if item]
+        if not video_frames:
+            raise PlannerError("Cannot run duplex vision turn without a valid video frame")
         if is_aura or not incremental:
             await _send_json(
                 ws,
@@ -667,12 +807,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     incremental=incremental and is_aura,
                 ),
             )
-            await self._await_session_updated(ws, deadline=deadline)
+            await self._await_session_updated(ws, deadline=deadline, sess=sess)
         if is_aura:
-            await self._send_aura_inputs(ws, ctx, frame_b64=frame_b64, upload_audio=upload_audio)
+            await self._send_aura_inputs(
+                ws, ctx, video_frames=video_frames, upload_audio=upload_audio
+            )
         else:
             await self._send_tdm_inputs(
-                ws, ctx, user_text=user_text, frame_b64=frame_b64, upload_audio=upload_audio
+                ws, ctx, user_text=user_text, frame_b64=video_frames[-1], upload_audio=upload_audio
             )
         if sess is not None:
             sess.in_flight = True
@@ -808,16 +950,25 @@ class RealtimeDuplexPlanner(VisionPlanner):
             deadline=deadline,
         )
 
-    async def _await_session_updated(self, ws: Any, *, deadline: float) -> None:
+    async def _await_session_updated(
+        self,
+        ws: Any,
+        *,
+        deadline: float,
+        sess: _PersistentDuplexSession | None = None,
+    ) -> None:
         """Wait for `session.updated` while skipping benign notices (`session.created`, `rate_limits.updated`).
 
-        For `aura_silent`, validates that `session.modalities` includes `"text"` within
-        `{"text", "audio"}` (compatible with backends that echo static `["text", "audio"]`
-        capabilities while suppressing TTS via `disable_tts=True`) and rejects explicit
-        `extra_body.disable_tts is False`. Any invalid handshake or premature response output
-        fails fast before uploading frame/audio.
+        On reused persistent sessions (`sess is not None and sess.turns_used > 0`), safely drains
+        bounded stale terminal events (`_DONE_EVENTS | _LISTEN_EVENTS | _FAILED_EVENTS`) left over
+        from an interleaved prior turn as long as no new `response.created` has appeared. On cold
+        connections (`sess is None or sess.turns_used == 0`), or for any audio/text output or new
+        response event, fails fast before uploading frame/audio.
         """
         update_deadline = min(deadline, time.monotonic() + min(5.0, self.settings.turn_timeout_s))
+        is_reused = sess is not None and sess.turns_used > 0
+        saw_new_response_created = False
+        stale_drains = 0
         while time.monotonic() < update_deadline:
             remaining = max(0.05, update_deadline - time.monotonic())
             msg = _decode_ws_json(await _recv_ws_frame(ws, timeout=remaining))
@@ -826,7 +977,29 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 if self.settings.profile == "aura_silent":
                     _validate_aura_session_updated(msg.get("session"))
                 return
+            if mtype == "response.created":
+                if not is_reused:
+                    raise PlannerError(
+                        "Duplex server emitted premature output (response.created) "
+                        "before session confirmation"
+                    )
+                rid = _extract_response_id(msg)
+                if rid is None or sess is None or rid not in sess.retired_response_ids:
+                    saw_new_response_created = True
+                continue
             if mtype in _PREMATURE_RESPONSE_EVENTS:
+                if (
+                    is_reused
+                    and sess is not None
+                    and not saw_new_response_created
+                    and mtype in _STALE_TERMINAL_EVENTS
+                    and stale_drains < _MAX_STALE_TERMINAL_DRAINS
+                ):
+                    rid = _extract_response_id(msg)
+                    if rid is not None:
+                        sess.retired_response_ids.add(rid)
+                    stale_drains += 1
+                    continue
                 raise PlannerError(
                     f"Duplex server emitted premature output ({mtype}) before session confirmation"
                 )
@@ -964,6 +1137,242 @@ class RealtimeDuplexPlanner(VisionPlanner):
             model=f"{self.settings.model}+{grounded.model}",
         )
 
+    def _parse_single_action(
+        self, cleaned_text: str, *, mode: DuplexMode, platform_os: str
+    ) -> DesktopAction:
+        if self._uses_skydive_17(mode):
+            return parse_skydive_to_desktop_action(cleaned_text, platform_os=platform_os)
+        return parse_action_payload(cleaned_text)
+
+    def _parse_retry_note(self, exc: ProtocolError, *, mode: DuplexMode) -> str:
+        if self._uses_skydive_17(mode):
+            return (
+                f"Previous output failed Skydive-17 validation ({exc}). "
+                "Output ONLY valid Skydive-17 command line(s) with integer coordinates in "
+                "[0, 1000] (always `move X,Y` before `click`/`drag`), zero JSON and zero prose."
+            )
+        return (
+            f"Previous output failed schema validation ({exc}). "
+            "Respond with ONLY one valid mysky.v1 JSON action object using integer "
+            "coordinates in [0, 1000]."
+        )
+
+    async def _execute_audio_stream_ws_turn(
+        self,
+        ws: Any,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        audio_bytes: bytes,
+        sample_rate_hz: int,
+        incremental: bool,
+        state: _TurnReceiveState,
+        deadline: float,
+        sess: _PersistentDuplexSession,
+    ) -> tuple[str, str]:
+        ring_frames = [item for item in self._collect_video_frames(sess, ctx.frame) if item]
+        if not ring_frames:
+            raise PlannerError("Cannot stream native audio without a valid video frame")
+        await _send_json(
+            ws,
+            self._build_session_update(
+                mode=mode,
+                user_text="",
+                force_respond=True,
+                incremental=incremental,
+            ),
+        )
+        await self._await_session_updated(ws, deadline=deadline, sess=sess)
+        latest_frame_b64 = ring_frames[-1]
+        chunk_bytes = max(2, int(sample_rate_hz * _AURA_AUDIO_CHUNK_SECONDS) * 2)
+        for idx, offset in enumerate(range(0, len(audio_bytes), chunk_bytes)):
+            chunk = audio_bytes[offset : offset + chunk_bytes]
+            chunk_frames = ring_frames if idx == 0 else [latest_frame_b64]
+            await _send_json(
+                ws,
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(chunk).decode("ascii"),
+                    "format": "pcm16",
+                    "sample_rate_hz": sample_rate_hz,
+                    "is_speech": True,
+                    "video_frames": chunk_frames,
+                },
+            )
+        await _send_json(ws, {"type": "input_audio_buffer.commit", "is_speech": True})
+        sess.in_flight = True
+        return await self._collect_turn_response(ws, deadline=deadline, state=state, sess=sess)
+
+    async def _run_persistent_audio_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        mode: DuplexMode,
+        audio_bytes: bytes,
+        sample_rate_hz: int,
+        deadline: float,
+    ) -> tuple[str, str]:
+        rebuilt = False
+        max_turns = max(1, self.settings.max_session_turns)
+        while True:
+            sess = await self._get_or_create_session(ctx.session_id, ctx.revision, mode)
+            async with sess.lock:
+                if sess.closed or self._sessions.get(ctx.session_id) is not sess:
+                    continue
+                if (
+                    sess.revision != ctx.revision
+                    or sess.mode != mode
+                    or sess.turns_used >= max_turns
+                ):
+                    await self._evict_and_close(ctx.session_id, sess)
+                    continue
+                ws = await self._ensure_session_ws(ctx.session_id, sess)
+                reusing = sess.turns_used >= 1
+                state = _TurnReceiveState()
+                try:
+                    raw_text, asr_text = await self._execute_audio_stream_ws_turn(
+                        ws,
+                        ctx,
+                        mode=mode,
+                        audio_bytes=audio_bytes,
+                        sample_rate_hz=sample_rate_hz,
+                        incremental=reusing,
+                        state=state,
+                        deadline=deadline,
+                        sess=sess,
+                    )
+                except asyncio.CancelledError:
+                    await self._handle_turn_cancelled(ctx.session_id, sess, state)
+                    raise
+                except _TurnCancelledByClient as exc:
+                    await self._finish_session_turn(
+                        ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                    )
+                    raise PlannerError("Duplex turn cancelled") from exc
+                except asyncio.TimeoutError as exc:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise PlannerError("Duplex realtime turn timed out") from exc
+                except (websockets.ConnectionClosed, OSError) as exc:
+                    was_closed = sess.closed
+                    await self._evict_and_close(ctx.session_id, sess)
+                    if not was_closed and reusing and not rebuilt and not state.saw_response_event:
+                        rebuilt = True
+                        continue
+                    raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+                except PlannerError:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise
+                except Exception as exc:
+                    await self._evict_and_close(ctx.session_id, sess)
+                    raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
+
+                await self._finish_session_turn(
+                    ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                )
+                return raw_text, asr_text
+
+    async def stream_audio_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        pcm16: bytes,
+        sample_rate_hz: int = 16000,
+    ) -> tuple[str, PlannerResult | None]:
+        """Stream PCM16 speech natively over the persistent Realtime WS and decode Stage-0/1."""
+        if not self.supports_native_audio_stream():
+            raise PlannerError(
+                "Native audio streaming requires aura_silent profile with "
+                "persistent_session and native_audio_input enabled"
+            )
+        if sample_rate_hz <= 0:
+            raise PlannerError(f"Invalid sample_rate_hz for native audio stream: {sample_rate_hz}")
+        sid = (ctx.session_id or "").strip()
+        if not sid or sid == "stateless":
+            raise PlannerError("Native audio streaming requires a stateful session_id")
+        if not pcm16 or len(pcm16) < 2:
+            return "", None
+
+        t0 = time.perf_counter()
+        effective_mode = self._resolve_turn_mode(ctx)
+        aligned_len = len(pcm16) - (len(pcm16) % 2)
+        audio_bytes = pcm16[:aligned_len]
+        deadline = time.monotonic() + self.settings.turn_timeout_s
+
+        await self.cancel_inflight(sid)
+        raw_text, asr_text = await self._run_persistent_audio_turn(
+            ctx,
+            mode=effective_mode,
+            audio_bytes=audio_bytes,
+            sample_rate_hz=sample_rate_hz,
+            deadline=deadline,
+        )
+        transcript = asr_text.strip()
+        if not transcript:
+            return "", None
+        if is_stop_phrase(transcript):
+            return transcript, None
+        if ctx.utterance_id:
+            self.utterance_cache.put(ctx.session_id, ctx.revision, ctx.utterance_id, transcript)
+
+        def _mark_goal_sent() -> None:
+            cur_sess = self._sessions.get(sid)
+            if cur_sess is not None and not cur_sess.closed:
+                cur_sess.last_goal = transcript
+
+        cleaned_text = strip_duplex_control_tags(raw_text)
+        if is_silent_output(cleaned_text):
+            _mark_goal_sent()
+            return (
+                transcript,
+                self._make_result(
+                    DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                    t0=t0,
+                    raw_text=raw_text,
+                ),
+            )
+
+        if effective_mode == "dual":
+            _mark_goal_sent()
+            grounded = await self._plan_dual_grounding(
+                ctx, cleaned_text=cleaned_text, effective_goal=transcript, t0=t0
+            )
+            return transcript, grounded
+
+        try:
+            action = self._parse_single_action(
+                cleaned_text, mode=effective_mode, platform_os=ctx.platform_os
+            )
+            _mark_goal_sent()
+            return transcript, self._make_result(action, t0=t0, raw_text=raw_text)
+        except ProtocolError as exc:
+            retry_note = self._parse_retry_note(exc, mode=effective_mode)
+            retry_ctx = _build_retry_ctx(
+                ctx,
+                retry_note=retry_note,
+                effective_goal=transcript,
+                drop_audio=True,
+            )
+            retry_raw, _ = await self._run_realtime_turn(
+                retry_ctx, mode=effective_mode, force_respond=True
+            )
+            retry_cleaned = strip_duplex_control_tags(retry_raw)
+            if is_silent_output(retry_cleaned):
+                return (
+                    transcript,
+                    self._make_result(
+                        DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                        t0=t0,
+                        raw_text=retry_raw,
+                    ),
+                )
+            try:
+                retry_action = self._parse_single_action(
+                    retry_cleaned, mode=effective_mode, platform_os=ctx.platform_os
+                )
+            except ProtocolError:
+                return transcript, None
+            return transcript, self._make_result(retry_action, t0=t0, raw_text=retry_raw)
+
     def _resolve_silent_turn(
         self,
         ctx: TurnContext,
@@ -985,9 +1394,21 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if effective_mode == "dual":
             return steering or effective_goal, None
         if (not has_progress or bool(steering)) and not silent_retried:
+            if steering:
+                retry_note = (
+                    _SKYDIVE_STEER_SILENT_RETRY_NOTE
+                    if self._uses_skydive_17(effective_mode)
+                    else _STEER_SILENT_RETRY_NOTE
+                )
+            else:
+                retry_note = (
+                    _SKYDIVE_SILENT_RETRY_NOTE
+                    if self._uses_skydive_17(effective_mode)
+                    else _SILENT_RETRY_NOTE
+                )
             return None, _build_retry_ctx(
                 ctx,
-                retry_note=_SILENT_RETRY_NOTE,
+                retry_note=retry_note,
                 effective_goal=effective_goal,
                 drop_audio=has_asr,
             )
@@ -1007,7 +1428,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
         last_exc: ProtocolError | None = None
         parse_attempts = 0
         silent_retried = False
-        force_respond_override: bool | None = False if is_passive_only else None
+        force_respond_override: bool | None = (
+            False if is_passive_only else (True if steering else None)
+        )
 
         while True:
             raw_text, asr_text = await self._run_realtime_turn(
@@ -1049,18 +1472,16 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
 
             try:
-                action = parse_action_payload(cleaned_text)
+                action = self._parse_single_action(
+                    cleaned_text, mode=effective_mode, platform_os=ctx.platform_os
+                )
                 return self._make_result(action, t0=t0, raw_text=raw_text)
             except ProtocolError as exc:
                 last_exc = exc
                 if parse_attempts >= max_parse_retries:
                     break
                 parse_attempts += 1
-                retry_note = (
-                    f"Previous output failed schema validation ({exc}). "
-                    "Respond with ONLY one valid mysky.v1 JSON action object using integer "
-                    "coordinates in [0, 1000]."
-                )
+                retry_note = self._parse_retry_note(exc, mode=effective_mode)
                 turn_ctx = _build_retry_ctx(
                     ctx,
                     retry_note=retry_note,
@@ -1068,7 +1489,16 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     drop_audio=has_asr,
                 )
 
+        if self._uses_skydive_17(effective_mode):
+            raise PlannerError(
+                f"Duplex model emitted invalid Skydive-17 action: {last_exc}"
+            ) from last_exc
         raise PlannerError(f"Duplex model emitted invalid action JSON: {last_exc}") from last_exc
+
+
+def _frame_digest_and_b64(frame: FrameRecord) -> tuple[str, str]:
+    digest = frame.digest.strip() or hashlib.sha256(frame.jpeg_bytes).hexdigest()[:16]
+    return digest, base64.b64encode(frame.jpeg_bytes).decode("ascii")
 
 
 async def _send_json(ws: Any, payload: dict[str, Any]) -> None:

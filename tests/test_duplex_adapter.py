@@ -15,7 +15,7 @@ import websockets
 from fastapi.testclient import TestClient
 
 from mysky.client import MySkyController
-from mysky.config import AppSettings, ModelSettings, SafetySettings
+from mysky.config import ActionFormat, AppSettings, ModelSettings, SafetySettings
 from mysky.duplex import (
     DuplexMode,
     DuplexProfile,
@@ -137,6 +137,7 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
             model="aura-test-model",
             profile="aura_silent",
             mode="single",
+            action_format="json",
             temperature=0.0,
             force_respond=True,
         )
@@ -276,15 +277,18 @@ async def test_offline_duplex_bench_single_and_dual_profiles() -> None:
         ("minicpm_tdm", "single"),
         ("minicpm_tdm", "dual"),
     )
-    for profile, mode in cases:
-        report = await run_duplex_bench(profile=profile, mode=mode)
-        assert report["silent_gate_noop"] is True
-        assert report["confirm_clicks"] == 1
-        assert report["audio_uploads"] == 1
-        assert report["ws_connections"] == 1
-        assert report["utterance_cache_entries"] == 1
-        assert report["step1_action"] == "click"
-        assert report["step2_action"] == "done"
+    formats: tuple[ActionFormat, ...] = ("skydive_17", "json")
+    for action_format in formats:
+        for profile, mode in cases:
+            report = await run_duplex_bench(profile=profile, mode=mode, action_format=action_format)
+            assert report["action_format"] == action_format
+            assert report["silent_gate_noop"] is True
+            assert report["confirm_clicks"] == 1
+            assert report["audio_uploads"] == 1
+            assert report["ws_connections"] == 1
+            assert report["utterance_cache_entries"] == 1
+            assert report["step1_action"] == "click"
+            assert report["step2_action"] == "done"
 
 
 def test_gateway_healthz_reports_duplex_metadata() -> None:
@@ -492,7 +496,10 @@ async def test_response_id_mismatch_is_rejected_while_matching_id_succeeds() -> 
         async with websockets.serve(handler, "127.0.0.1", 0) as backend:
             bport = backend.sockets[0].getsockname()[1]
             planner = RealtimeDuplexPlanner(
-                DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
+                )
             )
             frame = VirtualDesktopRuntime().capture_frame(1)
             ctx = TurnContext("s-id", 1, 1, "Click", frame)
@@ -562,7 +569,9 @@ async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_witho
             bport = backend.sockets[0].getsockname()[1]
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
-                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1", max_parse_retries=2
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
+                    max_parse_retries=2,
                 )
             )
             frame = VirtualDesktopRuntime().capture_frame(1)
@@ -669,6 +678,7 @@ async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partia
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
                     max_parse_retries=0,
                 )
             )
@@ -769,6 +779,7 @@ async def test_single_gateway_dynamic_switching_between_single_aura_and_dual_bra
             model="AURA_2",
             profile="aura_silent",
             mode="single",
+            action_format="json",
         )
         planner = RealtimeDuplexPlanner(duplex_cfg, grounding_planner=grounder)
         gw_cfg = AppSettings(
@@ -1041,6 +1052,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
                     max_parse_retries=0,
                 )
             )
@@ -1181,6 +1193,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
                     max_parse_retries=0,
                 )
             )
@@ -1240,6 +1253,7 @@ async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dua
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
                 mode="single",
+                action_format="json",
                 force_respond=False,
                 max_parse_retries=0,
             )
@@ -1464,6 +1478,7 @@ async def test_persistent_ws_reuses_single_connection_for_aura_and_tdm_with_delt
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
                 mode="single",
+                action_format="json",
             )
         )
         old_receipt = {
@@ -1533,6 +1548,7 @@ async def test_persistent_ws_reuses_single_connection_for_aura_and_tdm_with_delt
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="minicpm_tdm",
                 mode="single",
+                action_format="json",
             )
         )
         for step in (1, 2, 3):
@@ -1590,6 +1606,7 @@ async def test_persistent_ws_rebases_on_revision_mode_max_turns_and_cleans_up_on
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
                 mode="single",
+                action_format="json",
                 max_session_turns=2,
             ),
             grounding_planner=ScriptedPlanner(),
@@ -1676,7 +1693,10 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
     async with websockets.serve(_drop_on_reuse_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         r1 = await planner.plan(TurnContext("s-drop", 1, 1, "Click CONFIRM", frame))
         r2 = await planner.plan(TurnContext("s-drop", 1, 2, "Click CONFIRM", frame))
@@ -1728,7 +1748,10 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
     async with websockets.serve(_midstream_drop_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         await planner.plan(TurnContext("s-mid", 1, 1, "Click CONFIRM", frame))
         with pytest.raises(PlannerError, match="connection failed"):
@@ -1839,7 +1862,9 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
             bport = backend.sockets[0].getsockname()[1]
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
-                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1", max_parse_retries=0
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
+                    max_parse_retries=0,
                 )
             )
             await planner.plan(TurnContext(f"s-p-{label}", 1, 1, "Click CONFIRM", frame))
@@ -1904,6 +1929,7 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
                 mode="single",
+                action_format="json",
                 force_respond=True,
                 max_parse_retries=0,
             )
@@ -2032,7 +2058,10 @@ async def test_cancel_inflight_and_cancelled_error_drain_keep_or_evict_ws() -> N
     async with websockets.serve(_cancellable_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         slow_task = asyncio.create_task(
             planner.plan(TurnContext("s-cancel", 1, 1, "SLOW_GEN task", frame))
@@ -2125,7 +2154,10 @@ async def test_cancel_inflight_and_cancelled_error_drain_keep_or_evict_ws() -> N
     async with websockets.serve(_hanging_cancel_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         hang_task = asyncio.create_task(
             planner.plan(TurnContext("s-hang", 1, 1, "HANG_CANCEL", frame))
@@ -2182,6 +2214,7 @@ async def test_persistent_session_disabled_and_stateless_fallback_to_ephemeral_w
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 persistent_session=False,
+                action_format="json",
             )
         )
         await ephemeral_planner.plan(TurnContext("s-eph", 1, 1, "Turn 1", frame))
@@ -2194,6 +2227,7 @@ async def test_persistent_session_disabled_and_stateless_fallback_to_ephemeral_w
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 persistent_session=True,
+                action_format="json",
             )
         )
         await persistent_planner.plan(TurnContext("", 1, 1, "Empty sid", frame))
@@ -2257,7 +2291,10 @@ async def test_aura_silent_accepts_static_text_audio_capability_and_enforces_run
         async with websockets.serve(_static_cap_handler, "127.0.0.1", 0) as backend:
             bport = backend.sockets[0].getsockname()[1]
             planner = RealtimeDuplexPlanner(
-                DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
+                )
             )
             r1 = await planner.plan(TurnContext("s-cap", 1, 1, "Click CONFIRM", frame))
             r2 = await planner.plan(TurnContext("s-cap", 1, 2, "Click CONFIRM", frame))
@@ -2311,7 +2348,10 @@ async def test_aura_silent_accepts_static_text_audio_capability_and_enforces_run
     async with websockets.serve(_cap_then_audio_leak_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         with pytest.raises(PlannerError, match="unexpected audio"):
             await planner.plan(TurnContext("s-leak", 1, 1, "Click CONFIRM", frame))
@@ -2500,7 +2540,10 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
     async with websockets.serve(_replay_completed_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         r1 = await planner.plan(TurnContext("s-rid-1", 1, 1, "Click CONFIRM", frame))
         assert r1.action.kind is ActionKind.CLICK
@@ -2592,7 +2635,10 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
     async with websockets.serve(_replay_cancelled_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         t1 = asyncio.create_task(planner.plan(TurnContext("s-rid-2", 1, 1, "Initial goal", frame)))
         await asyncio.wait_for(cancel_ready.wait(), timeout=2.0)
@@ -2638,7 +2684,10 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
     async with websockets.serve(_idless_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         a1 = await planner.plan(TurnContext("s-idless", 1, 1, "Click", frame))
         a2 = await planner.plan(TurnContext("s-idless", 1, 2, "Click", frame))
@@ -2733,7 +2782,10 @@ async def test_cancel_drain_rejects_malformed_or_audio_payloads_and_first_turn_c
         async with websockets.serve(_dirty_drain_handler, "127.0.0.1", 0) as backend:
             bport = backend.sockets[0].getsockname()[1]
             planner = RealtimeDuplexPlanner(
-                DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+                DuplexSettings(
+                    ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    action_format="json",
+                )
             )
             task = asyncio.create_task(
                 planner.plan(TurnContext(f"s-dirty-{label}", 1, 1, "Slow goal", frame))
@@ -2787,7 +2839,10 @@ async def test_cancel_drain_rejects_malformed_or_audio_payloads_and_first_turn_c
     async with websockets.serve(_first_turn_cancel_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                action_format="json",
+            )
         )
         t1 = asyncio.create_task(
             planner.plan(TurnContext("s-goal-keep", 1, 1, "Open Settings", frame))
@@ -2830,3 +2885,884 @@ def test_openai_compat_build_request_body_renders_steering_text() -> None:
     )
     prompt_no_steer = body_no_steer["messages"][1]["content"][0]["text"]
     assert "Live user steering:" not in prompt_no_steer
+
+
+def test_duplex_action_format_native_audio_and_video_fps_config_and_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mysky.cli import build_parser, main
+
+    for key in (
+        "MYSKY_DUPLEX_ACTION_FORMAT",
+        "MYSKY_DUPLEX_NATIVE_AUDIO",
+        "MYSKY_VIDEO_STREAM_FPS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    defaults = DuplexSettings.from_env()
+    assert defaults.action_format == "skydive_17"
+    assert defaults.native_audio_input is True
+    assert defaults.video_stream_fps == 1.5
+
+    monkeypatch.setenv("MYSKY_DUPLEX_ACTION_FORMAT", "json")
+    monkeypatch.setenv("MYSKY_DUPLEX_NATIVE_AUDIO", "false")
+    monkeypatch.setenv("MYSKY_VIDEO_STREAM_FPS", "9.5")
+    custom = DuplexSettings.from_env()
+    assert custom.action_format == "json"
+    assert custom.native_audio_input is False
+    assert custom.video_stream_fps == 4.0
+
+    monkeypatch.setenv("MYSKY_VIDEO_STREAM_FPS", "-2.0")
+    assert DuplexSettings.from_env().video_stream_fps == 0.0
+
+    monkeypatch.setenv("MYSKY_VIDEO_STREAM_FPS", "nan")
+    with pytest.raises(ValueError, match="MYSKY_VIDEO_STREAM_FPS"):
+        DuplexSettings.from_env()
+    monkeypatch.delenv("MYSKY_VIDEO_STREAM_FPS")
+
+    monkeypatch.setenv("MYSKY_DUPLEX_ACTION_FORMAT", "xml")
+    with pytest.raises(ValueError, match="MYSKY_DUPLEX_ACTION_FORMAT"):
+        DuplexSettings.from_env()
+    monkeypatch.delenv("MYSKY_DUPLEX_ACTION_FORMAT")
+
+    parser = build_parser()
+    gw_args = parser.parse_args(
+        [
+            "gateway",
+            "--duplex-action-format",
+            "json",
+            "--no-duplex-native-audio",
+            "--duplex-video-stream-fps",
+            "2.5",
+        ]
+    )
+    assert gw_args.duplex_action_format == "json"
+    assert gw_args.duplex_native_audio is False
+    assert gw_args.duplex_video_stream_fps == 2.5
+
+    bench_args = parser.parse_args(
+        [
+            "duplex-bench",
+            "--duplex-action-format",
+            "json",
+            "--no-duplex-native-audio",
+            "--duplex-video-stream-fps",
+            "0.5",
+        ]
+    )
+    assert bench_args.duplex_action_format == "json"
+    assert bench_args.duplex_native_audio is False
+    assert bench_args.duplex_video_stream_fps == 0.5
+
+    assert main(["gateway", "--duplex-video-stream-fps", "5.0"]) == 2
+    assert main(["duplex-bench", "--duplex-video-stream-fps", "-0.1"]) == 2
+
+    # supports_native_audio_stream truth table
+    assert ScriptedPlanner().supports_native_audio_stream() is False
+    assert (
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="aura_silent", persistent_session=True, native_audio_input=True)
+        ).supports_native_audio_stream()
+        is True
+    )
+    assert (
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="aura_silent", persistent_session=True, native_audio_input=False)
+        ).supports_native_audio_stream()
+        is False
+    )
+    assert (
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="aura_silent", persistent_session=False, native_audio_input=True)
+        ).supports_native_audio_stream()
+        is False
+    )
+    assert (
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="minicpm_tdm", persistent_session=True, native_audio_input=True)
+        ).supports_native_audio_stream()
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_skydive17_single_brain_default_prompt_float_coords_and_bare_click_retry() -> None:
+    seen_updates: list[dict[str, Any]] = []
+    commit_count = 0
+
+    async def _skydive_handler(ws: Any) -> None:
+        nonlocal commit_count
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                seen_updates.append(msg["session"])
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                commit_count += 1
+                if commit_count == 1:
+                    # Bare click without move X,Y must trigger auto-retry!
+                    delta = "<|respond|>click"
+                elif commit_count == 2:
+                    # Float coordinates (e.g. 498.0,731.0) must parse cleanly to (498, 731).
+                    delta = "<|respond|>move 498.0,731.0\nclick"
+                else:
+                    delta = "<|respond|>stop"
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    rt = VirtualDesktopRuntime()
+    frame1 = rt.capture_frame(1)
+    frame2 = rt.capture_frame(2)
+
+    async with websockets.serve(_skydive_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        # Default action_format is skydive_17!
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                max_parse_retries=1,
+            )
+        )
+        r1 = await planner.plan(
+            TurnContext(
+                session_id="s-sky",
+                revision=1,
+                step=1,
+                goal="Click CONFIRM",
+                frame=frame1,
+                platform_os="Darwin",
+            )
+        )
+        assert r1.action.kind is ActionKind.CLICK
+        assert r1.action.target is not None
+        assert (r1.action.target.x, r1.action.target.y) == (498, 731)
+
+        receipt = {"action": {"kind": "click", "x": 498, "y": 731}, "ok": True, "detail": "ok"}
+        r2 = await planner.plan(
+            TurnContext(
+                session_id="s-sky",
+                revision=1,
+                step=2,
+                goal="Click CONFIRM",
+                frame=frame2,
+                history=(receipt,),
+                platform_os="Darwin",
+            )
+        )
+        assert r2.action.kind is ActionKind.DONE
+        await planner.close()
+
+    assert commit_count == 3
+    sys_prompt = seen_updates[0]["extra_body"]["aura_system_prompt"]
+    assert "Skydive-17" in sys_prompt
+    assert "{" not in sys_prompt and "}" not in sys_prompt
+    assert seen_updates[0]["extra_body"]["disable_tts"] is True
+    # Turn 1 user prompt and retry/step-2 delta prompts contain zero JSON braces
+    for upd in seen_updates:
+        u_txt = upd["extra_body"]["aura_user_text"]
+        assert "{" not in u_txt and "}" not in u_txt
+        assert upd["extra_body"]["disable_tts"] is True
+    assert "preceding move X,Y" in seen_updates[1]["extra_body"]["aura_user_text"]
+    assert "move 498,731; click [ok]" in seen_updates[2]["extra_body"]["aura_user_text"]
+
+
+@pytest.mark.asyncio
+async def test_push_video_frame_two_frame_ring_dedup_lru_and_cleanup() -> None:
+    from mysky.protocol import FrameRecord
+
+    seen_video_frames: list[list[str]] = []
+
+    async def _handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.append":
+                seen_video_frames.append(list(msg["video_frames"]))
+            elif mtype == "input_audio_buffer.commit":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": "<|respond|>move 500,500\nclick",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    def _mk_frame(seq: int, payload: bytes, digest: str) -> FrameRecord:
+        return FrameRecord(
+            frame_seq=seq,
+            captured_ms=seq * 1000,
+            width=640,
+            height=480,
+            jpeg_bytes=payload,
+            digest=digest,
+        )
+
+    f1 = _mk_frame(1, b"frame-one", "d1")
+    f2 = _mk_frame(2, b"frame-two", "d2")
+    f3 = _mk_frame(3, b"frame-three", "d3")
+    f4 = _mk_frame(4, b"frame-four", "d4")
+
+    # Base VisionPlanner default returns False
+    assert await ScriptedPlanner().push_video_frame("s", f1) is False
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        # Pre-session pending LRU cap (max 16 sessions)
+        for i in range(18):
+            assert await planner.push_video_frame(f"lru-{i}", f1) is True
+        assert len(planner._pending_video_rings) == 16
+        assert "lru-0" not in planner._pending_video_rings
+        assert "lru-1" not in planner._pending_video_rings
+        assert "lru-17" in planner._pending_video_rings
+
+        # Push 3 distinct frames + 1 duplicate before session starts -> ring keeps latest 2 [f2, f3]
+        assert await planner.push_video_frame("s-vid", f1) is True
+        assert await planner.push_video_frame("s-vid", f2) is True
+        assert await planner.push_video_frame("s-vid", f2) is False  # deduplicated
+        assert await planner.push_video_frame("s-vid", f3) is True
+
+        await planner.plan(TurnContext("s-vid", 1, 1, "Click button", f3))
+        assert len(seen_video_frames) == 1
+        assert seen_video_frames[0] == [
+            base64.b64encode(b"frame-two").decode("ascii"),
+            base64.b64encode(b"frame-three").decode("ascii"),
+        ]
+
+        # Push f4 onto active session, then duplicate f4 -> next turn sends [f3, f4]
+        assert await planner.push_video_frame("s-vid", f4) is True
+        assert await planner.push_video_frame("s-vid", f4) is False
+        await planner.plan(TurnContext("s-vid", 1, 2, "Click button", f4))
+        assert seen_video_frames[1] == [
+            base64.b64encode(b"frame-three").decode("ascii"),
+            base64.b64encode(b"frame-four").decode("ascii"),
+        ]
+
+        # Reset / close clears pending rings
+        assert await planner.push_video_frame("s-temp", f1) is True
+        planner.on_revision_reset("s-temp", 2)
+        assert "s-temp" not in planner._pending_video_rings
+        await planner.close()
+        assert len(planner._pending_video_rings) == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry() -> None:
+    from mysky.protocol import FrameRecord
+
+    ws_connections = 0
+    append_msgs: list[dict[str, Any]] = []
+    commit_msgs: list[dict[str, Any]] = []
+    update_msgs: list[dict[str, Any]] = []
+    scenario = ["open_app"]
+
+    async def _audio_handler(ws: Any) -> None:
+        nonlocal ws_connections
+        ws_connections += 1
+        retry_seen = False
+        last_user_text = ""
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                update_msgs.append(msg["session"])
+                eb = msg["session"].get("extra_body") or {}
+                last_user_text = str(eb.get("aura_user_text") or "")
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.append":
+                # Mirror real AURA_2 requirement: every append chunk MUST carry video_frames!
+                if not msg.get("video_frames"):
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "error": {
+                                    "code": "invalid_input_modality",
+                                    "message": "This duplex model requires video_frames on input_audio_buffer.append",
+                                },
+                            }
+                        )
+                    )
+                    return
+                append_msgs.append(msg)
+            elif mtype == "input_audio_buffer.commit":
+                commit_msgs.append(msg)
+                mode = scenario[0]
+                if mode == "empty_asr":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "",
+                            }
+                        )
+                    )
+                    await ws.send(json.dumps({"type": "response.listen"}))
+                elif mode == "silent":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "Just watching",
+                            }
+                        )
+                    )
+                    await ws.send(json.dumps({"type": "response.listen"}))
+                elif mode == "open_app":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "Open Safari",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "response_id": "resp-open",
+                                "delta": "<|respond|>hotkey spotlight\nsleep 300\ntext Safari\npress enter",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.done",
+                                "response": {"id": "resp-open", "status": "completed"},
+                            }
+                        )
+                    )
+                elif mode == "prose_then_retry_ok":
+                    if not retry_seen and msg.get("is_speech") is True:
+                        retry_seen = True
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "conversation.item.input_audio_transcription.completed",
+                                    "transcript": "Click the save button",
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_audio_transcript.delta",
+                                    "response_id": "resp-prose",
+                                    "delta": "<|respond|>Sure, I will click the save button for you!",
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.done",
+                                    "response": {"id": "resp-prose", "status": "completed"},
+                                }
+                            )
+                        )
+                    else:
+                        assert "Goal: Click the save button" in last_user_text
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_audio_transcript.delta",
+                                    "response_id": "resp-fixed",
+                                    "delta": "<|respond|>move 640.0,120.0\nclick",
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.done",
+                                    "response": {"id": "resp-fixed", "status": "completed"},
+                                }
+                            )
+                        )
+                elif mode == "prose_always":
+                    if msg.get("is_speech") is True:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "conversation.item.input_audio_transcription.completed",
+                                    "transcript": "Say hi",
+                                }
+                            )
+                        )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": "<|respond|>Hello there!",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+                elif mode == "audio_leak":
+                    await ws.send(
+                        json.dumps({"type": "response.output_audio.delta", "delta": "AAAA"})
+                    )
+                elif mode == "json_mode":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "Click confirm",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": '<|respond|>{"action":"click","x":500,"y":500}',
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+
+    frame_prev = FrameRecord(1, 1000, 640, 480, b"prev-jpeg", "d-prev", window_title="Desktop")
+    frame_now = FrameRecord(2, 2000, 640, 480, b"now-jpeg", "d-now", window_title="Desktop")
+    # 28000 bytes at 16kHz -> 12800 + 12800 + 2400 (3 chunks of <= 400ms each)
+    pcm16_clip = b"\x01\x02" * 14000
+
+    # Unsupported planner raises PlannerError
+    with pytest.raises(PlannerError, match="not supported"):
+        await ScriptedPlanner().stream_audio_turn(
+            TurnContext("s", 1, 1, "", frame_now), pcm16=pcm16_clip
+        )
+
+    async with websockets.serve(_audio_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                persistent_session=True,
+                native_audio_input=True,
+            )
+        )
+        # Seed previous frame into ring so chunk 0 carries 2 frames and chunks 1..2 carry latest!
+        await planner.push_video_frame("s-aud", frame_prev)
+
+        # 1) Valid Stage-1 Skydive-17 OPEN_APP + 3 chunked appends with video_frames on EVERY chunk
+        scenario[0] = "open_app"
+        transcript, res = await planner.stream_audio_turn(
+            TurnContext("s-aud", 1, 1, "", frame_now, utterance_id="utt-a1"),
+            pcm16=pcm16_clip,
+            sample_rate_hz=16000,
+        )
+        assert transcript == "Open Safari"
+        assert res is not None and res.action.kind is ActionKind.OPEN_APP
+        assert res.action.text == "Safari"
+        assert ws_connections == 1
+        assert len(append_msgs) == 3
+        chunk_lens = [len(base64.b64decode(m["audio"])) for m in append_msgs]
+        assert chunk_lens == [12800, 12800, 2400]
+        for idx, m in enumerate(append_msgs):
+            assert m["format"] == "pcm16"
+            assert m["sample_rate_hz"] == 16000
+            assert m["is_speech"] is True
+            assert isinstance(m["video_frames"], list) and len(m["video_frames"]) >= 1
+            assert m["video_frames"][-1] == base64.b64encode(b"now-jpeg").decode("ascii")
+            if idx == 0:
+                assert len(m["video_frames"]) == 2
+            else:
+                assert len(m["video_frames"]) == 1
+        assert commit_msgs[-1] == {"type": "input_audio_buffer.commit", "is_speech": True}
+
+        # 2) Stage-0 empty transcript -> ("", None) on the SAME persistent WS
+        scenario[0] = "empty_asr"
+        t_empty, r_empty = await planner.stream_audio_turn(
+            TurnContext("s-aud", 1, 2, "", frame_now), pcm16=b"\x01\x02" * 600
+        )
+        assert (t_empty, r_empty) == ("", None)
+        assert ws_connections == 1
+
+        # 3) Stage-1 silent -> (transcript, NOOP("duplex_silent_gate"))
+        scenario[0] = "silent"
+        t_sil, r_sil = await planner.stream_audio_turn(
+            TurnContext("s-aud", 1, 3, "", frame_now), pcm16=b"\x01\x02" * 600
+        )
+        assert t_sil == "Just watching"
+        assert r_sil is not None and r_sil.action.kind is ActionKind.NOOP
+        assert r_sil.action.reason == "duplex_silent_gate"
+        assert ws_connections == 1
+
+        # 4) Stage-1 natural-language prose -> 1 automatic retry on SAME persistent WS -> CLICK(640, 120)
+        scenario[0] = "prose_then_retry_ok"
+        t_fix, r_fix = await planner.stream_audio_turn(
+            TurnContext("s-aud", 1, 4, "", frame_now), pcm16=b"\x01\x02" * 600
+        )
+        assert t_fix == "Click the save button"
+        assert r_fix is not None and r_fix.action.kind is ActionKind.CLICK
+        assert r_fix.action.target is not None
+        assert (r_fix.action.target.x, r_fix.action.target.y) == (640, 120)
+        assert ws_connections == 1
+
+        # 5) Stage-1 prose still unparseable after retry -> preserves transcript and returns None
+        scenario[0] = "prose_always"
+        t_prose, r_prose = await planner.stream_audio_turn(
+            TurnContext("s-aud", 1, 5, "", frame_now), pcm16=b"\x01\x02" * 600
+        )
+        assert t_prose == "Say hi"
+        assert r_prose is None
+        assert ws_connections == 1
+
+        # 6) Runtime zero-audio output guard still fails closed in stream_audio_turn
+        scenario[0] = "audio_leak"
+        with pytest.raises(PlannerError, match="unexpected audio"):
+            await planner.stream_audio_turn(
+                TurnContext("s-aud", 1, 6, "", frame_now), pcm16=b"\x01\x02" * 600
+            )
+        await planner.close()
+
+        # 7) Backward-compatible action_format="json" in stream_audio_turn
+        json_planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                action_format="json",
+            )
+        )
+        scenario[0] = "json_mode"
+        t_json, r_json = await json_planner.stream_audio_turn(
+            TurnContext("s-aud-json", 1, 1, "", frame_now), pcm16=b"\x01\x02" * 600
+        )
+        assert t_json == "Click confirm"
+        assert r_json is not None and r_json.action.kind is ActionKind.CLICK
+        await json_planner.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_1_single_mode_steering_forces_respond_and_retries_silent_with_history() -> None:
+    """P1-1: live steering with prior mutating history forces aura_force_respond=True and retries silence."""
+    seen_updates: list[dict[str, Any]] = []
+    commit_count = 0
+
+    async def _steer_handler(ws: Any) -> None:
+        nonlocal commit_count
+        last_user_text = ""
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                eb = msg["session"].get("extra_body") or {}
+                seen_updates.append(eb)
+                last_user_text = str(eb.get("aura_user_text") or "")
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                commit_count += 1
+                if commit_count == 1:
+                    delta = "<|respond|>move 500,500\nclick"
+                elif commit_count == 2:
+                    # Simulate model erroneously emitting silence on steered turn despite progress
+                    await ws.send(json.dumps({"type": "response.listen"}))
+                    continue
+                else:
+                    assert "has NOT been executed yet" in last_user_text
+                    delta = "<|respond|>press enter\ntext 第二行测试内容"
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    rt = VirtualDesktopRuntime()
+    frame = rt.capture_frame(1)
+    prior_receipt = ({"action": {"kind": "click", "x": 500, "y": 500}, "ok": True},)
+
+    async with websockets.serve(_steer_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                force_respond=False,
+                max_parse_retries=0,
+            )
+        )
+        r1 = await planner.plan(TurnContext("s-steer-p1", 1, 1, "Write line 1", frame))
+        assert r1.action.kind is ActionKind.CLICK
+
+        # Mid-task live steering with existing mutating progress and settings.force_respond=False:
+        # must force aura_force_respond=True, include Action required in delta prompt, and retry silence.
+        r2 = await planner.plan(
+            TurnContext(
+                "s-steer-p1",
+                1,
+                2,
+                "Write line 1 | 换行并继续输入 第二行测试内容",
+                frame,
+                history=prior_receipt,
+                steering_text="换行并继续输入 第二行测试内容",
+            )
+        )
+        assert r2.action.kind is ActionKind.HOTKEY
+        assert r2.action.keys == ("enter",)
+        await planner.close()
+
+    assert commit_count == 3
+    assert seen_updates[1]["aura_force_respond"] is True
+    assert "Do NOT output <|silent|>" in seen_updates[1]["aura_user_text"]
+    assert seen_updates[2]["aura_force_respond"] is True
+    assert "has NOT been executed yet" in seen_updates[2]["aura_user_text"]
+
+
+@pytest.mark.asyncio
+async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while_cold_fails_fast() -> (
+    None
+):
+    """P0-2: reused persistent WS drains stale trailing response.done/listen; cold/audio/new-response fail fast."""
+    frame = VirtualDesktopRuntime().capture_frame(1)
+
+    # 1) Reused WS: Turn 2 receives stale trailing response.done (retired + id-less) & response.listen
+    #    before session.updated -> safely drained, single WS reused, Turn 2 succeeds!
+    ws_count = 0
+
+    async def _stale_drain_handler(ws: Any) -> None:
+        nonlocal ws_count
+        ws_count += 1
+        turn_no = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                turn_no += 1
+                if turn_no == 2:
+                    # Interleaved trailing terminal events from previous passive/wait turn
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.done",
+                                "response": {"id": "resp-prev-1", "status": "completed"},
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+                    await ws.send(json.dumps({"type": "response.listen"}))
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                rid = f"resp-prev-{turn_no}"
+                delta = "<|respond|>move 500,500\nclick" if turn_no == 1 else "<|respond|>stop"
+                await ws.send(json.dumps({"type": "response.created", "response": {"id": rid}}))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "response_id": rid,
+                            "delta": delta,
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps(
+                        {"type": "response.done", "response": {"id": rid, "status": "completed"}}
+                    )
+                )
+
+    async with websockets.serve(_stale_drain_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        r1 = await planner.plan(TurnContext("s-stale-ok", 1, 1, "Click CONFIRM", frame))
+        r2 = await planner.plan(TurnContext("s-stale-ok", 1, 2, "Click CONFIRM", frame))
+        assert r1.action.kind is ActionKind.CLICK
+        assert r2.action.kind is ActionKind.DONE
+        assert ws_count == 1
+        await planner.close()
+
+    # 2) Reused WS MUST still fail fast if a brand-new response.created precedes response.done
+    #    before session.updated, or if cold connection emits response.listen/response.done.
+    async def _new_resp_before_ack_handler(ws: Any) -> None:
+        turn_no = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                turn_no += 1
+                if turn_no == 2:
+                    await ws.send(
+                        json.dumps(
+                            {"type": "response.created", "response": {"id": "resp-brand-new"}}
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.done",
+                                "response": {"id": "resp-brand-new", "status": "completed"},
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+                else:
+                    await ws.send(
+                        json.dumps({"type": "session.updated", "session": msg["session"]})
+                    )
+            elif mtype == "input_audio_buffer.commit":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": "<|respond|>move 500,500\nclick",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_new_resp_before_ack_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        await planner.plan(TurnContext("s-new-premature", 1, 1, "Click CONFIRM", frame))
+        with pytest.raises(PlannerError, match=r"premature output.*response\.done"):
+            await planner.plan(TurnContext("s-new-premature", 1, 2, "Click CONFIRM", frame))
+        await planner.close()
+
+    # 3) Cold connection emitting response.listen before session.updated still fails fast!
+    async def _cold_listen_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "session.update":
+                await ws.send(json.dumps({"type": "response.listen"}))
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+
+    async with websockets.serve(_cold_listen_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        with pytest.raises(PlannerError, match=r"premature output.*response\.listen"):
+            await planner.plan(TurnContext("s-cold-listen", 1, 1, "Click CONFIRM", frame))
+        await planner.close()
+
+    # 4) Cold connection emitting response.created before session.updated fails fast immediately!
+    async def _cold_created_handler(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "session.update":
+                await ws.send(
+                    json.dumps({"type": "response.created", "response": {"id": "resp-cold"}})
+                )
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+
+    async with websockets.serve(_cold_created_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+        with pytest.raises(PlannerError, match=r"premature output.*response\.created"):
+            await planner.plan(TurnContext("s-cold-created", 1, 1, "Click CONFIRM", frame))
+        await planner.close()
+
+
+@pytest.mark.asyncio
+async def test_neon_b3_and_p2_empty_video_frame_rejected_and_stop_phrase_short_circuits() -> None:
+    """Neon B3 & P2: never send empty video_frames=[''], and stop-phrase ASR skips Stage-1 retry."""
+    from mysky.protocol import FrameRecord
+
+    seen_client_msgs: list[dict[str, Any]] = []
+    commit_count = 0
+
+    async def _handler(ws: Any) -> None:
+        nonlocal commit_count
+        async for raw in ws:
+            msg = json.loads(raw)
+            seen_client_msgs.append(msg)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                commit_count += 1
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "transcript": "停下",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": "<|respond|>好的，我马上停下来。",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    empty_frame = FrameRecord(1, 1000, 640, 480, b"", "d-empty", window_title="Desktop")
+    valid_frame = FrameRecord(2, 2000, 640, 480, b"valid-jpeg", "d-valid", window_title="Desktop")
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+        )
+
+        # 1) Empty jpeg_bytes with no buffered video frame must fail fast without sending video_frames=[""]
+        with pytest.raises(PlannerError, match="without a valid video frame"):
+            await planner.stream_audio_turn(
+                TurnContext("s-empty-vid", 1, 1, "", empty_frame),
+                pcm16=b"\x01\x02" * 600,
+            )
+        assert seen_client_msgs == []
+
+        with pytest.raises(PlannerError, match="without a valid video frame"):
+            await planner.plan(TurnContext("s-empty-plan", 1, 1, "Click", empty_frame))
+        assert seen_client_msgs == []
+
+        # 2) If a valid frame was previously pushed into ring, empty_frame does NOT pollute ring with ""
+        assert await planner.push_video_frame("s-stop-sc", valid_frame) is True
+        transcript, res = await planner.stream_audio_turn(
+            TurnContext("s-stop-sc", 1, 1, "", empty_frame, utterance_id="utt-stop"),
+            pcm16=b"\x01\x02" * 600,
+        )
+        # 3) Stop-phrase transcript ("停下") short-circuits to ("停下", None) with zero parse retry!
+        assert transcript == "停下"
+        assert res is None
+        assert commit_count == 1
+        appends = [m for m in seen_client_msgs if m.get("type") == "input_audio_buffer.append"]
+        assert len(appends) == 1
+        assert appends[0]["video_frames"] == [base64.b64encode(b"valid-jpeg").decode("ascii")]
+        assert planner.utterance_cache.get("s-stop-sc", 1, "utt-stop") is None
+        await planner.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
 DuplexMode = Literal["single", "dual"]
+ActionFormat = Literal["skydive_17", "json"]
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -303,6 +305,9 @@ class DuplexSettings:
     max_parse_retries: int = 1
     persistent_session: bool = True
     max_session_turns: int = 20
+    action_format: ActionFormat = "skydive_17"
+    native_audio_input: bool = True
+    video_stream_fps: float = 1.5
 
     @classmethod
     def from_env(cls) -> DuplexSettings:
@@ -314,6 +319,14 @@ class DuplexSettings:
             DuplexMode,
             _env_choice("MYSKY_DUPLEX_MODE", ("single", "dual"), "single"),
         )
+        action_format = cast(
+            ActionFormat,
+            _env_choice("MYSKY_DUPLEX_ACTION_FORMAT", ("skydive_17", "json"), "skydive_17"),
+        )
+        raw_video_fps = _env_float("MYSKY_VIDEO_STREAM_FPS", 1.5)
+        if not math.isfinite(raw_video_fps):
+            raise ValueError(f"Invalid MYSKY_VIDEO_STREAM_FPS={raw_video_fps!r}; must be finite")
+        video_stream_fps = max(0.0, min(4.0, raw_video_fps))
         return cls(
             ws_url=_env_str(
                 "MYSKY_DUPLEX_WS_URL", "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
@@ -330,6 +343,9 @@ class DuplexSettings:
             max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 1))),
             persistent_session=_env_bool("MYSKY_DUPLEX_PERSISTENT_SESSION", True),
             max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
+            action_format=action_format,
+            native_audio_input=_env_bool("MYSKY_DUPLEX_NATIVE_AUDIO", True),
+            video_stream_fps=video_stream_fps,
         )
 
 

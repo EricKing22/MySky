@@ -1190,9 +1190,9 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
                 if is_dual:
                     delta = "<|respond|>Click CONFIRM button"
                 elif "Step: 1" in user_text:
-                    delta = '<|respond|>{"action":"click","x":500,"y":500,"label":"CONFIRM"}'
+                    delta = "<|respond|>move 500,500\nclick"
                 else:
-                    delta = '<|respond|>{"action":"done","reason":"Single AURA finished"}'
+                    delta = "<|respond|>stop"
                 await ws.send(
                     json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
                 )
