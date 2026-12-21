@@ -84,6 +84,9 @@ class OpenAICompatPlanner(VisionPlanner):
         ]
         if ctx.platform_os:
             user_lines.append(f"Target OS: {ctx.platform_os}")
+        steering = ctx.steering_text.strip()
+        if steering:
+            user_lines.append(f"Live user steering: {steering}")
         if ctx.extra_instructions:
             user_lines.append(f"Constraints: {ctx.extra_instructions}")
         if ax_tree:

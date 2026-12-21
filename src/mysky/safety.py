@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -43,7 +44,7 @@ RISKY_TEXT_TOKENS: tuple[str, ...] = (
 )
 
 
-LoopStateSnapshot = tuple[tuple[Any, ...] | None, int]
+LoopStateSnapshot = tuple[tuple[Any, ...] | None, int, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,8 @@ class SafetyVerdict:
 class SafetyGuard:
     """Enforces client-side invariants independently of any remote model or gateway."""
 
+    _SCROLL_DIGEST_WINDOW = 4
+
     def __init__(
         self,
         settings: SafetySettings,
@@ -67,6 +70,7 @@ class SafetyGuard:
         self._last_pointer_px: tuple[int, int] | None = None
         self._last_loop_signature: tuple[Any, ...] | None = None
         self._repeat_action_count: int = 0
+        self._recent_scroll_digests: deque[str] = deque(maxlen=self._SCROLL_DIGEST_WINDOW)
 
     def is_protected_window(self, title: str) -> bool:
         low = (title or "").strip().lower()
@@ -84,16 +88,26 @@ class SafetyGuard:
     def record_dispatched_pointer(self, pointer_px: tuple[int, int] | None) -> None:
         self._last_pointer_px = pointer_px
 
-    def reset_task_state(self) -> None:
-        self._last_pointer_px = None
+    def reset_loop_state(self) -> None:
+        """Reset repeated-action loop counters while preserving pointer baseline and policy."""
         self._last_loop_signature = None
         self._repeat_action_count = 0
+        self._recent_scroll_digests.clear()
+
+    def reset_task_state(self) -> None:
+        self._last_pointer_px = None
+        self.reset_loop_state()
 
     def snapshot_loop_state(self) -> LoopStateSnapshot:
-        return (self._last_loop_signature, self._repeat_action_count)
+        return (
+            self._last_loop_signature,
+            self._repeat_action_count,
+            tuple(self._recent_scroll_digests),
+        )
 
     def restore_loop_state(self, state: LoopStateSnapshot) -> None:
-        self._last_loop_signature, self._repeat_action_count = state
+        self._last_loop_signature, self._repeat_action_count, recent_scrolls = state
+        self._recent_scroll_digests = deque(recent_scrolls, maxlen=self._SCROLL_DIGEST_WINDOW)
 
     def rollback_failed_dispatch(self, action: DesktopAction, snapshot: LoopStateSnapshot) -> None:
         """Undo loop-guard accounting for a failed `type_text` dispatch so a retry is not blocked.
@@ -148,26 +162,56 @@ class SafetyGuard:
                 "Loop guard triggered: repeated type_text payload",
             )
         if action.kind is ActionKind.SCROLL:
-            target_xy = (action.target.x, action.target.y) if action.target is not None else None
+            dir_x = 0 if action.delta_x == 0 else (1 if action.delta_x > 0 else -1)
+            dir_y = 0 if action.delta_y == 0 else (1 if action.delta_y > 0 else -1)
             return (
-                ("scroll", action.delta_x, action.delta_y, target_xy, frame_digest),
+                ("scroll", dir_x, dir_y, frame_digest),
                 self.settings.loop_repeat_limit,
                 (
                     f"Loop guard triggered: repeated scroll "
                     f"(dx={action.delta_x}, dy={action.delta_y}) on unchanged screen"
                 ),
             )
+        if action.kind is ActionKind.ANNOTATE:
+            return (
+                ("annotate",),
+                self.settings.loop_repeat_limit,
+                "Loop guard triggered: repeated annotate without progress",
+            )
         return None
 
-    def _check_loop_guard(self, action: DesktopAction, frame_digest: str) -> SafetyVerdict | None:
-        """Halt repeated clicks/scrolls on an unchanged screen and consecutive identical type_text."""
+    def _check_loop_guard(
+        self,
+        action: DesktopAction,
+        frame_digest: str,
+        *,
+        screen_changed: bool | None = None,
+    ) -> SafetyVerdict | None:
+        """Halt repeated clicks/scrolls on an unchanged or oscillating screen and identical type_text."""
         spec = self._loop_guard_spec(action, frame_digest)
         if spec is None:
-            self._last_loop_signature = None
-            self._repeat_action_count = 0
+            self.reset_loop_state()
             return None
         loop_sig, loop_limit, loop_reason = spec
-        if loop_sig == self._last_loop_signature:
+        if action.kind is ActionKind.SCROLL:
+            same_dir = (
+                self._last_loop_signature is not None
+                and self._last_loop_signature[:3] == loop_sig[:3]
+            )
+            if not same_dir:
+                self._recent_scroll_digests.clear()
+                same_sig = False
+            else:
+                digest_revisited = frame_digest in self._recent_scroll_digests
+                same_sig = (screen_changed is False) or digest_revisited
+            if frame_digest in self._recent_scroll_digests:
+                self._recent_scroll_digests.remove(frame_digest)
+            self._recent_scroll_digests.append(frame_digest)
+        else:
+            self._recent_scroll_digests.clear()
+            same_sig = loop_sig == self._last_loop_signature
+        if same_sig:
+            self._last_loop_signature = loop_sig
             self._repeat_action_count += 1
         else:
             self._last_loop_signature = loop_sig
@@ -183,6 +227,7 @@ class SafetyGuard:
         window_title: str,
         frame_digest: str,
         current_pointer_px: tuple[int, int] | None = None,
+        screen_changed: bool | None = None,
     ) -> SafetyVerdict:
         """Evaluate all local safety invariants before physical dispatch.
 
@@ -208,7 +253,7 @@ class SafetyGuard:
                 reason=f"Guide mode blocks mutating action '{action.kind.value}'",
             )
 
-        loop_verdict = self._check_loop_guard(action, frame_digest)
+        loop_verdict = self._check_loop_guard(action, frame_digest, screen_changed=screen_changed)
         if loop_verdict is not None:
             return loop_verdict
 

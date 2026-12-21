@@ -28,6 +28,31 @@ STOP_PHRASES: frozenset[str] = frozenset(
         "等等",
     }
 )
+FILLER_NOISE_PHRASES: frozenset[str] = frozenset(
+    {
+        "啊",
+        "嗯",
+        "呃",
+        "哦",
+        "唉",
+        "哎",
+        "呀",
+        "哇",
+        "哈",
+        "哼",
+        "呵",
+        "唔",
+        "uh",
+        "um",
+        "ah",
+        "eh",
+        "oh",
+        "hm",
+        "hmm",
+        "mm",
+        "mhm",
+    }
+)
 _PUNCT_RE = re.compile(r"[\s,.!?;:，。！？；：、\-]+")
 MIN_PARTIAL_INTERVAL_MS = 250
 
@@ -44,13 +69,13 @@ def is_stop_phrase(text: str) -> bool:
 
 
 def should_suppress_transcript(text: str, *, active: bool) -> bool:
-    """Suppress accidental single-character filler noise while preserving stop words."""
+    """Suppress empty or pure filler-noise transcripts while preserving short steering commands."""
     norm = normalize_phrase(text)
     if not norm:
         return True
     if is_stop_phrase(norm):
         return False
-    return bool(active and len(norm) <= 1)
+    return bool(active and norm in FILLER_NOISE_PHRASES)
 
 
 class DenoiserHook(Protocol):

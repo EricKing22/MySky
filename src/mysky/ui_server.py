@@ -25,6 +25,7 @@ import collections
 import contextlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import secrets
@@ -33,7 +34,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -43,8 +44,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
+from .audio import AudioGatePipeline
+from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
-from .config import AppSettings, gateway_origin_key, parse_gateway_url
+from .config import AppSettings, AudioSettings, DuplexMode, gateway_origin_key, parse_gateway_url
 from .protocol import ActionKind, DesktopAction, ExecutionReceipt
 from .runtime import (
     DesktopRuntime,
@@ -71,6 +74,7 @@ DEFAULT_UI_PORT = 8765
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
+    "duplex_mode",
     "voice_channel",
     "voice_auto_send",
     "voice_tts",
@@ -222,6 +226,24 @@ def _token_matches(expected: str, supplied: str | None) -> bool:
     return hmac.compare_digest(supplied, expected)
 
 
+def _clamp_video_stream_fps(raw: Any) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(4.0, val)
+
+
+def _normalize_action_format(raw: Any) -> str:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "json"
+
+
 def _sanitize_error_detail(exc: Exception) -> str:
     """Return a concise error summary without leaking URLs or credential substrings."""
     if isinstance(exc, httpx.TimeoutException):
@@ -277,6 +299,7 @@ class UiSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     work_mode: WorkMode = "continuous"
+    duplex_mode: DuplexMode = "single"
     voice_channel: VoiceChannel = "gateway"
     voice_auto_send: bool = True
     voice_tts: bool = False
@@ -307,6 +330,7 @@ class UiSettings(BaseModel):
     def from_app_settings(cls, cfg: AppSettings) -> UiSettings:
         token = cfg.gateway.auth_token.strip()
         return cls(
+            duplex_mode=cfg.duplex.mode,
             safety_mode=cfg.safety.mode,
             gateway_url=cfg.gateway_url,
             gateway_auth_token=token,
@@ -353,6 +377,7 @@ class UiSettings(BaseModel):
                 takeover_mouse_threshold_px=takeover_px,
                 max_steps=self.max_steps,
             ),
+            duplex=replace(base.duplex, mode=self.duplex_mode),
             gateway_url=self.gateway_url,
         )
 
@@ -365,6 +390,7 @@ class UiSettingsPatch(BaseModel):
     expected_revision: int | None = None
     expected_gateway_url: str | None = None
     work_mode: WorkMode | None = None
+    duplex_mode: DuplexMode | None = None
     voice_channel: VoiceChannel | None = None
     voice_auto_send: bool | None = None
     voice_tts: bool | None = None
@@ -696,6 +722,7 @@ class UiControlHub:
         self._controller: MySkyController | None = None
         self._active_recorder: tuple[int, _SessionRecorder] | None = None
         self._state: Literal["idle", "running", "waiting_user"] = "idle"
+        self._barge_in: bool = False
         self._goal: str = ""
         self._step: int = 0
         self._run_id: int = 0
@@ -704,6 +731,105 @@ class UiControlHub:
         self._cancelled_req_ids: collections.deque[str] = collections.deque(maxlen=64)
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
+        self._audio_clients: dict[Any, asyncio.Lock] = {}
+        self._cached_gw_url: str = ""
+        self._cached_action_format: str = "json"
+        self._cached_native_audio_stream: bool = False
+        self._cached_video_stream_fps: float = 0.0
+        self._cached_external_asr_configured: bool | None = None
+
+    @property
+    def audio_settings(self) -> AudioSettings:
+        return self._base_settings.audio
+
+    def native_audio_active(self) -> bool:
+        ctrl = self._controller
+        return bool(
+            self._state in {"running", "waiting_user"}
+            and ctrl is not None
+            and ctrl.supports_native_audio_stream
+        )
+
+    def register_audio_client(self, ws: Any, send_lock: asyncio.Lock) -> None:
+        self._audio_clients[ws] = send_lock
+
+    def unregister_audio_client(self, ws: Any) -> None:
+        self._audio_clients.pop(ws, None)
+
+    async def broadcast_audio_transcript(self, msg: dict[str, Any]) -> None:
+        dead: list[Any] = []
+        for ws, lock in list(self._audio_clients.items()):
+            try:
+                async with lock:
+                    await asyncio.wait_for(ws.send_json(msg), timeout=5.0)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._audio_clients.pop(ws, None)
+
+    async def submit_native_audio(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16000,
+        utterance_id: str = "",
+        auto_steer: bool | None = None,
+    ) -> bool:
+        ctrl = self._controller
+        if (
+            self._state not in {"running", "waiting_user"}
+            or ctrl is None
+            or not ctrl.supports_native_audio_stream
+        ):
+            return False
+        effective_auto_steer = (
+            bool(self._store.get().voice_auto_send) if auto_steer is None else bool(auto_steer)
+        )
+        return await ctrl.submit_native_audio(
+            pcm16,
+            sample_rate=sample_rate,
+            utterance_id=utterance_id,
+            auto_steer=effective_auto_steer,
+        )
+
+    def update_gateway_capabilities(
+        self,
+        gateway_url: str,
+        *,
+        action_format: Any = None,
+        native_audio_stream: Any = None,
+        video_stream_fps: Any = None,
+        external_asr_configured: Any = None,
+    ) -> bool:
+        try:
+            _, _, _, normalized_url = parse_gateway_url(gateway_url)
+        except ValueError:
+            normalized_url = (gateway_url or "").strip()
+        new_fmt = _normalize_action_format(action_format)
+        new_native = native_audio_stream is True
+        new_fps = _clamp_video_stream_fps(video_stream_fps)
+        new_ext_asr: bool | None = (
+            external_asr_configured
+            if isinstance(external_asr_configured, bool)
+            else (
+                self._cached_external_asr_configured
+                if self._cached_gw_url == normalized_url
+                else None
+            )
+        )
+        changed = (
+            self._cached_gw_url != normalized_url
+            or self._cached_action_format != new_fmt
+            or self._cached_native_audio_stream != new_native
+            or self._cached_video_stream_fps != new_fps
+            or self._cached_external_asr_configured != new_ext_asr
+        )
+        self._cached_gw_url = normalized_url
+        self._cached_action_format = new_fmt
+        self._cached_native_audio_stream = new_native
+        self._cached_video_stream_fps = new_fps
+        self._cached_external_asr_configured = new_ext_asr
+        return changed
 
     def _bump_status_seq(self) -> int:
         self._status_seq += 1
@@ -727,19 +853,42 @@ class UiControlHub:
                 if pending is not None and not pending.resolved
                 else None
             )
-        return {
+        ctrl = self._controller
+        if ctrl is not None and ctrl.has_active_session:
+            action_format = ctrl.action_format
+            native_audio_stream = ctrl.supports_native_audio_stream
+            video_stream_fps = ctrl.video_stream_fps
+        elif self._cached_gw_url and self._cached_gw_url == ui_cfg.gateway_url:
+            action_format = self._cached_action_format
+            native_audio_stream = self._cached_native_audio_stream
+            video_stream_fps = self._cached_video_stream_fps
+        else:
+            action_format = "json"
+            native_audio_stream = False
+            video_stream_fps = 0.0
+        status_payload: dict[str, Any] = {
             "state": self._state,
             "active": self._state in {"running", "waiting_user"},
+            "barge_in": self._barge_in,
             "goal": self._goal,
             "step": self._step,
             "runtime": "virtual" if self._virtual_runtime else "desktop",
             "gateway_url": ui_cfg.gateway_url,
             "work_mode": ui_cfg.work_mode,
+            "duplex_mode": ui_cfg.duplex_mode,
+            "action_format": action_format,
+            "native_audio_stream": native_audio_stream,
+            "video_stream_fps": video_stream_fps,
             "confirmation": confirm_payload,
             "run_id": self._run_id,
             "status_seq": self._status_seq,
             "client_req_id": self._active_client_req_id,
         }
+        if self._cached_gw_url == ui_cfg.gateway_url and isinstance(
+            self._cached_external_asr_configured, bool
+        ):
+            status_payload["external_asr_configured"] = self._cached_external_asr_configured
+        return status_payload
 
     async def register(self, ws: Any) -> None:
         self._clients.add(ws)
@@ -808,6 +957,7 @@ class UiControlHub:
         self._ready_event = None
         self._active_recorder = None
         self._state = "idle"
+        self._barge_in = False
         self._goal = ""
         self._step = 0
         self._active_client_req_id = None
@@ -998,11 +1148,68 @@ class UiControlHub:
         last_ask: list[str] = []
         recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
 
+        def _on_barge_in_change(active: bool) -> None:
+            async def _sync() -> None:
+                if run_id != self._run_id or self._barge_in == active:
+                    return
+                self._barge_in = active
+                self._bump_status_seq()
+                await self._broadcast_status()
+
+            asyncio.run_coroutine_threadsafe(_sync(), loop)
+
+        def _on_capabilities_change(caps: dict[str, Any]) -> None:
+            async def _sync_caps() -> None:
+                if run_id != self._run_id:
+                    return
+                self.update_gateway_capabilities(
+                    ui_cfg.gateway_url,
+                    action_format=caps.get("action_format"),
+                    native_audio_stream=caps.get("native_audio_stream"),
+                    video_stream_fps=caps.get("video_stream_fps"),
+                )
+                self._bump_status_seq()
+                await self._broadcast_status()
+
+            asyncio.run_coroutine_threadsafe(_sync_caps(), loop)
+
+        async def _on_transcript(msg: dict[str, Any]) -> None:
+            await self.broadcast_audio_transcript(msg)
+            if run_id != self._run_id:
+                return
+            raw_err = msg.get("error")
+            has_err = isinstance(raw_err, str) and bool(raw_err.strip())
+            if msg.get("applied_steer") is True and not msg.get("is_stop") and not has_err:
+                steered_text = str(msg.get("text") or "").strip()
+                self._barge_in = False
+                denied_native = self._deny_pending_confirm_sync()
+                if self._state == "waiting_user":
+                    self._state = "running"
+                if steered_text:
+                    self._goal = steered_text
+                self._bump_status_seq()
+                if denied_native is not None:
+                    await self._broadcast_confirm_resolved(denied_native[0], False)
+                await self._broadcast_status()
+                if steered_text:
+                    await self.broadcast(
+                        {
+                            "type": "notice",
+                            "kind": "action",
+                            "step": self._step,
+                            "text": f"已实时纠偏：{steered_text}",
+                            "ok": True,
+                        }
+                    )
+
         controller = MySkyController(
             self._make_runtime(),
             app_cfg,
             confirm_callback=self._make_confirm_callback(loop, run_id),
             on_step=self._build_step_callback(loop, run_id, last_ask, recorder),
+            on_barge_in_change=_on_barge_in_change,
+            on_transcript=_on_transcript,
+            on_capabilities_change=_on_capabilities_change,
         )
         ready_event = asyncio.Event()
         task = asyncio.create_task(
@@ -1026,6 +1233,7 @@ class UiControlHub:
 
             task.add_done_callback(_ensure_rec_closed)
         self._state = "running"
+        self._barge_in = False
         self._goal = clean_goal
         self._step = 0
         self._bump_status_seq()
@@ -1056,13 +1264,81 @@ class UiControlHub:
             await self.broadcast(
                 {
                     "type": "notice",
-                    "kind": "done",
+                    "kind": "info",
                     "text": f"已停止当前操作（{reason}）",
-                    "ok": True,
+                    "ok": False,
                 }
             )
         await self._broadcast_status()
         return had_active
+
+    async def barge_in(self) -> bool:
+        """Pause the active task for live voice interruption without killing the run."""
+        ctrl = self._controller
+        if ctrl is None or self._state == "idle":
+            return False
+        if not ctrl.barge_in():
+            return False
+        self._barge_in = True
+        denied = self._deny_pending_confirm_sync()
+        if self._state == "waiting_user":
+            self._state = "running"
+        self._bump_status_seq()
+        if denied is not None:
+            await self._broadcast_confirm_resolved(denied[0], False)
+        await self._broadcast_status()
+        return True
+
+    async def resume_after_barge_in(self) -> bool:
+        """Resume an active task paused by `barge_in()`."""
+        ctrl = self._controller
+        if ctrl is None or not self._barge_in:
+            return False
+        resumed = ctrl.resume_after_barge_in()
+        self._barge_in = False
+        self._bump_status_seq()
+        await self._broadcast_status()
+        return resumed
+
+    async def steer_goal(self, text: str) -> bool:
+        """Live-steer the active task in-place, seamlessly falling back to `start_goal()` if idle."""
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        ctrl = self._controller
+        if ctrl is None or self._state == "idle" or not ctrl.steer_goal(clean):
+            return await self.start_goal(clean)
+        self._barge_in = False
+        denied = self._deny_pending_confirm_sync()
+        if self._state == "waiting_user":
+            self._state = "running"
+        self._goal = clean
+        if self._active_recorder is not None:
+            rec_run_id, rec = self._active_recorder
+            if rec_run_id == self._run_id:
+                with contextlib.suppress(OSError):
+                    rec.write(
+                        {
+                            "event": "goal.steer",
+                            "ts_ms": int(time.time() * 1000),
+                            "run_id": rec_run_id,
+                            "steer_len": len(clean),
+                        }
+                    )
+        self._bump_status_seq()
+        if denied is not None:
+            await self._broadcast_confirm_resolved(denied[0], False)
+        await self._broadcast_status()
+        await self.broadcast(
+            {
+                "type": "notice",
+                "kind": "action",
+                "step": self._step,
+                "text": f"已实时纠偏：{clean}",
+                "ok": True,
+            }
+        )
+        return True
 
     async def _broadcast_run_outcome(self, summary: Any, last_ask: list[str]) -> None:
         if summary.completed:
@@ -1104,6 +1380,7 @@ class UiControlHub:
             return
         denied = self._deny_pending_confirm_sync()
         self._state = "idle"
+        self._barge_in = False
         self._active_client_req_id = None
         self._controller = None
         self._task = None
@@ -1326,13 +1603,37 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
         data = resp.json()
         if not isinstance(data, dict):
             return {"ok": False, "latency_ms": latency_ms, "error": "invalid_health_payload"}
-        return {
+        raw_modes = data.get("duplex_modes")
+        duplex_modes = (
+            [str(m) for m in raw_modes if isinstance(m, str)] if isinstance(raw_modes, list) else []
+        )
+        result: dict[str, Any] = {
             "ok": bool(data.get("ok", True)),
             "latency_ms": latency_ms,
             "protocol": str(data.get("protocol", "")),
+            "provider": str(data.get("provider", "")),
             "model": str(data.get("model", "")),
             "asr_configured": bool(data.get("asr_configured", False)),
+            "duplex_profile": str(data.get("duplex_profile", "")),
+            "duplex_mode": str(data.get("duplex_mode", "")),
+            "duplex_modes": duplex_modes,
+            "grounding_model": str(data.get("grounding_model", "")),
         }
+        if isinstance(data.get("duplex_streaming"), bool):
+            result["duplex_streaming"] = data["duplex_streaming"]
+        if isinstance(data.get("live_steering"), bool):
+            result["live_steering"] = data["live_steering"]
+        raw_action_fmt = data.get("action_format")
+        if isinstance(raw_action_fmt, str) and raw_action_fmt.strip():
+            result["action_format"] = raw_action_fmt.strip()
+        if isinstance(data.get("native_audio_stream"), bool):
+            result["native_audio_stream"] = data["native_audio_stream"]
+        if isinstance(data.get("external_asr_configured"), bool):
+            result["external_asr_configured"] = data["external_asr_configured"]
+        raw_video_fps = data.get("video_stream_fps")
+        if not isinstance(raw_video_fps, bool) and isinstance(raw_video_fps, int | float):
+            result["video_stream_fps"] = _clamp_video_stream_fps(raw_video_fps)
+        return result
     except Exception as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {"ok": False, "latency_ms": latency_ms, "error": _sanitize_error_detail(exc)}
@@ -1373,7 +1674,26 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
 
     @app.post("/api/gateway/probe")
     async def api_probe_gateway(req: GatewayProbeRequest) -> dict[str, Any]:
-        return await _probe_gateway_impl(ctx.store, req)
+        result = await _probe_gateway_impl(ctx.store, req)
+        if result.get("ok") is True:
+            current_url = ctx.store.get().gateway_url
+            target_ws = (req.gateway_url or current_url).strip()
+            try:
+                _, _, _, normalized_target = parse_gateway_url(target_ws)
+            except ValueError:
+                normalized_target = ""
+            if normalized_target and normalized_target == current_url:
+                changed = ctx.hub.update_gateway_capabilities(
+                    normalized_target,
+                    action_format=result.get("action_format"),
+                    native_audio_stream=result.get("native_audio_stream"),
+                    video_stream_fps=result.get("video_stream_fps"),
+                    external_asr_configured=result.get("external_asr_configured"),
+                )
+                if changed:
+                    ctx.hub._bump_status_seq()
+                    await ctx.hub._broadcast_status()
+        return result
 
 
 async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[str, Any]) -> None:
@@ -1391,6 +1711,15 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
         raw_cancel_id = msg.get("cancel_req_id")
         cancel_req_id = raw_cancel_id if isinstance(raw_cancel_id, str) else None
         await ctx.hub.stop_goal(reason, cancel_req_id=cancel_req_id)
+    elif mtype == "task.barge_in":
+        await ctx.hub.barge_in()
+    elif mtype == "task.resume":
+        await ctx.hub.resume_after_barge_in()
+    elif mtype == "task.steer":
+        raw_text = msg.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        if text:
+            await ctx.hub.steer_goal(text)
     elif mtype == "confirm.reply":
         ctx.hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
     elif mtype == "recording.set":
@@ -1402,6 +1731,18 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
                     UiSettingsPatch(expected_revision=cur.revision, record_session=raw_enabled)
                 )
                 await ctx.hub.broadcast_settings()
+    elif mtype == "duplex_mode.set":
+        raw_mode = msg.get("mode")
+        if isinstance(raw_mode, str) and raw_mode in {"single", "dual"}:
+            cur = ctx.store.get()
+            with contextlib.suppress(ValueError):
+                ctx.store.update(
+                    UiSettingsPatch(
+                        expected_revision=cur.revision,
+                        duplex_mode=cast(DuplexMode, raw_mode),
+                    )
+                )
+            await ctx.hub.broadcast_settings()
 
 
 async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:
@@ -1427,12 +1768,233 @@ async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:
         ctx.hub.unregister(ws)
 
 
-async def _relay_audio_streams(ws: WebSocket, upstream: Any) -> None:
+async def _send_audio_json(ws: WebSocket, send_lock: asyncio.Lock, payload: dict[str, Any]) -> None:
+    async with send_lock:
+        await ws.send_json(payload)
+
+
+def _apply_local_audio_control(gate: AudioGatePipeline, ctrl: dict[str, Any]) -> list[Any]:
+    ctype = ctrl.get("type")
+    if ctype == "state":
+        gate.active = bool(ctrl.get("active", False))
+        if "tts_active" in ctrl:
+            gate.tts_active = bool(ctrl.get("tts_active"))
+        elif not gate.active:
+            gate.tts_active = False
+        raw_partial = ctrl.get("partial_interval_ms")
+        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
+            gate.partial_interval_ms = (
+                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
+            )
+        return []
+    if ctype == "flush":
+        return gate.flush()
+    if ctype == "reset":
+        gate.reset(
+            mark_tail_damaged=True,
+            force_damaged=bool(ctrl.get("speech_dropped", False)),
+        )
+    return []
+
+
+def _build_upstream_audio_conn(ui_cfg: UiSettings) -> Any:
+    audio_url = derive_gateway_audio_ws(ui_cfg.gateway_url)
+    headers: dict[str, str] = {}
+    if ui_cfg.gateway_auth_token:
+        headers["Authorization"] = f"Bearer {ui_cfg.gateway_auth_token}"
+    ws_conn = websockets.connect(audio_url, additional_headers=headers, open_timeout=5.0)
+    if hasattr(ws_conn, "process_redirect"):
+        ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+    return ws_conn
+
+
+async def _emit_local_audio_events(
+    ws: WebSocket,
+    send_lock: asyncio.Lock,
+    ctx: _UiAppContext,
+    events: list[Any],
+    sample_rate: int,
+    *,
+    native_utt_prefix: str = "",
+) -> list[Any]:
+    """Process local VAD events for native audio passthrough; return unsubmitted `utterance_end`s."""
+    unsubmitted: list[Any] = []
+    for ev in events:
+        utt_id = f"{native_utt_prefix}{ev.utterance_id}"
+        if ev.kind in {"speech_start", "barge_in"}:
+            await _send_audio_json(
+                ws,
+                send_lock,
+                {
+                    "type": ev.kind,
+                    "rms": round(ev.rms, 5),
+                    "vad_prob": round(ev.vad_prob, 3),
+                    "snr_ratio": round(ev.snr_ratio, 2),
+                    "utterance_id": utt_id,
+                },
+            )
+            await ctx.hub.barge_in()
+        elif ev.kind == "utterance_end" and ev.pcm16:
+            auto_steer = bool(ctx.store.get().voice_auto_send)
+            submitted = await ctx.hub.submit_native_audio(
+                ev.pcm16,
+                sample_rate=sample_rate,
+                utterance_id=utt_id,
+                auto_steer=auto_steer,
+            )
+            if not submitted:
+                unsubmitted.append(ev)
+    return unsubmitted
+
+
+async def _run_native_audio_loop(
+    ws: WebSocket,
+    send_lock: asyncio.Lock,
+    ctx: _UiAppContext,
+    *,
+    native_utt_prefix: str = "",
+) -> None:
+    """Resilient local VAD loop when upstream `/ws/audio` was unavailable at connect time.
+
+    Retries upstream `/ws/audio` on demand if an utterance finishes while idle; if still
+    unreachable, reports explicit `error="idle_asr_unavailable"` instead of silent suppression,
+    and remains alive so subsequent active native-audio tasks can reuse the same mic stream.
+    """
+    audio_cfg = ctx.hub.audio_settings
+    sample_rate = audio_cfg.sample_rate
+    gate = AudioGatePipeline(settings=audio_cfg)
+    await _send_audio_json(
+        ws, send_lock, {"type": "audio.ready", "sample_rate": sample_rate, "native_audio": True}
+    )
+    while True:
+        pkt = await ws.receive()
+        if pkt.get("type") == "websocket.disconnect":
+            return
+        events: list[Any] = []
+        if pkt.get("text") is not None:
+            try:
+                ctrl = json.loads(pkt["text"])
+            except ValueError:
+                ctrl = {}
+            if isinstance(ctrl, dict):
+                events = _apply_local_audio_control(gate, ctrl)
+        elif pkt.get("bytes") is not None:
+            events = gate.push_pcm16(pkt["bytes"])
+        if not events:
+            continue
+        unsubmitted = await _emit_local_audio_events(
+            ws, send_lock, ctx, events, sample_rate, native_utt_prefix=native_utt_prefix
+        )
+        if not unsubmitted:
+            continue
+
+        # Attempt one on-demand upstream `/ws/audio` reconnect so idle utterances still work.
+        reconnected = False
+        try:
+            fresh_cfg = ctx.store.get()
+            ws_conn = _build_upstream_audio_conn(fresh_cfg)
+            async with ws_conn as upstream:
+                reconnected = True
+                for ev in unsubmitted:
+                    await upstream.send(ev.pcm16)
+                    await upstream.send(json.dumps({"type": "flush"}))
+                await _relay_audio_streams(
+                    ws,
+                    upstream,
+                    ctx=ctx,
+                    send_lock=send_lock,
+                    native_utt_prefix=native_utt_prefix,
+                )
+                return
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            raise
+        except Exception:
+            if reconnected:
+                return
+
+        for ev in unsubmitted:
+            await _send_audio_json(
+                ws,
+                send_lock,
+                {
+                    "type": "transcript.final",
+                    "text": "",
+                    "is_stop": False,
+                    "suppressed": False,
+                    "native_audio": True,
+                    "applied_steer": False,
+                    "error": "idle_asr_unavailable",
+                    "bytes": len(ev.pcm16),
+                    "reason": ev.reason or "silence",
+                    "chunk_index": ev.chunk_index,
+                    "chunk_truncated": bool(ev.truncated),
+                    "utterance_id": f"{native_utt_prefix}{ev.utterance_id}",
+                    "audio_incomplete": bool(getattr(ev, "damaged", False)),
+                },
+            )
+
+
+async def _relay_audio_streams(
+    ws: WebSocket,
+    upstream: Any,
+    *,
+    ctx: _UiAppContext,
+    send_lock: asyncio.Lock,
+    native_utt_prefix: str = "",
+) -> None:
+    audio_cfg = ctx.hub.audio_settings
+    sample_rate = audio_cfg.sample_rate
+    local_gate: AudioGatePipeline | None = None
+    in_native_mode = False
+
     async def _client_to_upstream() -> None:
+        nonlocal local_gate, in_native_mode
         while True:
             pkt = await ws.receive()
             if pkt.get("type") == "websocket.disconnect":
                 return
+            if ctx.hub.native_audio_active():
+                if not in_native_mode:
+                    in_native_mode = True
+                    if local_gate is None:
+                        local_gate = AudioGatePipeline(settings=audio_cfg)
+                    else:
+                        local_gate.reset()
+                    with contextlib.suppress(Exception):
+                        await upstream.send(json.dumps({"type": "reset"}))
+                assert local_gate is not None
+                events: list[Any] = []
+                if pkt.get("text") is not None:
+                    try:
+                        ctrl = json.loads(pkt["text"])
+                    except ValueError:
+                        ctrl = {}
+                    if isinstance(ctrl, dict):
+                        events = _apply_local_audio_control(local_gate, ctrl)
+                elif pkt.get("bytes") is not None:
+                    events = local_gate.push_pcm16(pkt["bytes"])
+                if events:
+                    unsubmitted = await _emit_local_audio_events(
+                        ws,
+                        send_lock,
+                        ctx,
+                        events,
+                        sample_rate,
+                        native_utt_prefix=native_utt_prefix,
+                    )
+                    for ev in unsubmitted:
+                        await upstream.send(ev.pcm16)
+                        await upstream.send(json.dumps({"type": "flush"}))
+                continue
+
+            if in_native_mode:
+                in_native_mode = False
+                if local_gate is not None:
+                    leftover = local_gate.flush()
+                    for ev in leftover:
+                        if ev.kind == "utterance_end" and ev.pcm16:
+                            await upstream.send(ev.pcm16)
+
             if pkt.get("bytes") is not None:
                 await upstream.send(pkt["bytes"])
             elif pkt.get("text") is not None:
@@ -1447,7 +2009,7 @@ async def _relay_audio_streams(ws: WebSocket, upstream: Any) -> None:
             except ValueError:
                 continue
             if isinstance(parsed, dict):
-                await ws.send_json(parsed)
+                await _send_audio_json(ws, send_lock, parsed)
 
     t_up = asyncio.create_task(_client_to_upstream())
     t_down = asyncio.create_task(_upstream_to_client())
@@ -1461,7 +2023,7 @@ async def _relay_audio_streams(ws: WebSocket, upstream: Any) -> None:
 
 
 async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
-    """Authenticated bidirectional proxy between HUD microphone PCM and gateway `/ws/audio`."""
+    """Authenticated bidirectional proxy between HUD microphone PCM and native/gateway audio."""
     ok, code, subprotocol = _verify_ws_caller(ws, "audio", ctx)
     if not ok:
         await ws.close(code=code)
@@ -1473,28 +2035,60 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
         await ws.close(code=1008)
         return
 
-    audio_url = derive_gateway_audio_ws(ui_cfg.gateway_url)
-    headers: dict[str, str] = {}
-    if ui_cfg.gateway_auth_token:
-        headers["Authorization"] = f"Bearer {ui_cfg.gateway_auth_token}"
-
+    send_lock = asyncio.Lock()
+    native_utt_prefix = f"native-{secrets.token_hex(4)}-"
+    ctx.hub.register_audio_client(ws, send_lock)
     try:
-        ws_conn = websockets.connect(audio_url, additional_headers=headers, open_timeout=5.0)
-        if hasattr(ws_conn, "process_redirect"):
-            ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
-        async with ws_conn as upstream:
-            await ws.send_json({"type": "audio.ready", "sample_rate": 16000})
-            await _relay_audio_streams(ws, upstream)
+        upstream_connected = False
+        try:
+            ws_conn = _build_upstream_audio_conn(ui_cfg)
+            async with ws_conn as upstream:
+                upstream_connected = True
+                await _send_audio_json(
+                    ws,
+                    send_lock,
+                    {
+                        "type": "audio.ready",
+                        "sample_rate": ctx.hub.audio_settings.sample_rate,
+                        "native_audio": ctx.hub.native_audio_active(),
+                    },
+                )
+                await _relay_audio_streams(
+                    ws,
+                    upstream,
+                    ctx=ctx,
+                    send_lock=send_lock,
+                    native_utt_prefix=native_utt_prefix,
+                )
+                return
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            if upstream_connected or not ctx.hub.native_audio_active():
+                with contextlib.suppress(Exception):
+                    await _send_audio_json(
+                        ws,
+                        send_lock,
+                        {
+                            "type": "audio.error",
+                            "detail": f"语音通道连接失败：{type(exc).__name__}",
+                        },
+                    )
+                return
+        await _run_native_audio_loop(ws, send_lock, ctx, native_utt_prefix=native_utt_prefix)
     except WebSocketDisconnect:
         return
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         with contextlib.suppress(Exception):
-            await ws.send_json(
-                {"type": "audio.error", "detail": f"语音通道连接失败：{type(exc).__name__}"}
+            await _send_audio_json(
+                ws,
+                send_lock,
+                {"type": "audio.error", "detail": f"语音通道连接失败：{type(exc).__name__}"},
             )
     finally:
+        ctx.hub.unregister_audio_client(ws)
         with contextlib.suppress(Exception):
             await ws.close(code=1000)
 

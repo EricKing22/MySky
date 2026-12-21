@@ -1438,7 +1438,10 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _linux_dispatch_pointer(self, action: DesktopAction) -> str:
         assert action.target is not None
         px, py = self._to_screen(action.target)
-        subprocess.run(["xdotool", "mousemove", "--sync", str(px), str(py)], check=True, timeout=5)
+        if self.pointer_position() != (px, py):
+            subprocess.run(
+                ["xdotool", "mousemove", "--sync", str(px), str(py)], check=True, timeout=5
+            )
         if action.kind is not ActionKind.MOVE:
             self._recheck_before_input((px, py))
         if action.kind is ActionKind.CLICK:
@@ -1454,25 +1457,21 @@ class LocalDesktopRuntime(DesktopRuntime):
         bounds = self._effective_screen_bounds()
         sx, sy = self._to_screen(action.target, bounds)
         ex, ey = self._to_screen(action.end_target, bounds)
-        subprocess.run(
-            [
-                "xdotool",
-                "mousemove",
-                "--sync",
-                str(sx),
-                str(sy),
-                "mousedown",
-                "1",
-                "mousemove",
-                "--sync",
-                str(ex),
-                str(ey),
-                "mouseup",
-                "1",
-            ],
-            check=True,
-            timeout=8,
-        )
+        if self.pointer_position() != (sx, sy):
+            subprocess.run(
+                ["xdotool", "mousemove", "--sync", str(sx), str(sy)], check=True, timeout=5
+            )
+        self._recheck_before_input((sx, sy))
+        subprocess.run(["xdotool", "mousedown", "1"], check=True, timeout=5)
+        try:
+            if (ex, ey) != (sx, sy):
+                subprocess.run(
+                    ["xdotool", "mousemove", "--sync", str(ex), str(ey)],
+                    check=True,
+                    timeout=8,
+                )
+        finally:
+            subprocess.run(["xdotool", "mouseup", "1"], check=True, timeout=5)
         return f"x11 drag ({sx},{sy})->({ex},{ey})"
 
     def _linux_dispatch_scroll(self, action: DesktopAction) -> str:
@@ -1691,6 +1690,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                 raise DispatchAborted("cancelled", "cancelled")
             self._recheck_before_input(None)
         for idx, ch in enumerate(action.text):
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
             if idx > 0:
                 self._recheck_before_input(None)
             self._macos_post_key(Quartz, 0, flags=0, text=ch)

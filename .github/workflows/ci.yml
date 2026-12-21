@@ -1,5 +1,5 @@
-name: MySky CI (Core Baseline)
-run-name: "Core Baseline · ${{ github.event_name }} on ${{ github.ref_name }}"
+name: MySky CI (Full-Duplex Omni)
+run-name: "Full-Duplex Omni · ${{ github.event_name }} on ${{ github.ref_name }}"
 
 on:
   push:
@@ -60,7 +60,7 @@ jobs:
         run: mypy src
 
   test:
-    name: Unit Tests & Offline Demo (Python ${{ matrix.python-version }})
+    name: Unit Tests, Demo & Duplex Bench (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -88,8 +88,13 @@ jobs:
       - name: Run unit and integration tests
         run: pytest -v
 
-      - name: Run offline virtual desktop demo
-        run: mysky demo
+      - name: Run offline virtual desktop demo and duplex benchmarks
+        run: |
+          mysky demo
+          mysky duplex-bench --profile aura_silent --mode single
+          mysky duplex-bench --profile aura_silent --mode dual
+          mysky duplex-bench --profile minicpm_tdm --mode single
+          mysky duplex-bench --profile minicpm_tdm --mode dual
 
   desktop:
     name: Desktop HUD & Preferences (Node 24 typecheck, tests & build)

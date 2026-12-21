@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ import uvicorn
 from . import __version__
 from .client import MySkyController
 from .config import AppSettings, same_gateway_origin
+from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
@@ -87,14 +89,56 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument(
         "--port", type=int, default=None, help="Bind port (default: MYSKY_GATEWAY_PORT or 8000)"
     )
-    gw.add_argument("--provider", choices=["openai_compat", "mock"], default=None)
+    gw.add_argument("--provider", choices=["openai_compat", "mock", "duplex"], default=None)
     gw.add_argument("--model-base-url", default=None)
     gw.add_argument("--model", default=None)
+    gw.add_argument(
+        "--duplex-url", default=None, help="External Realtime full-duplex WebSocket URL"
+    )
+    gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
+    gw.add_argument("--duplex-profile", choices=["aura_silent", "minicpm_tdm"], default=None)
+    gw.add_argument("--duplex-mode", choices=["single", "dual"], default=None)
+    gw.add_argument(
+        "--duplex-persistent-session",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse a persistent per-session duplex WebSocket across turns (default: env or true)",
+    )
+    gw.add_argument(
+        "--duplex-max-session-turns",
+        type=int,
+        default=None,
+        help="Maximum turns per persistent duplex WebSocket before rebase (default: env or 20)",
+    )
+    gw.add_argument(
+        "--duplex-action-format",
+        choices=["skydive_17", "json"],
+        default=None,
+        help="Single-brain duplex action format (default: env or skydive_17)",
+    )
+    gw.add_argument(
+        "--duplex-native-audio",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable native PCM16 audio streaming on persistent duplex sessions (default: env or true)",
+    )
+    gw.add_argument(
+        "--duplex-video-stream-fps",
+        type=float,
+        default=None,
+        help="Live desktop video frame push rate in FPS, clamped to 0.0..4.0 (default: env or 1.5)",
+    )
 
     run = sub.add_parser("run", help="Run a desktop goal against a MySky gateway")
     run.add_argument("goal", help="Natural-language desktop goal")
     run.add_argument("--gateway-url", default=None)
     run.add_argument("--mode", choices=["supervised", "guide", "autonomous"], default=None)
+    run.add_argument(
+        "--duplex-mode",
+        choices=["single", "dual"],
+        default=None,
+        help="Requested full-duplex mode when targeting a duplex gateway (default: single)",
+    )
     run.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
     )
@@ -103,6 +147,28 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable or disable foreground UI accessibility tree context (overrides MYSKY_AX_TREE_ENABLED)",
+    )
+
+    bench = sub.add_parser("duplex-bench", help="Run a synthetic offline full-duplex benchmark")
+    bench.add_argument("--profile", choices=["aura_silent", "minicpm_tdm"], default="aura_silent")
+    bench.add_argument("--mode", choices=["single", "dual"], default="single")
+    bench.add_argument(
+        "--duplex-action-format",
+        choices=["skydive_17", "json"],
+        default="skydive_17",
+        help="Single-brain duplex action format to benchmark (default: skydive_17)",
+    )
+    bench.add_argument(
+        "--duplex-native-audio",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable native audio streaming in benchmark settings (default: true)",
+    )
+    bench.add_argument(
+        "--duplex-video-stream-fps",
+        type=float,
+        default=1.5,
+        help="Video stream FPS setting in benchmark, clamped to 0.0..4.0 (default: 1.5)",
     )
 
     ui = sub.add_parser("ui", help="Start the local UI daemon for the MySky desktop capsule")
@@ -136,6 +202,7 @@ async def _run_demo() -> int:
     settings = replace(
         settings,
         model=replace(settings.model, provider="mock"),
+        duplex=replace(settings.duplex, mode="single"),
         safety=replace(settings.safety, mode="autonomous"),
     )
     app = create_gateway_app(settings)
@@ -186,7 +253,47 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo":
         return asyncio.run(_run_demo())
 
+    if args.command == "duplex-bench":
+        if not math.isfinite(args.duplex_video_stream_fps) or not (
+            0.0 <= args.duplex_video_stream_fps <= 4.0
+        ):
+            print(
+                "Configuration error: --duplex-video-stream-fps must be within 0.0..4.0",
+                file=sys.stderr,
+            )
+            return 2
+        report = asyncio.run(
+            run_duplex_bench(
+                profile=args.profile,
+                mode=args.mode,
+                action_format=args.duplex_action_format,
+                native_audio_input=args.duplex_native_audio,
+                video_stream_fps=args.duplex_video_stream_fps,
+            )
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        ok = (
+            report["silent_gate_noop"]
+            and report["confirm_clicks"] == 1
+            and report["audio_uploads"] == 1
+            and report["utterance_cache_entries"] == 1
+            and report["ws_connections"] == 1
+        )
+        return 0 if ok else 1
+
     if args.command == "gateway":
+        if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
+            print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
+            return 2
+        if args.duplex_video_stream_fps is not None and (
+            not math.isfinite(args.duplex_video_stream_fps)
+            or not (0.0 <= args.duplex_video_stream_fps <= 4.0)
+        ):
+            print(
+                "Configuration error: --duplex-video-stream-fps must be within 0.0..4.0",
+                file=sys.stderr,
+            )
+            return 2
         gw = replace(
             settings.gateway,
             host=args.host or settings.gateway.host,
@@ -198,7 +305,35 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.model_base_url or settings.model.base_url,
             model=args.model or settings.model.model,
         )
-        app = create_gateway_app(replace(settings, gateway=gw, model=mdl))
+        dpx = replace(
+            settings.duplex,
+            ws_url=args.duplex_url or settings.duplex.ws_url,
+            model=args.duplex_model or settings.duplex.model,
+            profile=args.duplex_profile or settings.duplex.profile,
+            mode=args.duplex_mode or settings.duplex.mode,
+            persistent_session=(
+                args.duplex_persistent_session
+                if args.duplex_persistent_session is not None
+                else settings.duplex.persistent_session
+            ),
+            max_session_turns=(
+                args.duplex_max_session_turns
+                if args.duplex_max_session_turns is not None
+                else settings.duplex.max_session_turns
+            ),
+            action_format=args.duplex_action_format or settings.duplex.action_format,
+            native_audio_input=(
+                args.duplex_native_audio
+                if args.duplex_native_audio is not None
+                else settings.duplex.native_audio_input
+            ),
+            video_stream_fps=(
+                args.duplex_video_stream_fps
+                if args.duplex_video_stream_fps is not None
+                else settings.duplex.video_stream_fps
+            ),
+        )
+        app = create_gateway_app(replace(settings, gateway=gw, model=mdl, duplex=dpx))
         uvicorn.run(app, host=gw.host, port=gw.port)
         return 0
 
@@ -249,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         safety = replace(settings.safety, mode=args.mode or settings.safety.mode)
+        dpx = replace(settings.duplex, mode=args.duplex_mode or settings.duplex.mode)
         gw_cfg = settings.gateway
         if (
             args.gateway_url
@@ -261,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.ax_tree is not None
             else settings.ax_tree
         )
-        cfg = replace(settings, gateway=gw_cfg, safety=safety, ax_tree=ax_cfg)
+        cfg = replace(settings, gateway=gw_cfg, safety=safety, duplex=dpx, ax_tree=ax_cfg)
         runtime = VirtualDesktopRuntime() if args.virtual else LocalDesktopRuntime()
         ctrl = MySkyController(runtime, cfg, confirm_callback=_cli_confirm)
         summary = asyncio.run(ctrl.run_goal(args.goal, gateway_url=args.gateway_url))

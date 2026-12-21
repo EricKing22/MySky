@@ -6,23 +6,38 @@ import path from "node:path";
 import vm from "node:vm";
 
 import {
+  BARGE_IN_DRAFT_HINT,
+  BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
   humanizeProbeError,
   isEmergencyStopUtterance,
   isIdleVoiceNoise,
+  STEER_APPLIED_TOAST,
+  STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
 import {
+  AudioStreamHandle,
   buildUiAuthHeaders,
   buildWsProtocols,
+  MySkyHudClient,
   UI_TOKEN_HEADER,
   WS_SUBPROTOCOL,
   WS_TICKET_PREFIX,
 } from "../src/shared/client.ts";
 import {
   classifyHudKeyAction,
+  decideSpeechStartAction,
+  decideTextSubmitRoute,
+  decideVoiceFinalRoute,
+  deriveBriefText,
+  deriveHudMood,
+  formatAudioFinalErrorToast,
+  formatNativeAvCapability,
   joinUtteranceParts,
   mergeUtteranceChunk,
   rememberBoundedId,
+  shouldClearLocalBargeInOnStatus,
+  shouldResumeBargeInOnTeardown,
 } from "../src/hud/hudHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -130,6 +145,18 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
   assert.equal(
     humanizeNoticeText("Loop guard triggered: repeated scroll (dx=0, dy=-3) on unchanged screen"),
     "画面未变化，已自动停止重复滚动。",
+  );
+  // Repeated scroll no-progress circuit breaker copy (concise Chinese, <= 40 chars).
+  const scrollNoProgressCopy = humanizeNoticeText("repeated_scroll_no_progress");
+  assert.equal(scrollNoProgressCopy, "页面已滚动到底或顶部，画面无变化。");
+  assert.ok(scrollNoProgressCopy.length <= 40);
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated_scroll_no_progress"),
+    "页面已滚动到底或顶部，画面无变化。",
+  );
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated annotate without progress"),
+    "画面未变化，已自动停止重复标注。",
   );
   assert.equal(
     humanizeNoticeText("app_not_found:try_canonical_name_or_https_url"),
@@ -284,6 +311,16 @@ test("humanizeProbeError localizes backend probe failure strings into Chinese", 
     humanizeNoticeText("drag (100, 120) -> (420, 480)"),
     "拖动 (100, 120) → (420, 480)",
   );
+  assert.equal(
+    humanizeNoticeText("gateway_error: dual_mode_unsupported"),
+    "当前网关未开启双脑模式，请切回单模型（AURA）或检查网关双脑配置。",
+  );
+  assert.equal(
+    humanizeNoticeText(
+      "gateway_error: invalid goal.ack: error: Duplex mode 'dual' is not available on this gateway (supported: single)",
+    ),
+    "当前网关未开启双脑模式，请切回单模型（AURA）或检查网关双脑配置。",
+  );
 });
 
 test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRON_DATA", async () => {
@@ -321,6 +358,17 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
     screen: { getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }) },
     dialog: { showErrorBox() {} },
     globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate(items) {
+        trace.push(["menu.build", items.map((it) => it.label || it.type)]);
+        return {
+          popup() {
+            const dualItem = items.find((it) => typeof it.label === "string" && it.label.includes("双脑"));
+            if (dualItem && typeof dualItem.click === "function") dualItem.click();
+          },
+        };
+      },
+    },
     ipcMain: {
       handle(k, fn) {
         handlers[k] = fn;
@@ -334,7 +382,9 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
         hudWin = this;
         this.webContents = {
           mainFrame: {},
-          send() {},
+          send(ch, payload) {
+            trace.push(["wc.send", ch, payload]);
+          },
           focus() {
             trace.push(["wc.focus"]);
           },
@@ -362,6 +412,10 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
       }
       setAlwaysOnTop() {}
       setVisibleOnAllWorkspaces() {}
+      setContentProtection(v) {
+        this.contentProtection = v;
+        trace.push(["hud.setContentProtection", v]);
+      }
       loadURL(u) {
         this.webContents.mainFrame.url = u;
       }
@@ -421,6 +475,10 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   await boot;
   assert.equal(paths.userData, path.resolve("/tmp/mysky-isolated-data"));
   assert.equal(paths.sessionData, path.resolve("/tmp/mysky-isolated-data"));
+  // HUD overlay excludes itself from OS screen captures so its spinner never pollutes frame_digest.
+  assert.equal(hudWin.contentProtection, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(trace)), [["hud.setContentProtection", true]]);
+  trace.length = 0;
   const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
   handlers["hud:focus"](ev);
   assert.deepEqual(JSON.parse(JSON.stringify(trace.slice(0, 5))), [
@@ -445,4 +503,1284 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
     ["app.hide"],
     ["hud.showInactive"],
   ]);
+  // HUD menu displays single-model AURA (default) vs dual-brain toggle and sends mode IPC.
+  trace.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
+  const built = trace.find((item) => item[0] === "menu.build");
+  assert.ok(built && built[1].includes("✓ 单模型（AURA 默认）"));
+  assert.ok(built && built[1].includes("双脑协作模式"));
+  assert.ok(
+    trace.some((item) => item[0] === "wc.send" && item[1] === "hud:set-duplex-mode" && item[2] === "dual"),
+  );
+});
+
+test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/resume", () => {
+  // 1. Idle state: voice and manual text route to `start`, noise/empty ignored.
+  assert.equal(
+    decideSpeechStartAction({ statusActive: false, bargeInActive: false }),
+    "listen",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "打开设置",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: isEmergencyStopUtterance("打开设置"),
+      isNoise: isIdleVoiceNoise("打开设置"),
+    }),
+    "start",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise("嗯"),
+    }),
+    "ignore",
+  );
+  assert.equal(decideTextSubmitRoute({ text: "打开终端", statusActive: false }), "start");
+  assert.equal(decideTextSubmitRoute({ text: "   ", statusActive: false }), "ignore");
+
+  // 2. Active state speech onset: first onset sends `barge_in`, repeated onset stays `listen`.
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: false }),
+    "barge_in",
+  );
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: true }),
+    "listen",
+  );
+
+  // 3. Active state non-stop voice final: ALWAYS routes to `steer` (never `start`),
+  //    whether it looks like a tweak or a full pivot (no keyword-list guessing).
+  for (const utterance of ["点下面那个", "帮我改查明天天气", "不要点这个，点左边", "下"]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: utterance,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(utterance),
+        isNoise: isIdleVoiceNoise(utterance),
+      }),
+      "steer",
+    );
+  }
+
+  // 4. Active state emergency stop: `stop` ALWAYS outranks `steer` and `resume`.
+  for (const stopPhrase of ["停下", "停止", "stop", "别操作了"]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: stopPhrase,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(stopPhrase),
+        isNoise: isIdleVoiceNoise(stopPhrase),
+      }),
+      "stop",
+    );
+  }
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      audioIncomplete: true,
+    }),
+    "stop",
+  );
+
+  // 5. Active state empty / noise / audioIncomplete / discarded after barge-in -> `resume`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise(""),
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise("嗯"),
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点下面那个",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      audioIncomplete: true,
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "被丢弃的片段",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      discarded: true,
+    }),
+    "resume",
+  );
+  // If a newer speech utterance is already active, an earlier empty final must NOT prematurely resume.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      hasNewerActiveSpeech: true,
+    }),
+    "ignore",
+  );
+  // Without prior barge-in, empty/noise must NOT emit spurious `resume`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+    }),
+    "ignore",
+  );
+
+  // 6. Active state manual confirm mode (`voice_auto_send === false`) drafts to input,
+  //    then manual Enter while active routes to `steer`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改成发给张三",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      isNoise: false,
+    }),
+    "draft",
+  );
+  assert.equal(decideTextSubmitRoute({ text: "改成发给张三", statusActive: true }), "steer");
+  assert.equal(decideTextSubmitRoute({ text: "   ", statusActive: true }), "ignore");
+
+  // 7. Active state teardown / mic-off / disconnect fallback -> `resume` (unless stopping task).
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: true }),
+    true,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: true, stoppingTask: true }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: false, bargeInActive: true }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({ statusActive: true, bargeInActive: false }),
+    false,
+  );
+});
+
+test("HUD mood and brief text surface barge-in cleanly without regressing existing states", () => {
+  const baseStatus = {
+    state: "running",
+    active: true,
+    goal: "测试任务",
+    step: 2,
+    runtime: "virtual",
+    gateway_url: "http://127.0.0.1:8000",
+    work_mode: "continuous",
+    confirmation: null,
+  };
+
+  // Existing moods unchanged when barge_in is absent/false
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+    }),
+    "running",
+  );
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+    }),
+    "listening",
+  );
+
+  // Active barge-in (from backend status or local VAD onset) shifts mood to `waiting`
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...baseStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "waiting",
+  );
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: baseStatus,
+      hasPendingStart: false,
+      bargeInActive: true,
+    }),
+    "waiting",
+  );
+  // Stale barge_in while idle must never override idle mood
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: { ...baseStatus, state: "idle", active: false, barge_in: true },
+      hasPendingStart: false,
+      bargeInActive: true,
+    }),
+    "idle",
+  );
+
+  // Brief text shows barge-in prompt while active, but live partial & toast still win
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInText: BARGE_IN_VOICE_HINT,
+      noticeText: "点击「按钮」",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: BARGE_IN_VOICE_HINT,
+    }),
+    "打断中，请说纠偏…",
+  );
+  assert.equal(
+    deriveBriefText({
+      livePartial: "点下面…",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInText: BARGE_IN_VOICE_HINT,
+      noticeText: "点击「按钮」",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: BARGE_IN_VOICE_HINT,
+    }),
+    "点下面…",
+  );
+  assert.equal(BARGE_IN_DRAFT_HINT, "已打断，确认后回车纠偏");
+  assert.equal(STEER_SENT_TOAST, "已发送纠偏");
+});
+
+test("MySkyHudClient sends exact duplex steer/barge_in/resume wire payloads", () => {
+  const sent = [];
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = FakeWebSocket.OPEN;
+    }
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+
+  globalThis.WebSocket = FakeWebSocket;
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+
+  try {
+    const client = new MySkyHudClient(
+      "http://127.0.0.1:8000",
+      "ws://127.0.0.1:8000/ws/hud",
+      {
+        onConnectionChange() {},
+        onSnapshot() {},
+        onStatus() {},
+        onSettings() {},
+        onConfirmRequest() {},
+        onConfirmResolved() {},
+        onNotice() {},
+      },
+      "",
+    );
+
+    // Before connect, all sends fail safely
+    assert.equal(client.bargeIn(), false);
+    assert.equal(client.steerGoal("纠偏"), false);
+    assert.equal(client.resumeAfterBargeIn(), false);
+    assert.deepEqual(sent, []);
+
+    client.connect();
+    assert.equal(client.bargeIn(), true);
+    assert.equal(client.steerGoal("  点下面那个按钮  "), true);
+    assert.equal(client.steerGoal("   "), false);
+    assert.equal(client.resumeAfterBargeIn(), true);
+
+    assert.deepEqual(sent, [
+      { type: "task.barge_in" },
+      { type: "task.steer", text: "点下面那个按钮" },
+      { type: "task.resume" },
+    ]);
+
+    client.disconnect();
+    assert.equal(client.bargeIn(), false);
+    assert.equal(client.steerGoal("断连测试"), false);
+    assert.equal(client.resumeAfterBargeIn(), false);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("graceful mic-off drain defers resume, guards run_id cross-talk, and syncs backend barge_in reset", async () => {
+  // 1. Graceful mic-off with an open draining stream must NEVER prematurely resume before tail final.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: true,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  // Non-graceful disconnect/teardown on the same active run_id DOES resume immediately.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    true,
+  );
+  // Cross-run protection: switched run_id or inactive task must NEVER receive a stale resume.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: false,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    "resume",
+  );
+
+  // 2. Backend status sync (`shouldClearLocalBargeInOnStatus`):
+  //    - `false -> false` right after local barge-in before backend ack must NOT clear early.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  //    - `false -> true` backend ack keeps local bargeInActive true.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: true,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    false,
+  );
+  //    - `true -> false` backend auto-resume / external resume clears local bargeInActive immediately,
+  //      re-arming subsequent speech onset to emit `"barge_in"` again!
+  const clearedOnAutoResume = shouldClearLocalBargeInOnStatus({
+    bargeInActive: true,
+    statusActive: true,
+    prevBackendBargeIn: true,
+    backendBargeIn: false,
+    bargeInRunId: 5,
+    currentRunId: 5,
+  });
+  assert.equal(clearedOnAutoResume, true);
+  assert.equal(
+    decideSpeechStartAction({ statusActive: true, bargeInActive: !clearedOnAutoResume }),
+    "barge_in",
+  );
+  //    - `run_id` change or `active=false` always clears local bargeInActive.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 6,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      statusActive: false,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: 5,
+      currentRunId: 5,
+    }),
+    true,
+  );
+
+  // 3. AudioStreamHandle graceful close: fires onFinal (suppressing onClose) when final arrives
+  //    within drain window, and fires onClose when the drain timeout expires with no final.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      this.sent = [];
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = FakeAudioSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    // Case A: drain timeout expires with no final -> onClose fires so draining barge-in resumes.
+    let closeCount = 0;
+    const hTimeout = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose() {
+        closeCount += 1;
+      },
+    });
+    assert.equal(hTimeout.close({ graceful: true, drainTimeoutMs: 15 }), true);
+    assert.equal(closeCount, 0);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(closeCount, 1);
+
+    // Case B: trailing transcript.final arrives during drain -> onFinal runs, onClose does NOT fire.
+    let finalText = "";
+    let closeCountB = 0;
+    const hFinal = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        finalText = payload.text;
+      },
+      onUnavailable() {},
+      onClose() {
+        closeCountB += 1;
+      },
+    });
+    assert.equal(hFinal.close({ graceful: true, drainTimeoutMs: 50 }), true);
+    lastSocket.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "停止", is_stop: true }),
+    });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(finalText, "停止");
+    assert.equal(closeCountB, 0);
+
+    // Case C: already-closed socket returns false from graceful close (no drain window entered).
+    assert.equal(hFinal.close({ graceful: true, drainTimeoutMs: 50 }), false);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("native audio applied_steer deduplicates steer/resume, respects stop/suppressed priority, and drains cleanly", async () => {
+  // 1. Active run with `appliedSteer: true` returns `ack_applied` (never duplicate `steer` or `resume`),
+  //    whether `bargeInActive` is true/false, `voiceAutoSend` is true/false, or ASR text is empty.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点左边那个按钮",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: false,
+      appliedSteer: true,
+      bargeInRunId: 9,
+      currentRunId: 9,
+    }),
+    "ack_applied",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点左边那个按钮",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: false,
+      isStop: false,
+      suppressed: false,
+      appliedSteer: true,
+    }),
+    "ack_applied",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: false,
+      appliedSteer: true,
+    }),
+    "ack_applied",
+  );
+  // If the task already became inactive before an `applied_steer` final arrived, NEVER start a new run.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点左边那个按钮",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: false,
+      appliedSteer: true,
+    }),
+    "ignore",
+  );
+
+  // 2. Priority: `isStop: true` ALWAYS beats `appliedSteer: true` and `suppressed: true`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      suppressed: false,
+      appliedSteer: true,
+    }),
+    "stop",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      suppressed: true,
+      appliedSteer: true,
+    }),
+    "stop",
+  );
+
+  // 3. Priority: `suppressed: true` ALWAYS beats `appliedSteer: true` (resumes active barge-in on same run).
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: true,
+      appliedSteer: true,
+      bargeInRunId: 9,
+      currentRunId: 9,
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: true,
+      appliedSteer: true,
+      bargeInRunId: 9,
+      currentRunId: 10,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: true,
+    }),
+    "ignore",
+  );
+
+  // 4. Legacy / fallback (`appliedSteer` false or omitted) keeps 100% original `steer` / `draft` behavior.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点下面那个",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      appliedSteer: false,
+    }),
+    "steer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点下面那个",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+    }),
+    "steer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点下面那个",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      appliedSteer: false,
+    }),
+    "draft",
+  );
+  assert.equal(STEER_APPLIED_TOAST, "已接收纠偏");
+
+  // 5. Graceful mic-off drain window + AudioStreamHandle wire parsing for `applied_steer: true` / `native_audio: true`:
+  //    receives final, clears local bargeInActive, sends ZERO `task.steer` and ZERO `task.resume`.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      this.sent = [];
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = FakeAudioSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    let bargeInActive = true;
+    let bargeInRunId = 12;
+    const currentRunId = 12;
+    let steerSent = 0;
+    let resumeSent = 0;
+    let closeCount = 0;
+    let receivedPayload = null;
+    let recognizedCopy = "";
+
+    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        receivedPayload = payload;
+        const route = decideVoiceFinalRoute({
+          text: payload.text,
+          statusActive: true,
+          bargeInActive,
+          voiceAutoSend: true,
+          isStop: payload.isStop,
+          suppressed: payload.suppressed,
+          appliedSteer: payload.appliedSteer,
+          bargeInRunId,
+          currentRunId,
+        });
+        if (route === "ack_applied") {
+          bargeInActive = false;
+          bargeInRunId = null;
+          recognizedCopy = payload.text || STEER_APPLIED_TOAST;
+        } else if (route === "steer") {
+          steerSent += 1;
+        } else if (route === "resume") {
+          bargeInActive = false;
+          bargeInRunId = null;
+          resumeSent += 1;
+        }
+      },
+      onUnavailable() {},
+      onClose() {
+        closeCount += 1;
+        if (
+          shouldResumeBargeInOnTeardown({
+            statusActive: true,
+            bargeInActive,
+            gracefulDrainActive: false,
+            bargeInRunId,
+            currentRunId,
+          })
+        ) {
+          resumeSent += 1;
+        }
+      },
+    });
+
+    // Enter graceful mic-off drain window: must defer resume.
+    const draining = handle.close({ graceful: true, drainTimeoutMs: 40 });
+    assert.equal(draining, true);
+    assert.equal(
+      shouldResumeBargeInOnTeardown({
+        statusActive: true,
+        bargeInActive,
+        gracefulDrainActive: draining,
+        bargeInRunId,
+        currentRunId,
+      }),
+      false,
+    );
+
+    // Gateway emits native-audio applied_steer final during drain.
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "点右边那个",
+        is_stop: false,
+        suppressed: false,
+        native_audio: true,
+        applied_steer: true,
+        utterance_id: "u-native-1",
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(receivedPayload?.nativeAudio, true);
+    assert.equal(receivedPayload?.appliedSteer, true);
+    assert.equal(receivedPayload?.suppressed, false);
+    assert.equal(recognizedCopy, "点右边那个");
+    assert.equal(bargeInActive, false);
+    assert.equal(steerSent, 0);
+    assert.equal(resumeSent, 0);
+    assert.equal(closeCount, 0);
+    // Re-armed for subsequent speech onset and safe against any late teardown.
+    assert.equal(decideSpeechStartAction({ statusActive: true, bargeInActive }), "barge_in");
+    assert.equal(
+      shouldResumeBargeInOnTeardown({
+        statusActive: true,
+        bargeInActive,
+        gracefulDrainActive: false,
+        bargeInRunId,
+        currentRunId,
+      }),
+      false,
+    );
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("formatNativeAvCapability returns compact read-only summary only for Skydive-17 / native AV", () => {
+  assert.equal(formatNativeAvCapability(null), null);
+  assert.equal(formatNativeAvCapability(undefined), null);
+  assert.equal(
+    formatNativeAvCapability({
+      action_format: "json",
+      native_audio_stream: false,
+      video_stream_fps: 0,
+    }),
+    null,
+  );
+
+  const full = formatNativeAvCapability({
+    action_format: "skydive_17",
+    native_audio_stream: true,
+    video_stream_fps: 2,
+  });
+  assert.deepEqual(full, {
+    label: "Skydive-17 · 原生音频 · 2fps",
+    title: "全双工能力：Skydive-17 原生动作协议 · 原生全双工音频直通 · 视频流 2 FPS",
+  });
+
+  const audioOnly = formatNativeAvCapability({
+    native_audio_stream: true,
+  });
+  assert.deepEqual(audioOnly, {
+    label: "原生音频",
+    title: "全双工能力：原生全双工音频直通",
+  });
+});
+
+test("audioError never auto-resumes active barge-in, yields to isStop, and draft mode stays editable for native audio", async () => {
+  // 1. `audioError: true` ALWAYS returns `ignore` (never `resume`, `steer`, `start`, `draft`, or `ack_applied`),
+  //    even when `statusActive && bargeInActive`, `suppressed: true`, or `appliedSteer: true`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      audioError: true,
+      suppressed: false,
+      appliedSteer: false,
+      bargeInRunId: 4,
+      currentRunId: 4,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "点左边",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      audioError: true,
+      suppressed: true,
+      appliedSteer: true,
+      bargeInRunId: 4,
+      currentRunId: 4,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "打开设置",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      audioError: true,
+    }),
+    "ignore",
+  );
+  // 2. `isStop: true` ALWAYS outranks `audioError: true`.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      audioError: true,
+    }),
+    "stop",
+  );
+
+  // 3. Error copy distinguishes paused barge-in, idle_asr_unavailable, and generic failures.
+  assert.equal(
+    formatAudioFinalErrorToast("audio_chunk_rejected", {
+      statusActive: true,
+      bargeInActive: true,
+    }),
+    "语音传输异常，任务已保持暂停，请重试或改用文字",
+  );
+  assert.equal(
+    formatAudioFinalErrorToast("idle_asr_unavailable", {
+      statusActive: false,
+      bargeInActive: false,
+    }),
+    "当前仅支持任务中语音打断，请先文字输入目标",
+  );
+  assert.equal(
+    formatAudioFinalErrorToast("no_valid_video_frame", {
+      statusActive: true,
+      bargeInActive: false,
+    }),
+    "语音识别异常，请重试",
+  );
+
+  // 4. Draft mode (`voice_auto_send === false`) + `native_audio: true` + `applied_steer: false`
+  //    routes strictly to `draft` (never auto-dispatches `task.steer` or `task.resume`).
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点右侧按钮",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      suppressed: false,
+      appliedSteer: false,
+      bargeInRunId: 8,
+      currentRunId: 8,
+    }),
+    "draft",
+  );
+
+  // 5. AudioStreamHandle parses `error` cleanly and keeps active barge-in paused on error finals
+  //    (even during graceful mic-off drain), and routes non-applied native-audio finals to `draft`.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      this.sent = [];
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = FakeAudioSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    // Case A: error final during active barge-in drain -> zero resume, zero steer, bargeIn stays true.
+    let bargeInActive = true;
+    let resumeSent = 0;
+    let steerSent = 0;
+    let closeCount = 0;
+    let receivedErr = null;
+    const hErr = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        receivedErr = payload;
+        const route = decideVoiceFinalRoute({
+          text: payload.text,
+          statusActive: true,
+          bargeInActive,
+          voiceAutoSend: true,
+          isStop: payload.isStop,
+          audioError: Boolean(payload.error),
+          suppressed: payload.suppressed,
+          appliedSteer: payload.appliedSteer,
+        });
+        if (route === "resume") {
+          bargeInActive = false;
+          resumeSent += 1;
+        } else if (route === "steer") {
+          steerSent += 1;
+        }
+      },
+      onUnavailable() {},
+      onClose() {
+        closeCount += 1;
+        resumeSent += 1;
+      },
+    });
+    assert.equal(hErr.close({ graceful: true, drainTimeoutMs: 40 }), true);
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "",
+        is_stop: false,
+        suppressed: false,
+        error: "  audio_chunk_rejected  ",
+        utterance_id: "u-err-1",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(receivedErr?.error, "audio_chunk_rejected");
+    assert.equal(bargeInActive, true);
+    assert.equal(resumeSent, 0);
+    assert.equal(steerSent, 0);
+    assert.equal(closeCount, 0);
+
+    // Case B: draft mode receives native_audio=true, applied_steer=false, empty error -> `draft`, zero auto-dispatch.
+    let draftText = "";
+    let autoDispatchCount = 0;
+    let draftPayload = null;
+    new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        draftPayload = payload;
+        const route = decideVoiceFinalRoute({
+          text: payload.text,
+          statusActive: true,
+          bargeInActive: true,
+          voiceAutoSend: false,
+          isStop: payload.isStop,
+          audioError: Boolean(payload.error),
+          suppressed: payload.suppressed,
+          appliedSteer: payload.appliedSteer,
+        });
+        if (route === "draft") {
+          draftText = payload.text;
+        } else if (route === "steer" || route === "resume" || route === "start") {
+          autoDispatchCount += 1;
+        }
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "改点右侧按钮",
+        is_stop: false,
+        suppressed: false,
+        applied_steer: false,
+        native_audio: true,
+        error: "   ",
+        utterance_id: "u-draft-1",
+      }),
+    });
+    assert.equal(draftPayload?.nativeAudio, true);
+    assert.equal(draftPayload?.appliedSteer, false);
+    assert.equal(draftPayload?.error, undefined);
+    assert.equal(draftText, "改点右侧按钮");
+    assert.equal(autoDispatchCount, 0);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("barge-in holdReason blocks teardown/noise resume for draft & error and isolates native utteranceId namespace", () => {
+  // 1. Both `draft` and `error` hold reasons forbid automatic `task.resume` on mic-off / disconnect / drain end.
+  for (const holdReason of ["draft", "error"]) {
+    assert.equal(
+      shouldResumeBargeInOnTeardown({
+        statusActive: true,
+        bargeInActive: true,
+        gracefulDrainActive: false,
+        holdReason,
+        bargeInRunId: 15,
+        currentRunId: 15,
+      }),
+      false,
+    );
+    // Subsequent ambient noise (`suppressed: true` / `discarded: true` / empty) must NOT trigger `resume`.
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: "",
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: false,
+        suppressed: true,
+        holdReason,
+        bargeInRunId: 15,
+        currentRunId: 15,
+      }),
+      "ignore",
+    );
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: "",
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: false,
+        discarded: true,
+        holdReason,
+        bargeInRunId: 15,
+        currentRunId: 15,
+      }),
+      "ignore",
+    );
+    // Emergency stop ALWAYS outranks any hold reason.
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: "停止",
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: false,
+        isStop: true,
+        holdReason,
+        bargeInRunId: 15,
+        currentRunId: 15,
+      }),
+      "stop",
+    );
+  }
+
+  // Once holdReason is cleared (`null`), normal teardown resume works again.
+  assert.equal(
+    shouldResumeBargeInOnTeardown({
+      statusActive: true,
+      bargeInActive: true,
+      gracefulDrainActive: false,
+      holdReason: null,
+      bargeInRunId: 15,
+      currentRunId: 15,
+    }),
+    true,
+  );
+
+  // 2. Native-audio `utterance_id="1"` is namespaced as `native:1` and never collides with external `/ws/audio` id `1`,
+  //    while already-prefixed `native-<hex>-1` / `native:2` IDs are preserved verbatim.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      lastSocket = this;
+    }
+    send() {}
+    close() {
+      this.readyState = FakeAudioSocket.CLOSED;
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    const receivedIds = [];
+    new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        receivedIds.push(payload.utteranceId);
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+
+    lastSocket.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "外部语音", utterance_id: 1 }),
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "原生语音",
+        utterance_id: "1",
+        native_audio: true,
+      }),
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "已带横杠前缀",
+        utterance_id: "native-abc123-1",
+        native_audio: true,
+      }),
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        text: "已带冒号前缀",
+        utterance_id: "native:2",
+        native_audio: true,
+      }),
+    });
+
+    assert.deepEqual(receivedIds, ["1", "native:1", "native-abc123-1", "native:2"]);
+    const settled = new Set();
+    rememberBoundedId(settled, receivedIds[0]);
+    assert.equal(settled.has(receivedIds[1]), false);
+    rememberBoundedId(settled, receivedIds[1]);
+    assert.equal(settled.size, 2);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
 });

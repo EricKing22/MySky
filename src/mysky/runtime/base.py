@@ -304,9 +304,12 @@ class DesktopRuntime(ABC):
         force: bool = False,
         max_width: int = 1280,
         quality: int = 80,
+        pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
     ) -> FrameRecord | None:
-        """Capture and hash first; skip JPEG encoding when the screen is unchanged."""
+        """Capture and hash first; skip pixel grab if disallowed or JPEG if screen is unchanged."""
         win_before = self.foreground_window()
+        if pre_capture_allow is not None and not pre_capture_allow(win_before):
+            return None
         img = self.capture_image()
         digest = compute_frame_digest(img)
         if not force and digest == last_digest:

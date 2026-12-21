@@ -1,13 +1,26 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelSpeech, speakText } from "../shared/audio";
 import { MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
-import { humanizeNoticeText } from "../shared/copy";
-import type { ConfirmRequest, HudStatus, NoticeItem, UiSettings } from "../shared/types";
+import {
+  BARGE_IN_DRAFT_HINT,
+  BARGE_IN_VOICE_HINT,
+  humanizeNoticeText,
+  STEER_SENT_TOAST,
+} from "../shared/copy";
+import type {
+  ConfirmRequest,
+  DuplexMode,
+  HudStatus,
+  NoticeItem,
+  UiSettings,
+} from "../shared/types";
 import {
   classifyHudKeyAction,
   computeHudLayout,
+  decideTextSubmitRoute,
   deriveBriefText,
   deriveHudMood,
+  formatNativeAvCapability,
   rememberBoundedId,
 } from "./hudHelpers";
 import { HudPill } from "./HudPill";
@@ -55,10 +68,12 @@ export function HudApp() {
   const expandedRef = useRef(expanded);
   const ttsSpeakingRef = useRef(ttsSpeaking);
   const pendingRecChangeRef = useRef<boolean | null>(null);
+  const pendingDuplexModeRef = useRef<DuplexMode | null>(null);
   const lastLayoutRef = useRef<{ expanded: boolean; width: number; height: number } | null>(null);
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0 });
   const toastTimerRef = useRef<number | null>(null);
   const idleNoticeTimerRef = useRef<number | null>(null);
+  const clearBargeInRef = useRef<() => void>(() => {});
 
   statusRef.current = status;
   settingsRef.current = settings;
@@ -221,11 +236,53 @@ export function HudApp() {
     pendingConfirmTimerRef.current = null;
   }, []);
 
+  const submitSteer = useCallback(
+    (text: string, steerOpts?: { isManualText?: boolean }): boolean => {
+      const clean = text.trim();
+      if (!clean || !clientRef.current) return false;
+      const isManualText = Boolean(steerOpts?.isManualText);
+      stopSpeech();
+      setDispatchError("");
+      setNotice((prev) => (prev?.kind === "error" ? null : prev));
+      clearToast();
+      if (!clientRef.current.isConnected()) {
+        expandHud();
+        setDispatchError("连接已断开，指令未发送。");
+        return false;
+      }
+      // Yield macOS HUD focus synchronously so the target application regains focus right away.
+      if (isManualText || expandedRef.current) {
+        collapseHud(0);
+      }
+      const sent = clientRef.current.steerGoal(clean);
+      if (!sent) {
+        expandHud({ focus: true });
+        setDispatchError("连接已断开，指令未发送。");
+        return false;
+      }
+      clearBargeInRef.current();
+      if (isManualText) {
+        setInput("");
+        showToast(STEER_SENT_TOAST, 2000, { tone: "info" });
+      }
+      return true;
+    },
+    [clearToast, collapseHud, expandHud, showToast, stopSpeech],
+  );
+
   const submitGoal = useCallback(
     (rawText?: string) => {
       const text = (rawText ?? inputRef.current?.value ?? "").trim();
-      if (!text || !clientRef.current) return;
       const isManualText = rawText === undefined;
+      const route = decideTextSubmitRoute({
+        text,
+        statusActive: Boolean(statusRef.current?.active),
+      });
+      if (route === "ignore" || !clientRef.current) return;
+      if (route === "steer") {
+        submitSteer(text, { isManualText });
+        return;
+      }
       stopSpeech();
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
@@ -260,7 +317,7 @@ export function HudApp() {
         setHasPendingStart(true);
       }
     },
-    [clearToast, collapseHud, expandHud, stopSpeech],
+    [clearToast, collapseHud, expandHud, stopSpeech, submitSteer],
   );
 
   const stopTaskCore = useCallback(
@@ -281,6 +338,9 @@ export function HudApp() {
     [clearPendingConfirmTimer, clearPendingStart, stopSpeech],
   );
 
+  const statusActive = Boolean(status?.active);
+  const statusBargeIn = Boolean(status?.barge_in);
+  const statusRunId = status?.run_id;
   const isRunning = Boolean(status?.active && status?.state === "running");
   const voice = useHudVoice({
     clientRef,
@@ -288,11 +348,15 @@ export function HudApp() {
     settingsRef,
     ttsSpeakingRef,
     inputRef,
+    statusActive,
+    statusBargeIn,
+    statusRunId,
     isRunning,
     ttsSpeaking,
     stopSpeech,
     stopTaskCore,
     submitGoal,
+    steerGoal: submitSteer,
     expandHud,
     scheduleDomFocus,
     clearToast,
@@ -307,6 +371,7 @@ export function HudApp() {
     micStarting,
     micOnRef,
     micStartingRef,
+    bargeInActive,
     audioLevel,
     voiceHint,
     livePartial,
@@ -315,9 +380,12 @@ export function HudApp() {
     teardownAudio,
     toggleVoice,
     resetForStop,
+    clearBargeInState,
+    resumeBargeInIfIdleSpeech,
     hasLiveCapture,
     cleanupVoice,
   } = voice;
+  clearBargeInRef.current = clearBargeInState;
 
   const stopAll = useCallback(
     (reason: string, opts?: { keepMic?: boolean }): boolean => {
@@ -357,12 +425,14 @@ export function HudApp() {
     [clearPendingConfirmTimer, collapseHud],
   );
 
+  const isBargeIn = Boolean(status?.active && (status?.barge_in || bargeInActive));
   const canStopTask = Boolean(status?.active || hasPendingStart);
   const isOpen = expanded || Boolean(confirmReq);
   const isCollapsedActive =
     !isOpen &&
     (voiceActive ||
       canStopTask ||
+      isBargeIn ||
       Boolean(toastText) ||
       Boolean(livePartial) ||
       Boolean(lastRecognized));
@@ -389,7 +459,19 @@ export function HudApp() {
 
   useLayoutEffect(() => {
     syncLayout();
-  }, [syncLayout, notice, voiceHint, toastText, dispatchError, status?.state]);
+  }, [
+    syncLayout,
+    notice,
+    voiceHint,
+    toastText,
+    dispatchError,
+    status?.state,
+    status?.barge_in,
+    status?.action_format,
+    status?.native_audio_stream,
+    status?.video_stream_fps,
+    bargeInActive,
+  ]);
 
   useEffect(() => {
     if (!isOpen || !stackRef.current || typeof ResizeObserver === "undefined") return;
@@ -445,6 +527,7 @@ export function HudApp() {
             setConnected(ok);
             if (!ok) {
               lastStatusVersionRef.current = null;
+              pendingDuplexModeRef.current = null;
               clearPendingStart();
               clearConfirmUi();
               teardownAudio({ graceful: false });
@@ -482,6 +565,15 @@ export function HudApp() {
               const confirmed = next.record_session;
               pendingRecChangeRef.current = null;
               showToast(confirmed ? "已开启本地轨迹录制" : "已停止录制", 1800, { tone: "info" });
+            }
+            if (pendingDuplexModeRef.current !== null) {
+              const requestedMode = pendingDuplexModeRef.current;
+              pendingDuplexModeRef.current = null;
+              if (next.duplex_mode === requestedMode) {
+                const label = next.duplex_mode === "dual" ? "双脑协作模式" : "单模型 (AURA)";
+                const suffix = statusRef.current?.active ? "（下次任务生效）" : "";
+                showToast(`已切换为${label}${suffix}`, 2200, { tone: "info" });
+              }
             }
             settingsRef.current = next;
             setSettings(next);
@@ -558,6 +650,10 @@ export function HudApp() {
         showToast("未连接到本地服务，录制状态未修改", 2200, { tone: "error" });
       }
     });
+    const offDuplexMode = window.myskyDesktop?.onSetDuplexMode((mode) => {
+      if (mode !== "single" && mode !== "dual") return;
+      switchDuplexModeRef.current(mode);
+    });
     const offStop = window.myskyDesktop?.onEmergencyStop((reason) => {
       stopAll(reason || "global_hotkey");
       showToast("已紧急停止", 2000, { tone: "warn" });
@@ -566,6 +662,7 @@ export function HudApp() {
     return () => {
       mounted = false;
       offRec?.();
+      offDuplexMode?.();
       offStop?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
@@ -630,11 +727,30 @@ export function HudApp() {
     return () => window.removeEventListener("keydown", handleKey);
   }, [collapseHud, confirmReq, micOnRef, micStartingRef, replyConfirm, stopAll]);
 
+  const currentDuplexMode: DuplexMode = settings?.duplex_mode || status?.duplex_mode || "single";
+
+  const switchDuplexMode = useCallback(
+    (nextMode: DuplexMode) => {
+      const cur = settingsRef.current?.duplex_mode || statusRef.current?.duplex_mode || "single";
+      if (cur === nextMode) return;
+      pendingDuplexModeRef.current = nextMode;
+      const sent = clientRef.current?.setDuplexMode(nextMode);
+      if (!sent) {
+        pendingDuplexModeRef.current = null;
+        showToast("未连接到本地服务，推理模式未修改", 2200, { tone: "error" });
+      }
+    },
+    [showToast],
+  );
+  const switchDuplexModeRef = useRef(switchDuplexMode);
+  switchDuplexModeRef.current = switchDuplexMode;
+
   const openMenu = (e?: React.MouseEvent) => {
     e?.preventDefault();
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
+      duplexMode: currentDuplexMode,
     });
   };
 
@@ -686,24 +802,34 @@ export function HudApp() {
     engineState,
     status,
     hasPendingStart,
+    bargeInActive,
   });
 
   const noticeText = notice
     ? humanizeNoticeText(notice.text, { ok: notice.ok, kind: notice.kind }) || notice.text
     : "";
+  const bargeInCopy =
+    voiceHint === BARGE_IN_DRAFT_HINT ? BARGE_IN_DRAFT_HINT : BARGE_IN_VOICE_HINT;
   const briefText = deriveBriefText({
     livePartial,
     toastText,
     lastRecognized,
     engineState,
     statusActive: Boolean(status?.active),
+    statusBargeIn: isBargeIn,
+    bargeInText: bargeInCopy,
     noticeText,
     hasPendingStart,
     voiceActive,
     voiceHint,
   });
 
-  const expandedVoiceText = livePartial || toastText || lastRecognized || voiceHint || "聆听中";
+  const expandedVoiceText =
+    livePartial ||
+    toastText ||
+    lastRecognized ||
+    (isBargeIn ? voiceHint || BARGE_IN_VOICE_HINT : voiceHint) ||
+    "聆听中";
   const showNoticeSheet = Boolean(
     isOpen &&
       !confirmReq &&
@@ -720,10 +846,34 @@ export function HudApp() {
       (!showNoticeSheet || toastText !== noticeText),
   );
   const micDisabled = !connected || (!voiceActive && settings?.voice_channel === "off");
+  const nativeAvCapability = formatNativeAvCapability(status);
 
   return (
     <div className="ms-stage" onContextMenu={openMenu}>
-      <div ref={stackRef} className="ms-stack">
+      <div
+        ref={stackRef}
+        className="ms-stack"
+        title={isOpen && nativeAvCapability ? nativeAvCapability.title : undefined}
+      >
+        {isOpen && !confirmReq && nativeAvCapability && (
+          <div
+            className="ms-sheet whisper"
+            title={nativeAvCapability.title}
+            style={{
+              width: "auto",
+              padding: "3px 10px",
+              borderRadius: 999,
+              fontSize: 11,
+              lineHeight: 1.35,
+              color: "var(--muted)",
+              letterSpacing: "0.01em",
+              userSelect: "none",
+            }}
+          >
+            {nativeAvCapability.label}
+          </div>
+        )}
+
         <HudSheets
           isOpen={isOpen}
           confirmReq={confirmReq}
@@ -758,6 +908,10 @@ export function HudApp() {
           hasPendingStart={hasPendingStart}
           connected={connected}
           confirmReq={confirmReq}
+          duplexMode={currentDuplexMode}
+          onToggleDuplexMode={() =>
+            switchDuplexMode(currentDuplexMode === "dual" ? "single" : "dual")
+          }
           canStopTask={canStopTask}
           voiceActive={voiceActive}
           micStarting={micStarting}
@@ -777,7 +931,10 @@ export function HudApp() {
           onStop={() => stopAll("user")}
           onToggleVoice={() => void toggleVoice()}
           onOpenMenu={openMenu}
-          onCollapse={() => collapseHud()}
+          onCollapse={() => {
+            resumeBargeInIfIdleSpeech();
+            collapseHud();
+          }}
           onExpandCollapsed={() => {
             expandHud({ focus: true });
             scheduleDomFocus(() => inputRef.current?.focus(), 60);

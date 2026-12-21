@@ -43,6 +43,6 @@ mysky doctor
 ## Branches
 
 - `main`: Stable, verified generic core (desktop runtime, safety guard, 5-layer audio gate, WebSocket gateway, OpenAI-compatible VLM planner, virtual desktop E2E tests).
-- `exp/*`: Experimental branches for next-generation full-duplex streaming Omni and vision-action interleaving architectures.
+- `exp/full-duplex-omni`: Experimental per-turn Realtime Omni WebSocket adapter (`aura_silent` & `minicpm_tdm` profiles, strict `response.status` enforcement, cognitive silent gating, continuous utterance ASR caching, and `single` / `dual` grounding modes).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map and wire protocol, and [CONTRIBUTING.md](CONTRIBUTING.md) for extension points, linting, and pre-commit hook setup.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the core module map, [docs/FULL_DUPLEX.md](docs/FULL_DUPLEX.md) for the full-duplex experimental adapter scope, and [CONTRIBUTING.md](CONTRIBUTING.md) for extension points, linting, and pre-commit hook setup.

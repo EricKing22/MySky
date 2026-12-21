@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hmac
 import json
+import logging
 import re
 import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -26,13 +30,15 @@ from ..audio import (
     should_suppress_transcript,
 )
 from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
-from ..config import AppSettings
+from ..config import AppSettings, ModelSettings
+from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
     WIRE_REJECTION_CODES,
     ActionKind,
     ActionProposal,
     FrameRecord,
+    NormCoord,
     ProtocolError,
     now_ms,
     parse_strict_int,
@@ -41,6 +47,7 @@ from ..protocol import (
 from ..providers import (
     OpenAICompatPlanner,
     PlannerError,
+    PlannerResult,
     ScriptedPlanner,
     TurnContext,
     VisionPlanner,
@@ -57,6 +64,7 @@ class StatelessPlanRequest(BaseModel):
     ax_tree: str = Field(default="", max_length=65536)
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
+    duplex_mode: str | None = None
 
     @field_validator("ax_tree")
     @classmethod
@@ -68,6 +76,16 @@ class StatelessPlanRequest(BaseModel):
         except UnicodeEncodeError as exc:
             raise ValueError("ax_tree contains invalid UTF-8 surrogate") from exc
         return value
+
+
+_LOGGER = logging.getLogger(__name__)
+_MAX_SESSION_GOAL_CHARS = 2000
+_ORIGINAL_GOAL_HEAD_CHARS = 240
+_MAX_NATIVE_AUDIO_BYTES = 480_000  # 15s @ 16kHz mono PCM16
+_MIN_AUDIO_SAMPLE_RATE = 8000
+_MAX_AUDIO_SAMPLE_RATE = 48000
+_AUDIO_FIRST_FRAME_WAIT_S = 1.5
+_VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"})
 
 
 def _sanitize_json_utf8(obj: Any) -> Any:
@@ -93,8 +111,26 @@ class SessionState:
     goal: str = ""
     revision: int = 0
     step: int = 0
+    duplex_mode: str = ""
     latest_frame: FrameRecord | None = None
+    latest_stream_frame: FrameRecord | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
+    streaming_enabled: bool = False
+    platform_os: str = ""
+    barge_in_paused: bool = False
+    pending_steering: str = ""
+    active_plan_task: asyncio.Task[None] | None = None
+    active_plan_is_passive: bool = False
+    plan_seq: int = 0
+    dirty_passive_frame: bool = False
+    audio_buffer: bytearray = field(default_factory=bytearray)
+    audio_sample_rate: int = 16000
+    audio_utterance_id: str = ""
+    audio_chunk_errors: int = 0
+    last_stream_frame_mono: float = 0.0
+    last_pointer_coord: NormCoord | None = None
+    first_frame_event: asyncio.Event = field(default_factory=asyncio.Event)
+    ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -104,10 +140,47 @@ class GatewayAppState:
     asr: ASRBackend | None = None
 
 
+def _has_configured_grounding_model(model_cfg: ModelSettings) -> bool:
+    """Return True when a non-placeholder grounding vision backend is configured for dual mode."""
+    model_name = model_cfg.model.strip()
+    return bool(model_cfg.base_url.strip() and model_name and model_name != ModelSettings().model)
+
+
 def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
+    if settings.model.provider == "duplex":
+        grounder = (
+            OpenAICompatPlanner(settings.model)
+            if settings.duplex.mode == "dual" or _has_configured_grounding_model(settings.model)
+            else None
+        )
+        return RealtimeDuplexPlanner(settings.duplex, grounding_planner=grounder)
     return OpenAICompatPlanner(settings.model)
+
+
+def _parse_optional_duplex_mode(raw: Any, planner: VisionPlanner) -> str:
+    """Validate optional per-goal/per-turn `duplex_mode` against gateway planner capabilities."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise ProtocolError(f"Wire field 'duplex_mode' must be a string, got {raw!r}")
+    mode = raw.strip().lower()
+    if not mode:
+        return ""
+    if mode not in {"single", "dual"}:
+        raise ProtocolError(f"Wire field 'duplex_mode' must be 'single' or 'dual', got {raw!r}")
+    supported = planner.supported_duplex_modes()
+    if supported:
+        if mode not in supported:
+            raise ProtocolError(
+                f"Duplex mode {mode!r} is not available on this gateway "
+                f"(supported: {', '.join(supported)})"
+            )
+        return mode
+    if mode == "dual":
+        raise ProtocolError("Duplex mode 'dual' is not supported by this gateway")
+    return ""
 
 
 def _build_default_asr(settings: AppSettings) -> ASRBackend | None:
@@ -208,14 +281,134 @@ def _sanitize_receipt_detail(raw: Any, *, ok: bool, blocked: bool, action_kind: 
 
 
 def _reset_session(
-    session: SessionState, *, revision: int, goal: str, planner: VisionPlanner
+    session: SessionState,
+    *,
+    revision: int,
+    goal: str,
+    planner: VisionPlanner,
+    duplex_mode: str = "",
 ) -> None:
     session.revision = revision
     session.goal = goal
     session.step = 0
+    session.duplex_mode = duplex_mode
     session.latest_frame = None
+    session.latest_stream_frame = None
+    session.first_frame_event.clear()
     session.history.clear()
+    session.streaming_enabled = False
+    session.barge_in_paused = False
+    session.pending_steering = ""
+    session.dirty_passive_frame = False
+    session.audio_buffer.clear()
+    session.audio_sample_rate = 16000
+    session.audio_utterance_id = ""
+    session.audio_chunk_errors = 0
+    session.last_stream_frame_mono = 0.0
+    session.last_pointer_coord = None
     planner.on_revision_reset(session.session_id, session.revision)
+
+
+def _merge_steered_goal(
+    current_goal: str, steer_text: str, *, max_chars: int = _MAX_SESSION_GOAL_CHARS
+) -> str:
+    """Merge live steering into `session.goal` while guaranteeing the latest steer stays intact."""
+    base = current_goal.strip()
+    steer = steer_text.strip()
+    if not base:
+        return steer[-max_chars:]
+    sep = " | "
+    merged = f"{base}{sep}{steer}"
+    if len(merged) <= max_chars:
+        return merged
+    if len(steer) >= max_chars:
+        return steer[-max_chars:]
+    ellipsis = " | ... | "
+    parts = [p.strip() for p in base.split(sep) if p.strip() and p.strip() != "..."]
+    raw_head = parts[0] if parts else base
+    max_head = max_chars - len(ellipsis) - len(steer)
+    if max_head <= 0:
+        return steer
+    head_cap = min(
+        len(raw_head), max_head, _ORIGINAL_GOAL_HEAD_CHARS if len(parts) > 1 else max_head
+    )
+    head = raw_head[:head_cap].rstrip()
+    tail: list[str] = [steer]
+    used = len(head) + len(ellipsis) + len(steer)
+    for item in reversed(parts[1:]):
+        needed = len(sep) + len(item)
+        if used + needed > max_chars:
+            break
+        tail.append(item)
+        used += needed
+    tail.reverse()
+    return f"{head}{ellipsis}{sep.join(tail)}"
+
+
+def _record_platform_os(session: SessionState, msg: dict[str, Any]) -> None:
+    raw = msg.get("platform_os")
+    if isinstance(raw, str):
+        cleaned = raw.strip()[:32]
+        if cleaned:
+            session.platform_os = cleaned
+
+
+async def _send_ws_json(ws: WebSocket, session: SessionState, payload: dict[str, Any]) -> None:
+    async with session.ws_send_lock:
+        await ws.send_json(payload)
+
+
+def _is_plan_current(session: SessionState, *, plan_seq: int, revision: int) -> bool:
+    return (
+        session.plan_seq == plan_seq
+        and session.revision == revision
+        and not session.barge_in_paused
+    )
+
+
+async def _send_plan_payload(
+    ws: WebSocket,
+    session: SessionState,
+    *,
+    plan_seq: int,
+    revision: int,
+    payload: dict[str, Any],
+    increment_step: bool = False,
+) -> bool:
+    async with session.ws_send_lock:
+        if not _is_plan_current(session, plan_seq=plan_seq, revision=revision):
+            return False
+        if increment_step:
+            session.step += 1
+        try:
+            await ws.send_json(payload)
+        except (WebSocketDisconnect, RuntimeError):
+            return False
+        return True
+
+
+async def _cancel_active_plan(session: SessionState, planner: VisionPlanner) -> None:
+    session.plan_seq += 1
+    task = session.active_plan_task
+    session.active_plan_task = None
+    session.active_plan_is_passive = False
+    session.dirty_passive_frame = False
+    if task is None:
+        return
+    if not task.done():
+        with contextlib.suppress(Exception):
+            await planner.cancel_inflight(session.session_id)
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def _is_silent_gate_result(res: PlannerResult) -> bool:
+    return (
+        res.action.kind is ActionKind.NOOP
+        and (res.action.reason or "").strip().lower() == "duplex_silent_gate"
+    )
 
 
 _CONSOLE_HTML = """<!doctype html>
@@ -247,18 +440,65 @@ _CONSOLE_HTML = """<!doctype html>
 """
 
 
+def _duplex_capabilities(
+    state: GatewayAppState, *, include_profile: bool = False
+) -> dict[str, Any]:
+    cfg = state.settings
+    supported_modes = list(state.planner.supported_duplex_modes())
+    if cfg.model.provider != "duplex" and not supported_modes:
+        return {}
+    caps: dict[str, Any] = {
+        "duplex_mode": state.planner.default_duplex_mode() or cfg.duplex.mode,
+        "duplex_modes": supported_modes or [cfg.duplex.mode],
+    }
+    if include_profile:
+        caps["duplex_profile"] = cfg.duplex.profile
+    grounder = getattr(state.planner, "grounding_planner", None)
+    if grounder is not None:
+        caps["grounding_model"] = grounder.model_name
+    return caps
+
+
+def _supports_native_audio_stream(planner: VisionPlanner) -> bool:
+    fn = getattr(planner, "supports_native_audio_stream", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _action_format(cfg: AppSettings) -> str:
+    if cfg.model.provider != "duplex":
+        return "json"
+    raw = getattr(cfg.duplex, "action_format", "json")
+    return str(raw) if isinstance(raw, str) and raw else "json"
+
+
+def _video_stream_fps(state: GatewayAppState) -> float:
+    if not state.planner.supports_persistent_stream():
+        return 0.0
+    return float(getattr(state.settings.duplex, "video_stream_fps", 1.5))
+
+
 def _build_healthz_payload(state: GatewayAppState) -> dict[str, Any]:
     cfg = state.settings
-    return {
+    native_audio = _supports_native_audio_stream(state.planner)
+    external_asr = state.asr is not None
+    info: dict[str, Any] = {
         "ok": True,
         "version": __version__,
         "protocol": PROTOCOL_VERSION,
         "provider": cfg.model.provider,
         "model": state.planner.model_name,
-        "asr_configured": state.asr is not None,
+        "asr_configured": bool(external_asr or native_audio),
+        "external_asr_configured": external_asr,
         "max_fps": cfg.gateway.max_fps,
         "max_frame_width": cfg.gateway.max_frame_width,
+        "live_steering": True,
+        "duplex_streaming": bool(state.planner.supports_persistent_stream()),
+        "action_format": _action_format(cfg),
+        "native_audio_stream": native_audio,
+        "video_stream_fps": _video_stream_fps(state),
     }
+    info.update(_duplex_capabilities(state, include_profile=True))
+    return info
 
 
 async def _handle_stateless_plan(
@@ -268,6 +508,10 @@ async def _handle_stateless_plan(
 ) -> dict[str, Any]:
     if not _check_bearer(state.settings.gateway.auth_token, authorization):
         raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        req_duplex_mode = _parse_optional_duplex_mode(req.duplex_mode, state.planner)
+    except ProtocolError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         jpeg_bytes = base64.b64decode(req.image_b64, validate=True)
     except Exception as exc:
@@ -296,6 +540,7 @@ async def _handle_stateless_plan(
         frame=frame,
         history=tuple(req.history[-8:]),
         platform_os=req.platform_os[:32],
+        duplex_mode=req_duplex_mode,
     )
     try:
         result = await state.planner.plan(ctx)
@@ -315,40 +560,278 @@ async def _handle_stateless_plan(
     return proposal.to_wire()
 
 
+def _build_plan_payload(
+    session: SessionState, ctx: TurnContext, res: PlannerResult
+) -> tuple[dict[str, Any], bool]:
+    """Return `(wire_payload, should_increment_step)` for a completed plan result."""
+    if ctx.passive_frame and _is_silent_gate_result(res):
+        return (
+            {
+                "type": "turn.silent",
+                "session_id": session.session_id,
+                "revision": ctx.revision,
+                "frame_seq": ctx.frame.frame_seq,
+                "latency_ms": round(res.latency_ms, 2),
+                "model": res.model,
+            },
+            False,
+        )
+    proposal = ActionProposal(
+        session_id=session.session_id,
+        revision=ctx.revision,
+        frame_seq=ctx.frame.frame_seq,
+        action_id=f"act-{secrets.token_hex(6)}",
+        action=res.action,
+        latency_ms=res.latency_ms,
+        model=res.model,
+        raw_text=res.raw_text,
+    )
+    return proposal.to_wire(), ctx.passive_frame
+
+
+async def _run_plan_task(
+    ws: WebSocket,
+    session: SessionState,
+    state: GatewayAppState,
+    *,
+    plan_seq: int,
+    ctx: TurnContext,
+) -> None:
+    current_task = asyncio.current_task()
+    req_rev = ctx.revision
+    delivered = False
+    try:
+        res = await state.planner.plan(ctx)
+    except PlannerError as exc:
+        await _send_plan_payload(
+            ws,
+            session,
+            plan_seq=plan_seq,
+            revision=req_rev,
+            payload={"type": "error", "detail": str(exc)},
+        )
+    else:
+        payload, inc_step = _build_plan_payload(session, ctx, res)
+        delivered = await _send_plan_payload(
+            ws,
+            session,
+            plan_seq=plan_seq,
+            revision=req_rev,
+            payload=payload,
+            increment_step=inc_step,
+        )
+    finally:
+        if session.active_plan_task is current_task:
+            session.active_plan_task = None
+            session.active_plan_is_passive = False
+    if not delivered:
+        if _is_plan_current(session, plan_seq=plan_seq, revision=req_rev):
+            session.dirty_passive_frame = False
+        return
+    if (
+        session.dirty_passive_frame
+        and _is_plan_current(session, plan_seq=plan_seq, revision=req_rev)
+        and session.streaming_enabled
+        and session.goal
+        and session.latest_frame is not None
+    ):
+        session.dirty_passive_frame = False
+        _start_plan_task(ws, session, state, passive_frame=True)
+
+
+def _start_plan_task(
+    ws: WebSocket,
+    session: SessionState,
+    state: GatewayAppState,
+    *,
+    passive_frame: bool,
+    steering_text: str = "",
+    turn_mode: str = "",
+    extra_instructions: str = "",
+    utterance_id: str = "",
+    audio_pcm16: bytes | None = None,
+) -> None:
+    frame = session.latest_frame
+    if frame is None:
+        return
+    if not passive_frame:
+        session.step += 1
+    session.plan_seq += 1
+    plan_seq = session.plan_seq
+    ctx = TurnContext(
+        session_id=session.session_id,
+        revision=session.revision,
+        step=session.step,
+        goal=session.goal,
+        frame=frame,
+        history=tuple(session.history[-8:]),
+        extra_instructions=extra_instructions,
+        utterance_id=utterance_id,
+        audio_pcm16=audio_pcm16,
+        platform_os=session.platform_os,
+        duplex_mode=turn_mode or session.duplex_mode,
+        steering_text=steering_text,
+        passive_frame=passive_frame,
+        last_pointer_coord=session.last_pointer_coord,
+    )
+    session.active_plan_is_passive = passive_frame
+    session.active_plan_task = asyncio.create_task(
+        _run_plan_task(ws, session, state, plan_seq=plan_seq, ctx=ctx)
+    )
+
+
+def _parse_frame_trigger(raw: Any) -> str:
+    if raw is None or raw == "":
+        return "active"
+    if not isinstance(raw, str):
+        raise ProtocolError(f"Wire field 'trigger' must be a string, got {raw!r}")
+    cleaned = raw.strip().lower()
+    if cleaned not in _VALID_FRAME_TRIGGERS:
+        raise ProtocolError(
+            f"Wire field 'trigger' must be one of 'active', 'passive', 'stream', got {raw!r}"
+        )
+    return cleaned
+
+
+async def _reject_if_stale(
+    ws: WebSocket,
+    session: SessionState,
+    msg: dict[str, Any],
+    *,
+    ignored_type: str,
+) -> bool:
+    """Validate optional `revision` against `session.revision`; emit `*.ignored` when stale."""
+    req_rev = _opt_strict_int(msg, "revision", session.revision)
+    if req_rev != session.revision:
+        await _send_ws_json(
+            ws,
+            session,
+            {
+                "type": ignored_type,
+                "reason": "stale_revision",
+                "revision": req_rev,
+                "current_revision": session.revision,
+            },
+        )
+        return True
+    return False
+
+
 async def _handle_frame_push(
     ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
 ) -> None:
     raw_b64 = msg.get("image_b64", "")
     if not isinstance(raw_b64, str) or not raw_b64:
-        await ws.send_json({"type": "error", "detail": "frame.push missing image_b64"})
+        await _send_ws_json(
+            ws, session, {"type": "error", "detail": "frame.push missing image_b64"}
+        )
         return
     frame_seq = _opt_strict_int(msg, "frame_seq", 0, min_value=0)
     captured_ms = _opt_strict_int(msg, "captured_ms", now_ms(), min_value=0)
     width = _opt_strict_int(msg, "width", 1280, min_value=1)
     height = _opt_strict_int(msg, "height", 720, min_value=1)
+    trigger = _parse_frame_trigger(msg.get("trigger"))
     ax_tree = parse_wire_ax_tree(msg.get("ax_tree"), max_chars=state.settings.ax_tree.max_chars)
     try:
         jpeg_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
-        await ws.send_json({"type": "error", "detail": f"Invalid base64 frame: {exc}"})
+        await _send_ws_json(
+            ws, session, {"type": "error", "detail": f"Invalid base64 frame: {exc}"}
+        )
         return
+    digest = str(msg.get("digest") or "")
+    if await _reject_if_stale(ws, session, msg, ignored_type="turn.ignored"):
+        return
+    if trigger == "stream":
+        now_mono = time.monotonic()
+        min_interval_s = 1.0 / max(0.5, float(state.settings.gateway.max_fps))
+        if (
+            session.last_stream_frame_mono > 0.0
+            and (now_mono - session.last_stream_frame_mono) < min_interval_s
+        ):
+            await _send_ws_json(
+                ws,
+                session,
+                {
+                    "type": "frame.ack",
+                    "frame_seq": frame_seq,
+                    "digest": digest,
+                    "trigger": "stream",
+                    "dropped": True,
+                },
+            )
+            return
+        session.last_stream_frame_mono = now_mono
+        _record_platform_os(session, msg)
+        frame = FrameRecord(
+            frame_seq=frame_seq,
+            captured_ms=captured_ms,
+            width=width,
+            height=height,
+            jpeg_bytes=jpeg_bytes,
+            digest=digest,
+            window_title=str(msg.get("window_title") or ""),
+        )
+        session.latest_stream_frame = frame
+        push_fn = getattr(state.planner, "push_video_frame", None)
+        if callable(push_fn):
+            try:
+                await push_fn(session.session_id, frame)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "push_video_frame failed session=%s frame_seq=%d err=%s",
+                    session.session_id,
+                    frame.frame_seq,
+                    type(exc).__name__,
+                )
+        if frame.jpeg_bytes:
+            session.first_frame_event.set()
+        await _send_ws_json(
+            ws,
+            session,
+            {
+                "type": "frame.ack",
+                "frame_seq": frame.frame_seq,
+                "digest": frame.digest,
+                "trigger": "stream",
+            },
+        )
+        return
+    if trigger == "active" and (session.active_plan_is_passive or session.dirty_passive_frame):
+        await _cancel_active_plan(session, state.planner)
+    _record_platform_os(session, msg)
     session.latest_frame = FrameRecord(
         frame_seq=frame_seq,
         captured_ms=captured_ms,
         width=width,
         height=height,
         jpeg_bytes=jpeg_bytes,
-        digest=str(msg.get("digest") or ""),
+        digest=digest,
         window_title=str(msg.get("window_title") or ""),
         ax_tree=ax_tree,
     )
-    await ws.send_json(
+    if session.latest_frame.jpeg_bytes:
+        session.first_frame_event.set()
+    await _send_ws_json(
+        ws,
+        session,
         {
             "type": "frame.ack",
             "frame_seq": session.latest_frame.frame_seq,
             "digest": session.latest_frame.digest,
-        }
+        },
     )
+    if (
+        trigger == "passive"
+        and session.streaming_enabled
+        and session.goal
+        and not session.barge_in_paused
+    ):
+        if session.active_plan_task is not None and not session.active_plan_task.done():
+            session.dirty_passive_frame = True
+        else:
+            session.dirty_passive_frame = False
+            _start_plan_task(ws, session, state, passive_frame=True)
 
 
 async def _handle_goal_set(
@@ -356,24 +839,38 @@ async def _handle_goal_set(
 ) -> None:
     req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
     if req_rev <= session.revision:
-        await ws.send_json(
+        await _send_ws_json(
+            ws,
+            session,
             {
                 "type": "error",
                 "detail": "revision must strictly increase",
                 "current_revision": session.revision,
-            }
+            },
         )
         return
+    req_mode = _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner)
     goal_text = str(msg.get("goal") or "").strip()
-    _reset_session(session, revision=req_rev, goal=goal_text, planner=state.planner)
-    await ws.send_json(
-        {
-            "type": "goal.ack",
-            "session_id": session.session_id,
-            "revision": session.revision,
-            "goal": session.goal,
-        }
+    stream_frames = msg.get("stream_frames") is True
+    await _cancel_active_plan(session, state.planner)
+    _reset_session(
+        session,
+        revision=req_rev,
+        goal=goal_text,
+        planner=state.planner,
+        duplex_mode=req_mode,
     )
+    session.streaming_enabled = stream_frames
+    _record_platform_os(session, msg)
+    ack_payload: dict[str, Any] = {
+        "type": "goal.ack",
+        "session_id": session.session_id,
+        "revision": session.revision,
+        "goal": session.goal,
+    }
+    if state.planner.supported_duplex_modes():
+        ack_payload["duplex_mode"] = session.duplex_mode or state.planner.default_duplex_mode()
+    await _send_ws_json(ws, session, ack_payload)
 
 
 async def _handle_goal_cancel(
@@ -381,28 +878,156 @@ async def _handle_goal_cancel(
 ) -> None:
     req_rev = _opt_strict_int(msg, "revision", session.revision + 1)
     if req_rev < session.revision:
-        await ws.send_json(
+        await _send_ws_json(
+            ws,
+            session,
             {
                 "type": "error",
                 "detail": "cancel revision cannot move backward",
                 "current_revision": session.revision,
-            }
+            },
         )
         return
+    await _cancel_active_plan(session, state.planner)
     next_rev = max(req_rev, session.revision + 1)
     _reset_session(session, revision=next_rev, goal="", planner=state.planner)
-    await ws.send_json(
+    await _send_ws_json(
+        ws,
+        session,
         {
             "type": "goal.cancelled",
             "session_id": session.session_id,
             "revision": session.revision,
-        }
+        },
     )
+
+
+async def _handle_goal_barge_in(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    if await _reject_if_stale(ws, session, msg, ignored_type="barge_in.ignored"):
+        return
+    session.barge_in_paused = True
+    await _cancel_active_plan(session, state.planner)
+    await _send_ws_json(
+        ws,
+        session,
+        {
+            "type": "goal.barge_in.ack",
+            "session_id": session.session_id,
+            "revision": session.revision,
+        },
+    )
+
+
+async def _handle_goal_resume(ws: WebSocket, session: SessionState, msg: dict[str, Any]) -> None:
+    if await _reject_if_stale(ws, session, msg, ignored_type="resume.ignored"):
+        return
+    session.barge_in_paused = False
+    await _send_ws_json(
+        ws,
+        session,
+        {
+            "type": "goal.resumed",
+            "session_id": session.session_id,
+            "revision": session.revision,
+        },
+    )
+
+
+async def _handle_goal_steer(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    if await _reject_if_stale(ws, session, msg, ignored_type="steer.ignored"):
+        return
+    if not session.goal:
+        await _send_ws_json(ws, session, {"type": "error", "detail": "No active goal set"})
+        return
+    steer_text = str(msg.get("text") or "").strip()
+    if not steer_text:
+        await _send_ws_json(
+            ws, session, {"type": "error", "detail": "Steering text must be non-empty"}
+        )
+        return
+    req_mode = _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner)
+    await _cancel_active_plan(session, state.planner)
+    if req_mode:
+        session.duplex_mode = req_mode
+    _record_platform_os(session, msg)
+    session.barge_in_paused = False
+    session.goal = _merge_steered_goal(session.goal, steer_text)
+    session.pending_steering = (
+        f"{session.pending_steering}\n{steer_text}" if session.pending_steering else steer_text
+    )
+    await _send_ws_json(
+        ws,
+        session,
+        {
+            "type": "goal.steered",
+            "session_id": session.session_id,
+            "revision": session.revision,
+            "text": steer_text,
+        },
+    )
+    if msg.get("auto_plan") is True and session.latest_frame is not None:
+        steering_payload = session.pending_steering
+        session.pending_steering = ""
+        _start_plan_task(
+            ws,
+            session,
+            state,
+            passive_frame=False,
+            steering_text=steering_payload,
+            turn_mode=session.duplex_mode,
+        )
+
+
+_POINTER_COORD_TARGET_KINDS: frozenset[str] = frozenset(
+    {"move", "click", "double_click", "right_click"}
+)
+
+
+def _parse_receipt_coord(rx: Any, ry: Any) -> NormCoord | None:
+    if (
+        isinstance(rx, bool)
+        or isinstance(ry, bool)
+        or not isinstance(rx, int)
+        or not isinstance(ry, int)
+    ):
+        return None
+    try:
+        return NormCoord(rx, ry)
+    except ProtocolError:
+        return None
+
+
+def _update_session_pointer_coord(
+    session: SessionState, act_summary: dict[str, Any] | None
+) -> None:
+    """Update or clear `session.last_pointer_coord` from a succeeded receipt action summary."""
+    if act_summary is None:
+        return
+    kind = str(act_summary.get("kind") or "").strip().lower()
+    if kind in _POINTER_COORD_TARGET_KINDS:
+        coord = _parse_receipt_coord(act_summary.get("x"), act_summary.get("y"))
+        if coord is not None:
+            session.last_pointer_coord = coord
+    elif kind == "drag":
+        coord = _parse_receipt_coord(act_summary.get("end_x"), act_summary.get("end_y"))
+        if coord is not None:
+            session.last_pointer_coord = coord
+    elif kind == "scroll":
+        session.last_pointer_coord = _parse_receipt_coord(
+            act_summary.get("x"), act_summary.get("y")
+        )
+    elif kind == "open_app":
+        session.last_pointer_coord = None
 
 
 def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     ok_val = bool(msg.get("ok"))
     blocked_val = bool(msg.get("blocked", False))
+    denied_val = bool(msg.get("denied", False))
     raw_act = msg.get("action")
     act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
     act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
@@ -417,55 +1042,495 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     if act_summary is not None:
         entry["action"] = act_summary
     session.history.append(entry)
+    if msg.get("ok") is True and not blocked_val and not denied_val:
+        _update_session_pointer_coord(session, act_summary)
 
 
 async def _handle_turn_request(
     ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
 ) -> None:
-    req_rev = _opt_strict_int(msg, "revision", session.revision)
-    if req_rev != session.revision:
-        await ws.send_json(
-            {
-                "type": "turn.ignored",
-                "reason": "stale_revision",
-                "revision": req_rev,
-                "current_revision": session.revision,
-            }
-        )
+    if await _reject_if_stale(ws, session, msg, ignored_type="turn.ignored"):
         return
     if not session.goal:
-        await ws.send_json({"type": "error", "detail": "No active goal set"})
+        await _send_ws_json(ws, session, {"type": "error", "detail": "No active goal set"})
         return
     if session.latest_frame is None:
-        await ws.send_json({"type": "error", "detail": "No frame received yet"})
+        await _send_ws_json(ws, session, {"type": "error", "detail": "No frame received yet"})
         return
-    session.step += 1
-    ctx = TurnContext(
-        session_id=session.session_id,
-        revision=session.revision,
-        step=session.step,
-        goal=session.goal,
-        frame=session.latest_frame,
-        history=tuple(session.history[-8:]),
+    if "frame_seq" in msg:
+        req_seq = _opt_strict_int(msg, "frame_seq", session.latest_frame.frame_seq, min_value=0)
+        if req_seq != session.latest_frame.frame_seq:
+            await _send_ws_json(
+                ws,
+                session,
+                {
+                    "type": "error",
+                    "detail": f"frame_seq mismatch ({req_seq} != {session.latest_frame.frame_seq})",
+                },
+            )
+            return
+    turn_mode = (
+        _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner) or session.duplex_mode
+    )
+    audio_pcm16: bytes | None = None
+    raw_audio = msg.get("audio_b64")
+    if isinstance(raw_audio, str) and raw_audio:
+        try:
+            audio_pcm16 = base64.b64decode(raw_audio, validate=True)
+        except Exception as exc:
+            await _send_ws_json(
+                ws, session, {"type": "error", "detail": f"Invalid base64 audio: {exc}"}
+            )
+            return
+    await _cancel_active_plan(session, state.planner)
+    session.barge_in_paused = False
+    _record_platform_os(session, msg)
+    steering_text = session.pending_steering
+    session.pending_steering = ""
+    _start_plan_task(
+        ws,
+        session,
+        state,
+        passive_frame=False,
+        steering_text=steering_text,
+        turn_mode=turn_mode,
         extra_instructions=str(msg.get("extra_instructions") or ""),
-        platform_os=str(msg.get("platform_os") or "")[:32],
+        utterance_id=str(msg.get("utterance_id") or ""),
+        audio_pcm16=audio_pcm16,
     )
-    try:
-        res = await state.planner.plan(ctx)
-    except PlannerError as exc:
-        await ws.send_json({"type": "error", "detail": str(exc)})
+
+
+def _parse_utterance_id(raw: Any, fallback: str = "") -> str:
+    if raw is None:
+        return fallback
+    if isinstance(raw, str):
+        return raw.strip()[:64] or fallback
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    raise ProtocolError(f"Wire field 'utterance_id' must be a string, got {raw!r}")
+
+
+def _unpack_audio_turn_output(raw: Any) -> tuple[str, PlannerResult | None]:
+    if isinstance(raw, tuple) and len(raw) == 2:
+        raw_transcript, raw_res = raw
+        transcript = str(raw_transcript or "").strip()
+        res = raw_res if isinstance(raw_res, PlannerResult) else None
+        return transcript, res
+    if isinstance(raw, PlannerResult):
+        return "", raw
+    if isinstance(raw, str):
+        return raw.strip(), None
+    if raw is None:
+        return "", None
+    raw_transcript = getattr(raw, "transcript", "")
+    raw_res = getattr(raw, "result", getattr(raw, "planner_result", None))
+    transcript = str(raw_transcript or "").strip()
+    res = raw_res if isinstance(raw_res, PlannerResult) else None
+    return transcript, res
+
+
+def _build_native_transcript_final(
+    *,
+    text: str,
+    suppressed: bool,
+    is_stop: bool,
+    utterance_id: str,
+    revision: int,
+    applied_steer: bool,
+    error: str = "",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "transcript.final",
+        "text": text,
+        "suppressed": suppressed,
+        "is_stop": is_stop,
+        "utterance_id": utterance_id,
+        "revision": revision,
+        "native_audio": True,
+        "applied_steer": applied_steer,
+    }
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def _select_valid_video_frame(session: SessionState) -> FrameRecord | None:
+    for candidate in (session.latest_frame, session.latest_stream_frame):
+        if candidate is not None and candidate.jpeg_bytes:
+            return candidate
+    return None
+
+
+async def _reject_audio_chunk(ws: WebSocket, session: SessionState, detail: str) -> None:
+    session.audio_chunk_errors += 1
+    await _send_ws_json(ws, session, {"type": "error", "detail": detail})
+
+
+async def _handle_audio_chunk(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    if await _reject_if_stale(ws, session, msg, ignored_type="audio.ignored"):
         return
-    proposal = ActionProposal(
-        session_id=session.session_id,
-        revision=session.revision,
-        frame_seq=session.latest_frame.frame_seq,
-        action_id=f"act-{secrets.token_hex(6)}",
-        action=res.action,
-        latency_ms=res.latency_ms,
-        model=res.model,
-        raw_text=res.raw_text,
+    try:
+        sample_rate = _opt_strict_int(
+            msg,
+            "sample_rate",
+            session.audio_sample_rate or 16000,
+            min_value=_MIN_AUDIO_SAMPLE_RATE,
+        )
+        if sample_rate > _MAX_AUDIO_SAMPLE_RATE:
+            raise ProtocolError(
+                f"Wire field 'sample_rate' must be <= {_MAX_AUDIO_SAMPLE_RATE}, got {sample_rate}"
+            )
+        utterance_id = _parse_utterance_id(
+            msg.get("utterance_id"), fallback=session.audio_utterance_id
+        )
+    except ProtocolError:
+        session.audio_chunk_errors += 1
+        raise
+    if (
+        len(session.audio_buffer) == 0
+        and utterance_id
+        and utterance_id != session.audio_utterance_id
+    ):
+        session.audio_chunk_errors = 0
+        session.audio_utterance_id = utterance_id
+    raw_b64 = msg.get("pcm16_b64")
+    if not isinstance(raw_b64, str) or not raw_b64:
+        await _reject_audio_chunk(ws, session, "audio.chunk missing pcm16_b64")
+        return
+    if len(raw_b64) > (_MAX_NATIVE_AUDIO_BYTES * 4 // 3) + 16:
+        await _reject_audio_chunk(ws, session, "audio.chunk exceeds maximum utterance buffer limit")
+        return
+    try:
+        pcm_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        await _reject_audio_chunk(ws, session, f"Invalid base64 audio chunk: {exc}")
+        return
+    if not pcm_bytes or len(pcm_bytes) % 2 != 0:
+        await _reject_audio_chunk(
+            ws, session, "audio.chunk pcm16 payload must be non-empty and 2-byte aligned"
+        )
+        return
+    is_switched_utterance = (
+        bool(utterance_id)
+        and bool(session.audio_utterance_id)
+        and utterance_id != session.audio_utterance_id
     )
-    await ws.send_json(proposal.to_wire())
+    is_new_utterance = len(session.audio_buffer) == 0 or is_switched_utterance
+    existing_len = 0 if is_new_utterance else len(session.audio_buffer)
+    if existing_len + len(pcm_bytes) > _MAX_NATIVE_AUDIO_BYTES:
+        await _reject_audio_chunk(ws, session, "audio.chunk exceeds maximum utterance buffer limit")
+        return
+    if is_new_utterance:
+        session.audio_buffer.clear()
+        if is_switched_utterance:
+            session.audio_chunk_errors = 0
+        if (
+            session.active_plan_task is not None and not session.active_plan_task.done()
+        ) or session.dirty_passive_frame:
+            session.barge_in_paused = True
+            await _cancel_active_plan(session, state.planner)
+    session.audio_sample_rate = sample_rate
+    session.audio_utterance_id = utterance_id
+    session.audio_buffer.extend(pcm_bytes)
+
+
+def _apply_native_transcript(
+    session: SessionState,
+    transcript: str,
+    *,
+    utterance_id: str,
+    revision: int,
+    auto_steer: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Classify a native audio transcript, update session state, and return `(wire, is_stop)`."""
+    if is_stop_phrase(transcript):
+        session.barge_in_paused = True
+        session.dirty_passive_frame = False
+        session.plan_seq += 1
+        return (
+            _build_native_transcript_final(
+                text=transcript,
+                suppressed=False,
+                is_stop=True,
+                utterance_id=utterance_id,
+                revision=revision,
+                applied_steer=False,
+            ),
+            True,
+        )
+    if should_suppress_transcript(transcript, active=bool(session.goal)):
+        session.barge_in_paused = False
+        return (
+            _build_native_transcript_final(
+                text="",
+                suppressed=True,
+                is_stop=False,
+                utterance_id=utterance_id,
+                revision=revision,
+                applied_steer=False,
+            ),
+            False,
+        )
+    if not auto_steer:
+        return (
+            _build_native_transcript_final(
+                text=transcript,
+                suppressed=False,
+                is_stop=False,
+                utterance_id=utterance_id,
+                revision=revision,
+                applied_steer=False,
+            ),
+            False,
+        )
+    had_goal = bool(session.goal)
+    session.goal = _merge_steered_goal(session.goal, transcript)
+    session.pending_steering = (
+        f"{session.pending_steering}\n{transcript}" if session.pending_steering else transcript
+    )
+    session.barge_in_paused = False
+    _LOGGER.info(
+        "native_audio_steer session=%s revision=%d steer_len=%d had_goal=%s",
+        session.session_id,
+        revision,
+        len(transcript),
+        had_goal,
+    )
+    return (
+        _build_native_transcript_final(
+            text=transcript,
+            suppressed=False,
+            is_stop=False,
+            utterance_id=utterance_id,
+            revision=revision,
+            applied_steer=True,
+        ),
+        False,
+    )
+
+
+async def _wait_for_first_video_frame(
+    session: SessionState, *, plan_seq: int, revision: int
+) -> FrameRecord | None:
+    """Wait briefly (off the WS reader loop) for the first valid video frame to arrive."""
+    deadline = asyncio.get_running_loop().time() + max(0.0, _AUDIO_FIRST_FRAME_WAIT_S)
+    while True:
+        if session.plan_seq != plan_seq or session.revision != revision:
+            return None
+        frame = _select_valid_video_frame(session)
+        if frame is not None:
+            return frame
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            return None
+        if session.first_frame_event.is_set():
+            session.first_frame_event.clear()
+        try:
+            await asyncio.wait_for(session.first_frame_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return (
+                _select_valid_video_frame(session)
+                if session.plan_seq == plan_seq and session.revision == revision
+                else None
+            )
+
+
+async def _run_audio_commit_task(
+    ws: WebSocket,
+    session: SessionState,
+    state: GatewayAppState,
+    *,
+    stream_fn: Any,
+    plan_seq: int,
+    revision: int,
+    frame: FrameRecord | None,
+    pcm16: bytes,
+    sample_rate_hz: int,
+    utterance_id: str,
+    auto_steer: bool,
+    auto_plan: bool,
+) -> None:
+    current_task = asyncio.current_task()
+    req_rev = revision
+    try:
+        if frame is None:
+            frame = await _wait_for_first_video_frame(session, plan_seq=plan_seq, revision=req_rev)
+            if session.plan_seq != plan_seq or session.revision != req_rev:
+                return
+            if frame is None:
+                async with session.ws_send_lock:
+                    if session.plan_seq != plan_seq or session.revision != req_rev:
+                        return
+                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                        await ws.send_json(
+                            _build_native_transcript_final(
+                                text="",
+                                suppressed=False,
+                                is_stop=False,
+                                utterance_id=utterance_id,
+                                revision=req_rev,
+                                applied_steer=False,
+                                error="no_valid_video_frame",
+                            )
+                        )
+                return
+
+        ctx = TurnContext(
+            session_id=session.session_id,
+            revision=req_rev,
+            step=session.step,
+            goal=session.goal,
+            frame=frame,
+            history=tuple(session.history[-8:]),
+            utterance_id=utterance_id,
+            audio_pcm16=pcm16,
+            platform_os=session.platform_os,
+            duplex_mode=session.duplex_mode,
+            steering_text=session.pending_steering,
+            passive_frame=False,
+            last_pointer_coord=session.last_pointer_coord,
+        )
+        try:
+            raw_out = await stream_fn(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
+        except Exception as exc:
+            async with session.ws_send_lock:
+                if session.plan_seq != plan_seq or session.revision != req_rev:
+                    return
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await ws.send_json(
+                        _build_native_transcript_final(
+                            text="",
+                            suppressed=False,
+                            is_stop=False,
+                            utterance_id=utterance_id,
+                            revision=req_rev,
+                            applied_steer=False,
+                            error=f"native_audio_error:{type(exc).__name__}",
+                        )
+                    )
+            return
+
+        transcript, result = _unpack_audio_turn_output(raw_out)
+        is_stop = False
+        async with session.ws_send_lock:
+            if session.plan_seq != plan_seq or session.revision != req_rev:
+                return
+            payload, is_stop = _apply_native_transcript(
+                session,
+                transcript,
+                utterance_id=utterance_id,
+                revision=req_rev,
+                auto_steer=auto_steer,
+            )
+            will_auto_plan = bool(
+                payload["applied_steer"]
+                and auto_plan
+                and result is not None
+                and result.action.kind is not ActionKind.NOOP
+            )
+            if payload["applied_steer"] and not will_auto_plan:
+                close_fn = getattr(state.planner, "on_session_close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn(session.session_id)
+            sent_ok = True
+            try:
+                await ws.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError):
+                sent_ok = False
+            if sent_ok and will_auto_plan and result is not None:
+                session.pending_steering = ""
+                session.step += 1
+                proposal = ActionProposal(
+                    session_id=session.session_id,
+                    revision=req_rev,
+                    frame_seq=ctx.frame.frame_seq,
+                    action_id=f"act-{secrets.token_hex(6)}",
+                    action=result.action,
+                    latency_ms=result.latency_ms,
+                    model=result.model,
+                    raw_text=result.raw_text,
+                )
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await ws.send_json(proposal.to_wire())
+        if is_stop:
+            with contextlib.suppress(Exception):
+                await state.planner.cancel_inflight(session.session_id)
+    finally:
+        if session.active_plan_task is current_task:
+            session.active_plan_task = None
+            session.active_plan_is_passive = False
+
+
+async def _handle_audio_commit(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
+    if await _reject_if_stale(ws, session, msg, ignored_type="audio.ignored"):
+        return
+    _record_platform_os(session, msg)
+    utterance_id = _parse_utterance_id(msg.get("utterance_id"), fallback=session.audio_utterance_id)
+    auto_steer = True if msg.get("auto_steer") is None else bool(msg.get("auto_steer"))
+    auto_plan = bool(msg.get("auto_plan", False))
+    raw_pcm = bytes(session.audio_buffer)
+    sample_rate = session.audio_sample_rate or 16000
+    chunk_errors = session.audio_chunk_errors
+    session.audio_buffer.clear()
+    session.audio_utterance_id = ""
+    session.audio_chunk_errors = 0
+    if chunk_errors > 0:
+        await _send_ws_json(
+            ws,
+            session,
+            _build_native_transcript_final(
+                text="",
+                suppressed=False,
+                is_stop=False,
+                utterance_id=utterance_id,
+                revision=session.revision,
+                applied_steer=False,
+                error="audio_chunk_rejected",
+            ),
+        )
+        return
+    stream_fn = getattr(state.planner, "stream_audio_turn", None)
+    if not raw_pcm or not _supports_native_audio_stream(state.planner) or not callable(stream_fn):
+        session.barge_in_paused = False
+        await _send_ws_json(
+            ws,
+            session,
+            _build_native_transcript_final(
+                text="",
+                suppressed=True,
+                is_stop=False,
+                utterance_id=utterance_id,
+                revision=session.revision,
+                applied_steer=False,
+            ),
+        )
+        return
+    await _cancel_active_plan(session, state.planner)
+    frame = _select_valid_video_frame(session)
+    session.plan_seq += 1
+    plan_seq = session.plan_seq
+    session.active_plan_is_passive = False
+    session.active_plan_task = asyncio.create_task(
+        _run_audio_commit_task(
+            ws,
+            session,
+            state,
+            stream_fn=stream_fn,
+            plan_seq=plan_seq,
+            revision=session.revision,
+            frame=frame,
+            pcm16=raw_pcm,
+            sample_rate_hz=sample_rate,
+            utterance_id=utterance_id,
+            auto_steer=auto_steer,
+            auto_plan=auto_plan,
+        )
+    )
 
 
 async def _handle_session_message(
@@ -473,55 +1538,72 @@ async def _handle_session_message(
 ) -> None:
     mtype = msg.get("type")
     if not isinstance(mtype, str) or not mtype:
-        await ws.send_json({"type": "error", "detail": "Missing or non-string message type"})
+        await _send_ws_json(
+            ws, session, {"type": "error", "detail": "Missing or non-string message type"}
+        )
         return
     if mtype == "ping":
-        await ws.send_json({"type": "pong", "ts_ms": now_ms()})
+        await _send_ws_json(ws, session, {"type": "pong", "ts_ms": now_ms()})
     elif mtype == "frame.push":
         await _handle_frame_push(ws, session, state, msg)
     elif mtype == "goal.set":
         await _handle_goal_set(ws, session, state, msg)
     elif mtype == "goal.cancel":
         await _handle_goal_cancel(ws, session, state, msg)
+    elif mtype == "goal.barge_in":
+        await _handle_goal_barge_in(ws, session, state, msg)
+    elif mtype == "goal.resume":
+        await _handle_goal_resume(ws, session, msg)
+    elif mtype == "goal.steer":
+        await _handle_goal_steer(ws, session, state, msg)
     elif mtype == "action.receipt":
         _record_action_receipt(session, msg)
     elif mtype == "turn.request":
         await _handle_turn_request(ws, session, state, msg)
+    elif mtype == "audio.chunk":
+        await _handle_audio_chunk(ws, session, state, msg)
+    elif mtype == "audio.commit":
+        await _handle_audio_commit(ws, session, state, msg)
     else:
-        await ws.send_json({"type": "error", "detail": f"Unknown message type: {mtype!r}"})
+        await _send_ws_json(
+            ws, session, {"type": "error", "detail": f"Unknown message type: {mtype!r}"}
+        )
+
+
+def _build_welcome_payload(session: SessionState, state: GatewayAppState) -> dict[str, Any]:
+    cfg = state.settings
+    native_audio = _supports_native_audio_stream(state.planner)
+    external_asr = state.asr is not None
+    payload: dict[str, Any] = {
+        "type": "welcome",
+        "v": PROTOCOL_VERSION,
+        "session_id": session.session_id,
+        "model": state.planner.model_name,
+        "limits": {
+            "max_fps": cfg.gateway.max_fps,
+            "max_frame_width": cfg.gateway.max_frame_width,
+        },
+        "live_steering": True,
+        "duplex_streaming": bool(state.planner.supports_persistent_stream()),
+        "asr_configured": bool(external_asr or native_audio),
+        "external_asr_configured": external_asr,
+        "action_format": _action_format(cfg),
+        "native_audio_stream": native_audio,
+        "video_stream_fps": _video_stream_fps(state),
+    }
+    payload.update(_duplex_capabilities(state, include_profile=False))
+    return payload
 
 
 async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
-    """Session WebSocket state machine (`mysky.v1`).
-
-    Message flow (all malformed JSON or non-strict integer fields return `error` without closing):
-      - Connect -> `welcome(session_id, v, model, limits)`
-      - `ping` -> `pong(ts_ms)`
-      - `goal.set(goal, revision?)` -> requires strictly increasing revision; clears frame & history -> `goal.ack`
-      - `goal.cancel(revision?)` -> requires revision >= current; advances revision & clears state -> `goal.cancelled`
-      - `frame.push(frame_seq, image_b64, ...)` -> stores latest frame -> `frame.ack`
-      - `turn.request(revision?)` -> ignores stale revision (`turn.ignored`); plans on latest frame -> `action.proposal`
-      - `action.receipt(...)` -> appends receipt summary to session history
-    """
-    cfg = state.settings
-    if not _check_bearer(cfg.gateway.auth_token, ws.headers.get("authorization")):
+    """Non-blocking session WebSocket state machine (`mysky.v1`)."""
+    if not _check_bearer(state.settings.gateway.auth_token, ws.headers.get("authorization")):
         await ws.close(code=4401)
         return
 
     await ws.accept()
     session = SessionState(session_id=f"sess-{secrets.token_hex(6)}")
-    await ws.send_json(
-        {
-            "type": "welcome",
-            "v": PROTOCOL_VERSION,
-            "session_id": session.session_id,
-            "model": state.planner.model_name,
-            "limits": {
-                "max_fps": cfg.gateway.max_fps,
-                "max_frame_width": cfg.gateway.max_frame_width,
-            },
-        }
-    )
+    await _send_ws_json(ws, session, _build_welcome_payload(session, state))
 
     try:
         while True:
@@ -530,31 +1612,35 @@ async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
                 break
             raw_text = pkt.get("text")
             if raw_text is None:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "detail": "Binary frames are not supported on /ws/session",
-                    }
+                await _send_ws_json(
+                    ws,
+                    session,
+                    {"type": "error", "detail": "Binary frames are not supported on /ws/session"},
                 )
                 continue
             try:
                 msg = json.loads(raw_text)
             except ValueError as exc:
-                await ws.send_json({"type": "error", "detail": f"Invalid JSON payload: {exc}"})
+                await _send_ws_json(
+                    ws, session, {"type": "error", "detail": f"Invalid JSON payload: {exc}"}
+                )
                 continue
             if not isinstance(msg, dict):
-                await ws.send_json(
-                    {"type": "error", "detail": "Wire message must be a JSON object"}
+                await _send_ws_json(
+                    ws, session, {"type": "error", "detail": "Wire message must be a JSON object"}
                 )
                 continue
             try:
                 await _handle_session_message(ws, session, state, msg)
             except ProtocolError as exc:
-                await ws.send_json({"type": "error", "detail": str(exc)})
+                await _send_ws_json(ws, session, {"type": "error", "detail": str(exc)})
     except WebSocketDisconnect:
         return
     finally:
-        state.planner.on_session_close(session.session_id)
+        try:
+            await _cancel_active_plan(session, state.planner)
+        finally:
+            state.planner.on_session_close(session.session_id)
 
 
 async def _handle_audio_control(
@@ -711,6 +1797,53 @@ def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+async def _emit_utterance_end(
+    ws: WebSocket,
+    ev: Any,
+    asr: ASRBackend | None,
+    active: bool,
+    sample_rate: int,
+) -> None:
+    transcript = ""
+    if asr is not None and ev.pcm16:
+        try:
+            transcript = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
+        except WebSocketDisconnect:
+            raise
+        except Exception as exc:
+            await ws.send_json(
+                {
+                    "type": "transcript.error",
+                    "detail": f"ASR backend failed ({type(exc).__name__})",
+                    "bytes": len(ev.pcm16),
+                    "utterance_id": ev.utterance_id,
+                }
+            )
+            return
+    suppressed = bool(
+        transcript
+        and ev.chunk_index == 0
+        and not ev.truncated
+        and should_suppress_transcript(transcript, active=active)
+    )
+    if suppressed:
+        transcript = ""
+    await ws.send_json(
+        {
+            "type": "transcript.final",
+            "text": transcript,
+            "is_stop": False if suppressed else is_stop_phrase(transcript),
+            "suppressed": suppressed,
+            "bytes": len(ev.pcm16),
+            "reason": ev.reason or "silence",
+            "chunk_index": ev.chunk_index,
+            "chunk_truncated": bool(ev.truncated),
+            "utterance_id": ev.utterance_id,
+            "audio_incomplete": bool(getattr(ev, "damaged", False)),
+        }
+    )
+
+
 async def _emit_audio_event(
     ws: WebSocket,
     ev: Any,
@@ -752,39 +1885,4 @@ async def _emit_audio_event(
             )
         return
     if ev.kind == "utterance_end":
-        transcript = ""
-        if asr is not None and ev.pcm16:
-            try:
-                transcript = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
-            except WebSocketDisconnect:
-                raise
-            except Exception as exc:
-                await ws.send_json(
-                    {
-                        "type": "transcript.error",
-                        "detail": f"ASR backend failed ({type(exc).__name__})",
-                        "bytes": len(ev.pcm16),
-                        "utterance_id": ev.utterance_id,
-                    }
-                )
-                return
-        if (
-            transcript
-            and ev.chunk_index == 0
-            and not ev.truncated
-            and should_suppress_transcript(transcript, active=active)
-        ):
-            return
-        await ws.send_json(
-            {
-                "type": "transcript.final",
-                "text": transcript,
-                "is_stop": is_stop_phrase(transcript),
-                "bytes": len(ev.pcm16),
-                "reason": ev.reason or "silence",
-                "chunk_index": ev.chunk_index,
-                "chunk_truncated": bool(ev.truncated),
-                "utterance_id": ev.utterance_id,
-                "audio_incomplete": bool(getattr(ev, "damaged", False)),
-            }
-        )
+        await _emit_utterance_end(ws, ev, asr, active, sample_rate)
