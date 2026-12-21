@@ -306,7 +306,8 @@ def test_roundtrip_and_zero_json_prompts() -> None:
         "NEGATIVE DY (`scroll -5`) scrolls DOWN toward the BOTTOM of the page.\n"
     ) in SKYDIVE_17_SYSTEM_PROMPT
     assert "move 420,310\nclick" in SKYDIVE_17_SYSTEM_PROMPT
-    assert "hotkey spotlight\nsleep 300\ntext Safari\npress enter" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "hotkey spotlight\nsleep 300\ntext Calculator\npress enter" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "hold cmd\npress t\nrelease" in SKYDIVE_17_SYSTEM_PROMPT
     assert "\nscroll 5\n" in SKYDIVE_17_SYSTEM_PROMPT
     assert "\nscroll -5\n" in SKYDIVE_17_SYSTEM_PROMPT
     assert "\nstop" in SKYDIVE_17_SYSTEM_PROMPT
@@ -536,3 +537,47 @@ def test_cross_step_initial_pos_supports_bare_pointer_actions_and_preserves_none
         parse_skydive_to_desktop_action("drag\nrelease", initial_pos=origin)
     with pytest.raises(ProtocolError, match="out of normalized range"):
         parse_skydive_to_desktop_action("move +700,+0", initial_pos=origin)
+
+
+def test_issue19_skydive_prompts_distinguish_native_apps_vs_foreground_browser_websites() -> None:
+    """Issue #19: Skydive-17 system & user prompts separate native apps from foreground web nav."""
+    assert len(SkydiveVerb) == 17
+    assert "{" not in SKYDIVE_17_SYSTEM_PROMPT and "}" not in SKYDIVE_17_SYSTEM_PROMPT
+
+    assert "Apps vs websites (CRITICAL):" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "do NOT open a browser tab for a desktop app" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "NEVER use Spotlight" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "`hold cmd` -> `press t` -> `release` on macOS" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "`hold ctrl` -> `press t` -> `release` on Linux" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "`cmd+l` / `ctrl+l`" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "`https://...`" in SKYDIVE_17_SYSTEM_PROMPT
+
+    examples_section = SKYDIVE_17_SYSTEM_PROMPT.split("Examples:\n", maxsplit=1)[1]
+    example_blocks = [blk.strip() for blk in examples_section.split("\n---\n") if blk.strip()]
+    calc_block = "hotkey spotlight\nsleep 300\ntext Calculator\npress enter"
+    new_tab_block = "hold cmd\npress t\nrelease"
+    assert calc_block in example_blocks
+    assert new_tab_block in example_blocks
+    for block in example_blocks:
+        parsed = parse_skydive_to_desktop_action(block, platform_os="Darwin")
+        assert isinstance(parsed, DesktopAction)
+    assert parse_skydive_to_desktop_action(calc_block, platform_os="Darwin") == DesktopAction(
+        kind=ActionKind.OPEN_APP, text="Calculator"
+    )
+    assert parse_skydive_to_desktop_action(new_tab_block, platform_os="Darwin") == DesktopAction(
+        kind=ActionKind.HOTKEY, keys=("cmd", "t")
+    )
+
+    user_prompt = build_skydive_user_prompt(
+        goal="打开小红书",
+        step=1,
+        window_title="Google Chrome",
+        platform_os="Darwin",
+        has_progress=False,
+    )
+    assert "{" not in user_prompt and "}" not in user_prompt
+    assert "ONLY for a native desktop app" in user_prompt
+    assert (
+        "use the browser address bar or new tab — NEVER search a website in Spotlight"
+        in user_prompt
+    )

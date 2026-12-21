@@ -11,6 +11,7 @@ import websockets
 
 from mysky.config import DuplexSettings
 from mysky.duplex import RealtimeDuplexPlanner
+from mysky.duplex.realtime_adapter import _SKYDIVE_SILENT_RETRY_NOTE
 from mysky.protocol import ActionKind, FrameRecord, NormCoord
 from mysky.providers import PlannerError, TurnContext
 from mysky.runtime import VirtualDesktopRuntime
@@ -341,3 +342,75 @@ async def test_plan_evicts_persistent_ws_before_silent_retry_and_recovers() -> N
             assert per_ws_updates[2][0]["aura_force_respond"] is True
         finally:
             await planner.close()
+
+
+@pytest.mark.asyncio
+async def test_issue19_skydive_silent_retry_note_distinguishes_websites_vs_native_apps() -> None:
+    """Issue #19: `_SKYDIVE_SILENT_RETRY_NOTE` steers foreground browser websites away from Spotlight."""
+    assert "{" not in _SKYDIVE_SILENT_RETRY_NOTE and "}" not in _SKYDIVE_SILENT_RETRY_NOTE
+    assert "`hold cmd\\npress t\\nrelease`" in _SKYDIVE_SILENT_RETRY_NOTE
+    assert "address bar for a website in a foreground browser" in _SKYDIVE_SILENT_RETRY_NOTE
+    assert (
+        "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter` ONLY for a native desktop app"
+        in _SKYDIVE_SILENT_RETRY_NOTE
+    )
+
+    seen_updates: list[dict[str, Any]] = []
+    attempt = 0
+
+    async def _handler(ws: Any) -> None:
+        nonlocal attempt
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                seen_updates.append(msg["session"].get("extra_body") or {})
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                attempt += 1
+                if attempt == 1:
+                    await ws.send(json.dumps({"type": "response.listen"}))
+                else:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": "<|respond|>hold cmd\npress l\nrelease",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                    )
+
+    frame = FrameRecord(
+        1, 1000, 1280, 720, b"chrome-jpeg", "d-chrome", window_title="Google Chrome"
+    )
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        port = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                persistent_session=True,
+                force_respond=False,
+                max_parse_retries=0,
+            )
+        )
+        try:
+            res = await planner.plan(
+                TurnContext("s-issue19", 1, 1, "打开小红书", frame, platform_os="Darwin")
+            )
+            assert res.action.kind is ActionKind.HOTKEY
+            assert res.action.keys == ("cmd", "l")
+        finally:
+            await planner.close()
+
+    assert len(seen_updates) == 2
+    assert "NEVER search a website in Spotlight" in seen_updates[0]["aura_user_text"]
+    assert "address bar for a website in a foreground browser" in seen_updates[1]["aura_user_text"]
+    assert "ONLY for a native desktop app" in seen_updates[1]["aura_user_text"]
+    assert "{" not in seen_updates[1]["aura_user_text"]
+    assert "}" not in seen_updates[1]["aura_user_text"]

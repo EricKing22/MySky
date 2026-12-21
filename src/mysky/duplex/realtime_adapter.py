@@ -102,8 +102,10 @@ _SILENT_RETRY_NOTE = (
 _SKYDIVE_SILENT_RETRY_NOTE = (
     "Previous turn returned silence while this explicit user goal still has "
     "zero completed actions. Do NOT output <|silent|>. Output valid Skydive-17 "
-    "command line(s) only (e.g. `move 420,310\\nclick` or "
-    "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter`), with no JSON."
+    "command line(s) only (e.g. `move 420,310\\nclick`, `hold cmd\\npress t\\nrelease` "
+    "or address bar for a website in a foreground browser, or "
+    "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter` ONLY for a native "
+    "desktop app), with no JSON."
 )
 
 _STEER_SILENT_RETRY_NOTE = (
