@@ -948,17 +948,7 @@ _POINTER_COORD_TARGET_KINDS: frozenset[str] = frozenset(
 )
 
 
-def _extract_receipt_pointer_coord(act_summary: dict[str, Any] | None) -> NormCoord | None:
-    """Extract validated terminal pointer coordinates from a sanitized receipt action summary."""
-    if act_summary is None:
-        return None
-    kind = str(act_summary.get("kind") or "").strip().lower()
-    if kind in _POINTER_COORD_TARGET_KINDS:
-        rx, ry = act_summary.get("x"), act_summary.get("y")
-    elif kind == "drag":
-        rx, ry = act_summary.get("end_x"), act_summary.get("end_y")
-    else:
-        return None
+def _parse_receipt_coord(rx: Any, ry: Any) -> NormCoord | None:
     if (
         isinstance(rx, bool)
         or isinstance(ry, bool)
@@ -970,6 +960,29 @@ def _extract_receipt_pointer_coord(act_summary: dict[str, Any] | None) -> NormCo
         return NormCoord(rx, ry)
     except ProtocolError:
         return None
+
+
+def _update_session_pointer_coord(
+    session: SessionState, act_summary: dict[str, Any] | None
+) -> None:
+    """Update or clear `session.last_pointer_coord` from a succeeded receipt action summary."""
+    if act_summary is None:
+        return
+    kind = str(act_summary.get("kind") or "").strip().lower()
+    if kind in _POINTER_COORD_TARGET_KINDS:
+        coord = _parse_receipt_coord(act_summary.get("x"), act_summary.get("y"))
+        if coord is not None:
+            session.last_pointer_coord = coord
+    elif kind == "drag":
+        coord = _parse_receipt_coord(act_summary.get("end_x"), act_summary.get("end_y"))
+        if coord is not None:
+            session.last_pointer_coord = coord
+    elif kind == "scroll":
+        session.last_pointer_coord = _parse_receipt_coord(
+            act_summary.get("x"), act_summary.get("y")
+        )
+    elif kind == "open_app":
+        session.last_pointer_coord = None
 
 
 def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
@@ -991,9 +1004,7 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
         entry["action"] = act_summary
     session.history.append(entry)
     if msg.get("ok") is True and not blocked_val and not denied_val:
-        coord = _extract_receipt_pointer_coord(act_summary)
-        if coord is not None:
-            session.last_pointer_coord = coord
+        _update_session_pointer_coord(session, act_summary)
 
 
 async def _handle_turn_request(

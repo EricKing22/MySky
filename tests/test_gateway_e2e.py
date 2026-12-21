@@ -2935,6 +2935,224 @@ async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
 
 
 @pytest.mark.asyncio
+async def test_gateway_e2e_r3_p0_1_scroll_and_open_app_pointer_coord_invalidation() -> None:
+    """Astra P1-1: targeted scroll updates pointer coord; targetless scroll & open_app clear it."""
+    scripted_deltas: list[str] = [
+        "<|respond|>move 500,500",
+        "<|respond|>move 500,250\nscroll -4",
+        "<|respond|>click",
+        "<|respond|>move 500,500",
+        "<|respond|>scroll -4",
+        "<|respond|>click",
+        "<|respond|>drag\nmove 600,600\nrelease",
+        "<|respond|>move 500,500",
+        "<|respond|>click",
+        "<|respond|>hotkey spotlight\nsleep 300\ntext Calculator\npress enter",
+        "<|respond|>click",
+    ]
+
+    async def _mock_aura_ws(ws: Any) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                delta = scripted_deltas.pop(0)
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            model="aura-r3-scroll-mock",
+            profile="aura_silent",
+            mode="single",
+            action_format="skydive_17",
+            persistent_session=True,
+            force_respond=True,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+        server, srv_task, gport = await _start_gateway_server(
+            create_gateway_app(app_cfg, planner=planner)
+        )
+        rt = VirtualDesktopRuntime()
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                assert (await _ws_recv(ws))["type"] == "welcome"
+                await _ws_send(
+                    ws, {"type": "goal.set", "goal": "Scroll and app switch", "revision": 1}
+                )
+                assert (await _ws_recv(ws))["type"] == "goal.ack"
+                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+                assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+                # 1) move (500,500) -> targeted scroll at (500,250) -> bare click hits (500,250).
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p1 = await _ws_recv(ws)
+                assert p1["action"] == {"action": "move", "x": 500, "y": 500}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p1["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 500, "y": 500},
+                    },
+                )
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p2 = await _ws_recv(ws)
+                assert p2["action"] == {"action": "scroll", "x": 500, "y": 250, "delta_y": -4}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p2["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "scroll", "x": 500, "y": 250, "delta_y": -4},
+                    },
+                )
+
+                # Blocked or failed bare scroll must NOT clear the valid (500,250) pointer coord.
+                for ignored_scroll in (
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-scroll-blocked",
+                        "ok": True,
+                        "blocked": True,
+                        "detail": "blocked:protected_foreground",
+                        "action": {"kind": "scroll", "delta_y": -4},
+                    },
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-scroll-failed",
+                        "ok": False,
+                        "blocked": False,
+                        "detail": "failed",
+                        "action": {"kind": "scroll", "delta_y": -4},
+                    },
+                ):
+                    await _ws_send(ws, ignored_scroll)
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p3 = await _ws_recv(ws)
+                assert p3["type"] == "action.proposal"
+                assert p3["action"] == {"action": "click", "x": 500, "y": 250}
+
+                # 2) move (500,500) -> bare targetless scroll -4 -> clears last_pointer_coord,
+                #    so subsequent bare click and bare drag both fail with ProtocolError!
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p4 = await _ws_recv(ws)
+                assert p4["action"] == {"action": "move", "x": 500, "y": 500}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p4["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 500, "y": 500},
+                    },
+                )
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p5 = await _ws_recv(ws)
+                assert p5["action"] == {"action": "scroll", "delta_y": -4}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p5["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "scroll", "delta_y": -4},
+                    },
+                )
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                err_click = await _ws_recv(ws)
+                assert err_click["type"] == "error"
+                assert (
+                    "Skydive click requires a preceding move X,Y coordinate" in err_click["detail"]
+                )
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                err_drag = await _ws_recv(ws)
+                assert err_drag["type"] == "error"
+                assert "Skydive drag requires a preceding move X,Y coordinate" in err_drag["detail"]
+
+                # 3) move (500,500) -> failed open_app keeps coord, succeeded open_app clears it.
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p6 = await _ws_recv(ws)
+                assert p6["action"] == {"action": "move", "x": 500, "y": 500}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p6["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "move", "x": 500, "y": 500},
+                    },
+                )
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": "act-open-failed",
+                        "ok": False,
+                        "blocked": False,
+                        "detail": "app_not_found:try_canonical_name_or_https_url",
+                        "action": {"kind": "open_app", "app": "NoSuchApp"},
+                    },
+                )
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p7 = await _ws_recv(ws)
+                assert p7["action"] == {"action": "click", "x": 500, "y": 500}
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                p8 = await _ws_recv(ws)
+                assert p8["action"] == {"action": "open_app", "text": "Calculator"}
+                await _ws_send(
+                    ws,
+                    {
+                        "type": "action.receipt",
+                        "action_id": p8["action_id"],
+                        "ok": True,
+                        "blocked": False,
+                        "detail": "ok",
+                        "action": {"kind": "open_app", "app": "Calculator"},
+                    },
+                )
+
+                await _ws_send(ws, {"type": "turn.request", "revision": 1})
+                err_after_open = await _ws_recv(ws)
+                assert err_after_open["type"] == "error"
+                assert (
+                    "Skydive click requires a preceding move X,Y coordinate"
+                    in err_after_open["detail"]
+                )
+        finally:
+            server.should_exit = True
+            await srv_task
+
+
+@pytest.mark.asyncio
 async def test_gateway_e2e_r3_p1_2_native_audio_steer_evicts_ws_and_preserves_state() -> None:
     """R3-P1-2: native audio steer (auto_plan=False) evicts polluted WS while preserving pointer/history."""
     ws_connections = 0
