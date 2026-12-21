@@ -29,6 +29,7 @@ from typing import Any, NamedTuple
 from PIL import Image
 
 from ..protocol import (
+    DEFAULT_AX_MAX_DEPTH,
     ActionKind,
     DesktopAction,
     ExecutionReceipt,
@@ -965,7 +966,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 26,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,

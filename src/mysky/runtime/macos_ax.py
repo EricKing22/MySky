@@ -36,11 +36,12 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..protocol import COORD_MAX, COORD_MIN, truncate_ax_tree
+from ..protocol import COORD_MAX, COORD_MIN, DEFAULT_AX_MAX_DEPTH, truncate_ax_tree
 
 _K_CF_STRING_ENCODING_UTF8 = 0x08000100
 _K_CF_NUMBER_SINT64_TYPE = 4
@@ -70,12 +71,14 @@ _MAX_CANDIDATE_WINDOWS = 16
 _MAX_VISUAL_INDENT = 3
 _MAX_CFSTRING_FAST_UNITS = 2048
 _MAX_CFSTRING_SLICE_UNITS = 256
+_MIN_VISIBLE_EXTENT_PX = 4.0
 
 _MACOS_WINDOW_ID_RE = re.compile(
     r"^(?:(?:cgwin|macos):([1-9]\d*):([1-9]\d*)|cgdesktop:([1-9]\d*))$"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 _ASCII_ALNUM_RE = re.compile(r"[0-9a-z]")
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _TITLE_APP_SEPARATORS: tuple[str, ...] = (" - ", " \u2014 ", " \u2013 ")
 
 # Roles whose text/value/children must NEVER be read under any circumstance.
@@ -284,7 +287,7 @@ def normalize_ax_rect(
     y1 = max(ey, float(oy))
     x2 = min(ex + ew, float(ox + sw))
     y2 = min(ey + eh, float(oy + sh))
-    if (x2 - x1) < 1.0 or (y2 - y1) < 1.0:
+    if (x2 - x1) < _MIN_VISIBLE_EXTENT_PX or (y2 - y1) < _MIN_VISIBLE_EXTENT_PX:
         return None
 
     def _norm(val: float, origin: int, extent: int) -> int:
@@ -295,6 +298,8 @@ def normalize_ax_rect(
     ny1 = _norm(y1, oy, sh)
     nx2 = _norm(x2, ox, sw)
     ny2 = _norm(y2, oy, sh)
+    if nx2 <= nx1 or ny2 <= ny1:
+        return None
     cx = _norm((x1 + x2) * 0.5, ox, sw)
     cy = _norm((y1 + y2) * 0.5, oy, sh)
     return NormalizedBox(cx=cx, cy=cy, x1=nx1, y1=ny1, x2=nx2, y2=ny2)
@@ -372,19 +377,26 @@ def _box_contains_center(outer: NormalizedBox, inner: NormalizedBox) -> bool:
     return outer.x1 <= inner.cx <= outer.x2 and outer.y1 <= inner.cy <= outer.y2
 
 
+def _normalize_dedup_key(text: str) -> str:
+    """Normalize a label for dedup comparison only (NFKC + casefold, drop thousands commas)."""
+    return _THOUSANDS_COMMA_RE.sub("", unicodedata.normalize("NFKC", text).casefold())
+
+
 def _is_redundant_decorative_label(child_cf: str, parent_cf: str) -> bool:
     """Return True when a child text/image label is already represented by its parent control label."""
-    if not child_cf or not parent_cf:
+    child_key = _normalize_dedup_key(child_cf)
+    parent_key = _normalize_dedup_key(parent_cf)
+    if not child_key or not parent_key:
         return False
-    if child_cf == parent_cf or child_cf in parent_cf.split():
+    if child_key == parent_key or child_key in parent_key.split():
         return True
-    if len(child_cf) < 2 or child_cf not in parent_cf:
+    if len(child_key) < 2 or child_key not in parent_key:
         return False
-    if _ASCII_ALNUM_RE.search(child_cf):
+    if _ASCII_ALNUM_RE.search(child_key):
         return (
             re.search(
-                rf"(?<![0-9a-z])(?<!\d\.){re.escape(child_cf)}(?![0-9a-z])(?!\.\d)",
-                parent_cf,
+                rf"(?<![0-9a-z])(?<!\d[.,]){re.escape(child_key)}(?![0-9a-z])(?![.,]\d)",
+                parent_key,
             )
             is not None
         )
@@ -436,7 +448,7 @@ class _AXTreeCollector:
         expected_window_id: int | None = None,
         expected_window_title: str = "",
         max_nodes: int = 120,
-        max_depth: int = 26,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
@@ -458,8 +470,10 @@ class _AXTreeCollector:
         self._lines: list[str] = []
         self._emitted_chars = 0
         self._visited = 0
+        self._suppressed_visits = 0
         self._max_visited = max(max_nodes * 6, 400)
         self._truncated = False
+        self._visit_or_time_truncated = False
 
     def _is_timed_out(self) -> bool:
         return self._clock() >= self._deadline
@@ -471,6 +485,13 @@ class _AXTreeCollector:
             or self._emitted_chars >= self._max_chars
             or self._is_timed_out()
         )
+
+    def _mark_truncated(self, *, suppress_active: bool = False) -> None:
+        if self._visited >= self._max_visited or self._is_timed_out():
+            self._visit_or_time_truncated = True
+        if suppress_active:
+            raise _ProtectedWindowAbort()
+        self._truncated = True
 
     def _is_protected(self, text: str) -> bool:
         return bool(
@@ -585,7 +606,7 @@ class _AXTreeCollector:
 
     def _emit_line(self, line: str) -> bool:
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return False
         extra = len(line) + (1 if self._lines else 0)
         if self._emitted_chars + extra > self._max_chars:
@@ -598,11 +619,14 @@ class _AXTreeCollector:
     def _emit_secure_field(
         self, node: Any, *, ax_role: str, box: NormalizedBox | None, indent_level: int
     ) -> None:
-        if box is None or self._is_timed_out():
+        if box is None:
+            return
+        if self._is_timed_out():
+            self._mark_truncated()
             return
         flags = self._collect_flags(node, ax_role=ax_role, is_secure=True)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return
         line = format_ax_line(
             len(self._lines) + 1,
@@ -636,15 +660,15 @@ class _AXTreeCollector:
         """Emit an editable text input using metadata only — zero AXValue, zero child traversal."""
         title_res = self._provider.title_status(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return
         desc_res = self._provider.description_status(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return
         ph_res = self._placeholder_status(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return
         desc_failed = desc_res.failed and not (
             ax_role == "AXTextArea" and desc_res.error_code == _K_AX_ERROR_FAILURE
@@ -664,7 +688,7 @@ class _AXTreeCollector:
         label = clean_ax_label(title_res.value or desc_res.value or ph_res.value)
         flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated()
             return
         line = format_ax_line(
             len(self._lines) + 1,
@@ -680,7 +704,7 @@ class _AXTreeCollector:
         """For unlabeled buttons/links, borrow an immediate on-screen `AXStaticText` child label."""
         for child in child_nodes[:4]:
             if self._is_timed_out():
-                self._truncated = True
+                self._mark_truncated()
                 return ""
             c_role = self._provider.role(child)
             if c_role in _SECURE_ROLES or c_role in _TEXT_INPUT_ROLES:
@@ -729,16 +753,19 @@ class _AXTreeCollector:
         parent_label_cf: str = "",
         parent_box: NormalizedBox | None = None,
         inside_labeled_control: bool = False,
+        suppress_emit: bool = False,
     ) -> None:
         if depth > self._max_depth or self._budget_exhausted():
             if depth <= self._max_depth and self._budget_exhausted():
-                self._truncated = True
+                self._mark_truncated(suppress_active=suppress_emit)
             return
         self._visited += 1
+        if suppress_emit:
+            self._suppressed_visits += 1
 
         ax_role = self._provider.role(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated(suppress_active=suppress_emit)
             return
         if not ax_role:
             if depth == 0:
@@ -747,7 +774,7 @@ class _AXTreeCollector:
 
         subrole_res = self._provider.subrole_status(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated(suppress_active=suppress_emit)
             return
 
         # 1. Hard privacy redline: secure roles/subroles or failed subrole query on text inputs.
@@ -756,9 +783,16 @@ class _AXTreeCollector:
             or subrole_res.value in _SECURE_SUBROLES
             or (ax_role in _TEXT_INPUT_ROLES and subrole_res.failed)
         ):
-            raw_rect = self._provider.frame(node)
-            box = normalize_ax_rect(raw_rect, self._screen_bounds) if raw_rect is not None else None
-            self._emit_secure_field(node, ax_role=ax_role, box=box, indent_level=indent_level)
+            if not suppress_emit:
+                raw_rect = self._provider.frame(node)
+                sec_box = (
+                    normalize_ax_rect(raw_rect, self._screen_bounds)
+                    if raw_rect is not None
+                    else None
+                )
+                self._emit_secure_field(
+                    node, ax_role=ax_role, box=sec_box, indent_level=indent_level
+                )
             return
 
         # 2. Full-node fail-closed on non-missing AXSubrole IPC error (abort tree on window containers).
@@ -771,39 +805,66 @@ class _AXTreeCollector:
         if ax_role in _WINDOW_CONTAINER_ROLES or subrole_res.value in _WINDOW_CONTAINER_SUBROLES:
             self._check_container_dual_fields(node)
             if self._is_timed_out():
-                self._truncated = True
+                self._mark_truncated(suppress_active=suppress_emit)
                 return
-
-        # 3. Coarse screen-bounds pruning for containers with explicit off-screen geometry.
-        raw_rect = self._provider.frame(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        if raw_rect is not None and not _rect_intersects_screen(raw_rect, self._screen_bounds):
-            return
-        box = normalize_ax_rect(raw_rect, self._screen_bounds) if raw_rect is not None else None
 
         compact_role, is_interactive = _resolve_compact_role(ax_role, subrole_res.value)
 
-        # 4. Editable text inputs: NEVER read AXValue, NEVER fetch/recurse children, NEVER hoist text.
-        if ax_role in _TEXT_INPUT_ROLES:
-            self._handle_text_input(
-                node,
-                ax_role=ax_role,
-                compact_role=compact_role or "text_field",
-                box=box,
-                indent_level=indent_level,
-            )
+        # In suppressed security-scan mode, leaf/input nodes never recurse and need no geometry/text reads.
+        if suppress_emit and (
+            ax_role in _TEXT_INPUT_ROLES or not (compact_role is None or is_interactive)
+        ):
             return
 
-        label = self._read_non_input_label(node, ax_role=ax_role) if compact_role else ""
+        # 4. Coarse screen-bounds pruning for containers/controls with explicit off-screen geometry.
+        raw_rect = self._provider.frame(node)
         if self._is_timed_out():
-            self._truncated = True
+            self._mark_truncated(suppress_active=suppress_emit)
             return
+        if raw_rect is not None and not _rect_intersects_screen(raw_rect, self._screen_bounds):
+            return
+
+        box: NormalizedBox | None = None
+        suppress_subtree = suppress_emit
+        if not suppress_emit:
+            box = normalize_ax_rect(raw_rect, self._screen_bounds) if raw_rect is not None else None
+            if (
+                compact_role is not None
+                and box is None
+                and raw_rect is not None
+                and raw_rect[2] > 0.0
+                and raw_rect[3] > 0.0
+            ):
+                suppress_subtree = True
+
+        # 5. Editable text inputs: NEVER read AXValue, NEVER fetch/recurse children, NEVER hoist text.
+        if ax_role in _TEXT_INPUT_ROLES:
+            if not suppress_subtree:
+                self._handle_text_input(
+                    node,
+                    ax_role=ax_role,
+                    compact_role=compact_role or "text_field",
+                    box=box,
+                    indent_level=indent_level,
+                )
+            return
+
+        label = (
+            self._read_non_input_label(node, ax_role=ax_role)
+            if (compact_role and not suppress_subtree)
+            else ""
+        )
+        if self._is_timed_out():
+            self._mark_truncated(suppress_active=suppress_subtree)
+            return
+
+        should_recurse = compact_role is None or is_interactive
+        if should_recurse and depth < self._max_depth and self._budget_exhausted():
+            self._mark_truncated(suppress_active=suppress_subtree)
 
         can_recurse = depth < self._max_depth and not self._budget_exhausted()
         child_nodes: list[Any] = []
-        if can_recurse and (compact_role is None or is_interactive):
+        if can_recurse and should_recurse:
             child_nodes = self._provider.children(
                 node,
                 prefer_visible=(ax_role in _SCROLLABLE_CONTAINER_ROLES),
@@ -812,24 +873,24 @@ class _AXTreeCollector:
 
         try:
             if self._is_timed_out():
-                self._truncated = True
+                self._mark_truncated(suppress_active=suppress_subtree)
                 return
 
             emitted_here = False
             next_parent_label_cf = parent_label_cf
             next_parent_box = parent_box
 
-            if compact_role is not None and box is not None:
+            if not suppress_subtree and compact_role is not None and box is not None:
                 if is_interactive and not label and child_nodes:
                     label = self._hoist_child_static_text(child_nodes, box)
                     if self._is_timed_out():
-                        self._truncated = True
+                        self._mark_truncated()
                         return
 
                 if is_interactive or label:
                     flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
                     if self._is_timed_out():
-                        self._truncated = True
+                        self._mark_truncated()
                         return
                     label_cf = label.casefold() if label else ""
                     in_parent_box = (
@@ -870,7 +931,8 @@ class _AXTreeCollector:
 
             next_indent = indent_level + (1 if (emitted_here or ax_role in _LANDMARK_ROLES) else 0)
             if (
-                ax_role in _WINDOW_CONTAINER_ROLES
+                suppress_subtree
+                or ax_role in _WINDOW_CONTAINER_ROLES
                 or subrole_res.value in _WINDOW_CONTAINER_SUBROLES
             ):
                 next_parent_label_cf = ""
@@ -882,7 +944,7 @@ class _AXTreeCollector:
                 next_inside_labeled = inside_labeled_control
             for child in child_nodes:
                 if self._budget_exhausted():
-                    self._truncated = True
+                    self._mark_truncated(suppress_active=suppress_subtree)
                     break
                 self._visit(
                     child,
@@ -891,6 +953,7 @@ class _AXTreeCollector:
                     parent_label_cf=next_parent_label_cf,
                     parent_box=next_parent_box,
                     inside_labeled_control=next_inside_labeled,
+                    suppress_emit=suppress_subtree,
                 )
         finally:
             for child in child_nodes:
@@ -918,6 +981,8 @@ class _AXTreeCollector:
             if self._is_timed_out():
                 return ""
             self._visit(root_win, depth=0, indent_level=0)
+            if self._suppressed_visits > 0 and self._visit_or_time_truncated:
+                return ""
         except _ProtectedWindowAbort:
             return ""
         finally:
@@ -944,7 +1009,7 @@ def extract_ax_tree_from_provider(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 26,
+    max_depth: int = DEFAULT_AX_MAX_DEPTH,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,
@@ -1396,7 +1461,7 @@ def extract_macos_ax_tree(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 26,
+    max_depth: int = DEFAULT_AX_MAX_DEPTH,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,

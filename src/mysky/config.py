@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
+
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
@@ -313,7 +315,7 @@ class SafetySettings:
 class AxTreeSettings:
     enabled: bool = True
     max_nodes: int = 120
-    max_depth: int = 26
+    max_depth: int = DEFAULT_AX_MAX_DEPTH
     timeout_ms: int = 80
     max_chars: int = 3200
 
@@ -322,7 +324,10 @@ class AxTreeSettings:
         return cls(
             enabled=_env_bool("MYSKY_AX_TREE_ENABLED", True),
             max_nodes=min(500, max(1, _env_int("MYSKY_AX_TREE_MAX_NODES", 120))),
-            max_depth=min(32, max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", 26))),
+            max_depth=min(
+                MAX_AX_MAX_DEPTH,
+                max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", DEFAULT_AX_MAX_DEPTH)),
+            ),
             timeout_ms=min(2000, max(10, _env_int("MYSKY_AX_TREE_TIMEOUT_MS", 80))),
             max_chars=min(16_000, max(256, _env_int("MYSKY_AX_TREE_MAX_CHARS", 3200))),
         )

@@ -16,6 +16,8 @@ COORD_MIN = 0
 COORD_MAX = 1000
 SCROLL_DELTA_LIMIT = 20
 MAX_AX_TREE_CHARS = 16_000
+DEFAULT_AX_MAX_DEPTH: int = 26
+MAX_AX_MAX_DEPTH: int = 32
 MODIFIER_KEYS: frozenset[str] = frozenset({"cmd", "ctrl", "alt", "shift"})
 
 # Closed set of wire-safe client rejection codes accepted in gateway session history.

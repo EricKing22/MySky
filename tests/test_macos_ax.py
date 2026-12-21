@@ -23,6 +23,8 @@ from mysky.client import MySkyController
 from mysky.config import AppSettings, AxTreeSettings, ModelSettings, SafetySettings
 from mysky.gateway import create_gateway_app
 from mysky.protocol import (
+    DEFAULT_AX_MAX_DEPTH,
+    MAX_AX_MAX_DEPTH,
     ActionKind,
     DesktopAction,
     FrameRecord,
@@ -59,12 +61,14 @@ from mysky.runtime.macos_ax import (
     _K_AX_VALUE_CGPOINT,
     _K_AX_VALUE_CGRECT,
     _K_AX_VALUE_CGSIZE,
+    _MIN_VISIBLE_EXTENT_PX,
     _AXTreeCollector,
     _CGPoint,
     _CGRect,
     _CGSize,
     _is_redundant_decorative_label,
     _MacOSCTypesAXProvider,
+    _normalize_dedup_key,
     extract_ax_tree_from_provider,
 )
 from mysky.safety import SafetyGuard
@@ -285,6 +289,1059 @@ def test_parse_macos_window_identity_and_coordinate_normalization_across_display
     assert normalize_ax_rect((10.0, 10.0, 0.0, 40.0), (0, 0, 1280, 720)) is None
     assert normalize_ax_rect((10.0, 10.0, 40.0, -5.0), (0, 0, 1280, 720)) is None
     assert normalize_ax_rect((float("nan"), 10.0, 40.0, 20.0), (0, 0, 1280, 720)) is None
+
+    # 6. Clamped off-viewport ghost slivers (< 4.0px) and degenerate collapsed boxes are rejected.
+    assert _MIN_VISIBLE_EXTENT_PX == 4.0
+    screen_1440 = (0, 0, 1440, 900)
+    for sliver in (
+        # Chromium clamped bottom-edge slivers (normalized ~[284,527,320,528], 1.0-1.5px tall)
+        (409.0, 474.3, 52.0, 1.0),
+        (409.0, 474.3, 52.0, 1.44),
+        (409.0, 474.3, 52.0, 1.5),
+        # General sub-4px height and width slivers
+        (100.0, 200.0, 80.0, 2.0),
+        (100.0, 200.0, 80.0, 3.9),
+        (100.0, 200.0, 1.0, 40.0),
+        (100.0, 200.0, 2.0, 40.0),
+        (100.0, 200.0, 3.9, 40.0),
+        # Partially clipped to < 4.0px along screen edges
+        (100.0, 898.0, 120.0, 40.0),
+        (-37.0, 100.0, 40.0, 40.0),
+    ):
+        assert normalize_ax_rect(sliver, screen_1440) is None, f"expected reject: {sliver!r}"
+
+    # Ultra-large canvas rounding collapse (nx1 == nx2 or ny1 == ny2) is rejected even at >= 4.0px.
+    assert normalize_ax_rect((100.0, 100.0, 4.0, 4.0), (0, 0, 10_000, 10_000)) is None
+    assert normalize_ax_rect((100.0, 100.0, 4.0, 50.0), (0, 0, 10_000, 1000)) is None
+    assert normalize_ax_rect((100.0, 100.0, 50.0, 4.0), (0, 0, 1000, 10_000)) is None
+
+    # Legitimate >= 4.0px controls (boundary icon, checkbox, normal button, 4px edge clip) pass.
+    tiny_ok = normalize_ax_rect((100.0, 100.0, 4.0, 4.0), screen_1440)
+    assert tiny_ok is not None and tiny_ok.x2 > tiny_ok.x1 and tiny_ok.y2 > tiny_ok.y1
+    checkbox_ok = normalize_ax_rect((200.0, 200.0, 12.0, 12.0), screen_1440)
+    assert (
+        checkbox_ok is not None
+        and checkbox_ok.x2 > checkbox_ok.x1
+        and checkbox_ok.y2 > checkbox_ok.y1
+    )
+    button_ok = normalize_ax_rect((680.0, 300.0, 120.0, 36.0), screen_1440)
+    assert button_ok is not None and button_ok.x2 > button_ok.x1 and button_ok.y2 > button_ok.y1
+    edge_4px_ok = normalize_ax_rect((100.0, 896.0, 120.0, 40.0), screen_1440)
+    assert edge_4px_ok is not None and edge_4px_ok.y2 > edge_4px_ok.y1
+
+
+def test_ax_collector_prunes_clamped_sliver_controls_and_preserves_redlines() -> None:
+    """1px clamped ghost controls never emit or leak child text; wrappers and redlines stay intact."""
+    guard = SafetyGuard(SafetySettings())
+    screen_1440 = (0, 0, 1440, 900)
+
+    ghost_submit_text = _FakeNode(
+        role="AXStaticText",
+        value_text="Submit Order",
+        frame=(409.0, 450.0, 90.0, 24.0),
+    )
+    ghost_nested_child_text = _FakeNode(
+        role="AXStaticText",
+        value_text="Inner Button Label",
+        frame=(415.0, 448.0, 80.0, 20.0),
+    )
+    ghost_nested_child_btn = _FakeNode(
+        role="AXButton",
+        title="Inner Action",
+        frame=(410.0, 445.0, 90.0, 28.0),
+        children=[ghost_nested_child_text],
+    )
+    ghost_nested_secure = _FakeNode(
+        role="AXSecureTextField",
+        title="NestedGhostPwTitle",
+        value_text="NestedGhostPwSecret",
+        frame=(410.0, 440.0, 120.0, 24.0),
+    )
+    ghost_submit_btn = _FakeNode(
+        role="AXButton",
+        title="Submit",
+        frame=(409.0, 474.3, 52.0, 1.2),
+        children=[ghost_submit_text, ghost_nested_child_btn, ghost_nested_secure],
+    )
+    ghost_reset_text = _FakeNode(
+        role="AXStaticText",
+        value_text="Reset Form",
+        frame=(470.0, 450.0, 80.0, 24.0),
+    )
+    ghost_reset_btn = _FakeNode(
+        role="AXButton",
+        title="Reset",
+        frame=(470.0, 474.3, 48.0, 1.44),
+        children=[ghost_reset_text],
+    )
+    ghost_link_text = _FakeNode(
+        role="AXStaticText",
+        value_text="Hidden Policy",
+        frame=(530.0, 450.0, 90.0, 24.0),
+    )
+    ghost_link = _FakeNode(
+        role="AXLink",
+        title="Policy",
+        frame=(530.0, 474.3, 90.0, 3.5),
+        children=[ghost_link_text],
+    )
+    visible_btn = _FakeNode(
+        role="AXButton",
+        title="Save Draft",
+        frame=(100.0, 200.0, 120.0, 36.0),
+    )
+    visible_checkbox = _FakeNode(
+        role="AXCheckBox",
+        title="Remember",
+        checked=True,
+        frame=(100.0, 260.0, 14.0, 14.0),
+    )
+    zero_wrapper = _FakeNode(
+        role="AXGroup",
+        frame=(0.0, 0.0, 0.0, 0.0),
+        children=[
+            _FakeNode(
+                role="AXButton",
+                title="Inside Zero Wrapper",
+                frame=(300.0, 200.0, 140.0, 36.0),
+            )
+        ],
+    )
+    sliver_group = _FakeNode(
+        role="AXGroup",
+        frame=(400.0, 474.3, 100.0, 1.0),
+        children=[
+            _FakeNode(
+                role="AXButton",
+                title="Inside Sliver Container",
+                frame=(400.0, 320.0, 160.0, 36.0),
+            )
+        ],
+    )
+    visible_secure = _FakeNode(
+        role="AXSecureTextField",
+        title="SecretVisiblePwTitle",
+        value_text="SecretVisiblePwValue",
+        frame=(100.0, 320.0, 220.0, 30.0),
+    )
+    sliver_secure = _FakeNode(
+        role="AXSecureTextField",
+        title="SecretSliverPwTitle",
+        description="SecretSliverPwDesc",
+        placeholder="SecretSliverPwHint",
+        value_text="SecretSliverPwValue",
+        frame=(409.0, 474.3, 180.0, 1.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText",
+                value_text="SecretSliverPwChild",
+                frame=(409.0, 440.0, 120.0, 20.0),
+            )
+        ],
+    )
+    win = _FakeNode(
+        role="AXWindow",
+        title="Checkout - Google Chrome",
+        window_id=771,
+        frame=(680.0, 120.0, 720.0, 640.0),
+        children=[
+            ghost_submit_btn,
+            ghost_reset_btn,
+            ghost_link,
+            visible_btn,
+            visible_checkbox,
+            zero_wrapper,
+            sliver_group,
+            visible_secure,
+            sliver_secure,
+        ],
+    )
+    prov = _FakeAXProvider(root_win=win, supports_wid=True)
+    tree = extract_ax_tree_from_provider(
+        prov,
+        pid=771,
+        screen_bounds=screen_1440,
+        expected_window_id=771,
+        expected_window_title="Checkout",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov.live_handles == {}
+
+    # Visible controls and children of non-concrete wrappers are emitted cleanly.
+    assert 'button "Save Draft"' in tree
+    assert 'checkbox "Remember"' in tree
+    assert 'button "Inside Zero Wrapper"' in tree
+    assert 'button "Inside Sliver Container"' in tree
+    assert "secure_field " in tree
+
+    # 1px clamped ghost controls neither emit themselves nor leak child AXStaticText/AXButton.
+    for forbidden in (
+        "Submit",
+        "Submit Order",
+        "Inner Action",
+        "Inner Button Label",
+        "NestedGhostPwTitle",
+        "NestedGhostPwSecret",
+        "Reset",
+        "Reset Form",
+        "Policy",
+        "Hidden Policy",
+        "SecretVisiblePwTitle",
+        "SecretVisiblePwValue",
+        "SecretSliverPwTitle",
+        "SecretSliverPwDesc",
+        "SecretSliverPwHint",
+        "SecretSliverPwValue",
+        "SecretSliverPwChild",
+    ):
+        assert forbidden not in tree
+    assert tree.count("secure_field ") == 1
+
+    # Ghost controls scan children strictly for security metadata without reading labels/AXValue.
+    for ghost_ctrl in (ghost_submit_btn, ghost_reset_btn, ghost_link, ghost_nested_child_btn):
+        ghost_reads = {attr for nid, attr in prov.attr_reads if nid == id(ghost_ctrl)}
+        assert ghost_reads.isdisjoint({"AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue"})
+    for suppressed_text in (
+        ghost_submit_text,
+        ghost_nested_child_text,
+        ghost_reset_text,
+        ghost_link_text,
+    ):
+        text_reads = {attr for nid, attr in prov.attr_reads if nid == id(suppressed_text)}
+        assert text_reads.isdisjoint(
+            {
+                "AXValue",
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXChildren",
+                "AXVisibleChildren",
+            }
+        )
+
+    # Both visible, 1px clamped, and nested-in-sliver AXSecureTextField respect privacy redlines.
+    for sec_node in (visible_secure, sliver_secure, ghost_nested_secure):
+        sec_reads = {attr for nid, attr in prov.attr_reads if nid == id(sec_node)}
+        assert sec_reads.isdisjoint(
+            {"AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue", "AXChildren"}
+        )
+
+    # Protected overlay nested inside a clamped AXLink (heights 60..1px) MUST still abort the
+    # entire tree so sibling text ("UNDERLAY-431") is never leaked.
+    for height in (60.0, 12.0, 4.0, 3.9, 2.0, 1.0):
+        nested_dialog = _FakeNode(
+            role="AXDialog",
+            title="Confirm",
+            description="1Password Unlock",
+            frame=(150.0, 150.0, 300.0, 160.0),
+        )
+        nested_link = _FakeNode(
+            role="AXLink",
+            title="Open Account",
+            frame=(100.0, 100.0, 200.0, height),
+            children=[nested_dialog],
+        )
+        underlay_text = _FakeNode(
+            role="AXStaticText",
+            value_text="UNDERLAY-431",
+            frame=(170.0, 185.0, 185.0, 24.0),
+        )
+        height_win = _FakeNode(
+            role="AXWindow",
+            title="Video Feed",
+            window_id=773,
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[underlay_text, nested_link],
+        )
+        prov_height = _FakeAXProvider(root_win=height_win, supports_wid=True)
+        out_height = extract_ax_tree_from_provider(
+            prov_height,
+            pid=773,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=773,
+            expected_window_title="Video Feed",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert out_height == "", f"expected whole-tree abort for height={height}"
+        assert "UNDERLAY-431" not in out_height
+        assert prov_height.live_handles == {}
+
+    # Protected overlay redline STILL aborts whole tree when dialog itself is a 1px sliver,
+    # nested inside a 0x0 AXGroup, or multi-level nested inside a 1px AXButton -> AXGroup.
+    for prot_child in (
+        _FakeNode(
+            role="AXDialog",
+            title="Unlock",
+            description="1Password Vault",
+            frame=(409.0, 474.3, 240.0, 1.0),
+        ),
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 0.0, 0.0),
+            children=[
+                _FakeNode(
+                    role="AXSheet",
+                    title="Keychain Access",
+                    frame=(200.0, 200.0, 320.0, 180.0),
+                )
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="Clamped Wrapper Button",
+            frame=(409.0, 474.3, 120.0, 1.0),
+            children=[
+                _FakeNode(
+                    role="AXGroup",
+                    frame=(0.0, 0.0, 0.0, 0.0),
+                    children=[
+                        _FakeNode(
+                            role="AXDialog",
+                            title="Confirm",
+                            description="1Password Unlock",
+                            frame=(200.0, 200.0, 320.0, 180.0),
+                        )
+                    ],
+                )
+            ],
+        ),
+    ):
+        prot_win = _FakeNode(
+            role="AXWindow",
+            title="Checkout - Google Chrome",
+            window_id=772,
+            frame=(680.0, 120.0, 720.0, 640.0),
+            children=[ghost_submit_btn, visible_btn, prot_child],
+        )
+        prov_prot = _FakeAXProvider(root_win=prot_win, supports_wid=True)
+        assert (
+            extract_ax_tree_from_provider(
+                prov_prot,
+                pid=772,
+                screen_bounds=screen_1440,
+                expected_window_id=772,
+                expected_window_title="Checkout",
+                is_protected_title=guard.is_protected_window,
+            )
+            == ""
+        )
+        assert prov_prot.live_handles == {}
+
+
+@pytest.mark.parametrize("frame_mode", ("ax_frame", "pos_size"))
+@pytest.mark.parametrize("dialog_mode", ("protected", "ipc_error", "benign_sliver_only"))
+def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zero_leaks(
+    frame_mode: str,
+    dialog_mode: str,
+) -> None:
+    """Clamped sliver controls scan nested dialogs via AXFrame and AXPosition+AXSize with 0 CF leaks."""
+    guard = SafetyGuard(SafetySettings())
+    type_ids = {"str": 1, "arr": 2, "bool": 3, "num": 4, "elem": 5, "val": 6}
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+    next_id = 300
+    copied_attrs: list[tuple[int, str]] = []
+    win_ids: dict[int, int] = {}
+
+    def alloc(kind: str, payload: Any) -> int:
+        nonlocal next_id
+        next_id += 1
+        objects[next_id] = (kind, payload)
+        refcounts[next_id] = 1
+        return next_id
+
+    underlay = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXStaticText"),
+            "AXValue": ("str", "UNDERLAY-CTYPES"),
+            "AXFrame": ("rect", (170.0, 185.0, 185.0, 24.0)),
+        },
+    )
+    child_text = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXStaticText"),
+            "AXValue": ("str", "SliverChildText"),
+            "AXFrame": ("rect", (110.0, 120.0, 120.0, 24.0)),
+        },
+    )
+    child_btn = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXButton"),
+            "AXTitle": ("str", "SliverChildButton"),
+            "AXFrame": ("rect", (110.0, 150.0, 120.0, 28.0)),
+            "AXChildren": ("arr", [child_text]),
+        },
+    )
+    sliver_children: list[int] = [child_btn]
+    if dialog_mode == "protected":
+        dialog_elem = alloc(
+            "elem",
+            {
+                "AXRole": ("str", "AXDialog"),
+                "AXTitle": ("str", "Confirm"),
+                "AXDescription": ("str", "1Password Unlock"),
+                "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
+            },
+        )
+        sliver_children.append(dialog_elem)
+    elif dialog_mode == "ipc_error":
+        dialog_elem = alloc(
+            "elem",
+            {
+                "AXRole": ("str", "AXDialog"),
+                "AXTitle": ("str", "Confirm"),
+                "AXDescription": ("err", -25204),
+                "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
+            },
+        )
+        sliver_children.append(dialog_elem)
+
+    sliver_attrs: dict[str, tuple[str, Any]] = {
+        "AXRole": ("str", "AXLink"),
+        "AXTitle": ("str", "Open Account"),
+        "AXChildren": ("arr", sliver_children),
+    }
+    if frame_mode == "ax_frame":
+        sliver_attrs["AXFrame"] = ("rect", (100.0, 100.0, 200.0, 1.5))
+    else:
+        sliver_attrs["AXPosition"] = ("point", (100.0, 100.0))
+        sliver_attrs["AXSize"] = ("size", (200.0, 1.5))
+    sliver_link = alloc("elem", sliver_attrs)
+
+    root_win = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("str", "Video Feed"),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": ("arr", [underlay, sliver_link]),
+        },
+    )
+    win_ids[root_win] = 881
+    app_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXApplication"),
+            "AXTitle": ("str", "Browser"),
+            "AXFocusedWindow": ("elem_ref", root_win),
+        },
+    )
+    initial_live = dict(refcounts)
+
+    class _Fn:
+        def __init__(self, impl: Any) -> None:
+            self.impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    def _cf_retain(ptr: int) -> int:
+        assert ptr in refcounts and refcounts[ptr] > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def _cf_release(ptr: int) -> None:
+        assert ptr in refcounts and refcounts[ptr] > 0, f"Invalid CFRelease({ptr})"
+        refcounts[ptr] -= 1
+
+    def _cf_str_create(_alloc: Any, cstr: bytes, _enc: int) -> int:
+        return alloc("str", cstr.decode("utf-8"))
+
+    def _cf_str_get_cstring(ptr: int, buf: Any, buf_len: int, _enc: int) -> int:
+        raw = objects[ptr][1].encode("utf-8")
+        if len(raw) + 1 > buf_len:
+            return 0
+        buf.value = raw
+        return 1
+
+    def _ax_get_window(ptr: int, out_wid: Any) -> int:
+        if ptr in win_ids:
+            out_wid._obj.value = win_ids[ptr]
+            return _K_AX_ERROR_SUCCESS
+        return _K_AX_ERROR_NO_VALUE
+
+    def _ax_copy_attr(node_ptr: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        copied_attrs.append((node_ptr, attr_name))
+        node_map = objects[node_ptr][1]
+        if attr_name not in node_map:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = node_map[attr_name]
+        if kind == "err":
+            return int(val)
+        if kind == "elem_ref":
+            out_ref._obj.value = _cf_retain(val)
+            return _K_AX_ERROR_SUCCESS
+        if kind == "arr":
+            out_ref._obj.value = alloc("arr", list(val))
+            return _K_AX_ERROR_SUCCESS
+        if kind in {"rect", "point", "size"}:
+            out_ref._obj.value = alloc("val", (kind, val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def _ax_val_type(ptr: int) -> int:
+        return {
+            "point": _K_AX_VALUE_CGPOINT,
+            "size": _K_AX_VALUE_CGSIZE,
+            "rect": _K_AX_VALUE_CGRECT,
+        }[objects[ptr][1][0]]
+
+    def _ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        target = out_ptr._obj
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        if vtype == _K_AX_VALUE_CGPOINT and vkind == "point":
+            target.x, target.y = data
+            return 1
+        if vtype == _K_AX_VALUE_CGSIZE and vkind == "size":
+            target.width, target.height = data
+            return 1
+        return 0
+
+    cf_lib = type(
+        "FakeCFSliver",
+        (),
+        {
+            "CFRetain": _Fn(_cf_retain),
+            "CFRelease": _Fn(_cf_release),
+            "CFGetTypeID": _Fn(lambda ptr: type_ids[objects[ptr][0]]),
+            "CFEqual": _Fn(lambda a, b: 1 if a == b else 0),
+            "CFStringGetTypeID": _Fn(lambda: type_ids["str"]),
+            "CFArrayGetTypeID": _Fn(lambda: type_ids["arr"]),
+            "CFBooleanGetTypeID": _Fn(lambda: type_ids["bool"]),
+            "CFNumberGetTypeID": _Fn(lambda: type_ids["num"]),
+            "CFStringCreateWithCString": _Fn(_cf_str_create),
+            "CFStringGetLength": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFStringGetMaximumSizeForEncoding": _Fn(lambda n, _enc: n * 4),
+            "CFStringGetCString": _Fn(_cf_str_get_cstring),
+            "CFArrayGetCount": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFArrayGetValueAtIndex": _Fn(lambda ptr, idx: objects[ptr][1][idx]),
+            "CFBooleanGetValue": _Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+            "CFNumberGetValue": _Fn(lambda _p, _t, _o: 0),
+        },
+    )()
+    as_lib = type(
+        "FakeASSliver",
+        (),
+        {
+            "AXIsProcessTrusted": _Fn(lambda: 1),
+            "AXUIElementGetTypeID": _Fn(lambda: type_ids["elem"]),
+            "AXValueGetTypeID": _Fn(lambda: type_ids["val"]),
+            "AXUIElementCreateApplication": _Fn(lambda _pid: _cf_retain(app_elem)),
+            "AXUIElementSetMessagingTimeout": _Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+            "AXUIElementCopyAttributeValue": _Fn(_ax_copy_attr),
+            "AXValueGetType": _Fn(_ax_val_type),
+            "AXValueGetValue": _Fn(_ax_val_get),
+            "_AXUIElementGetWindow": _Fn(_ax_get_window),
+        },
+    )()
+
+    provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    tree = extract_ax_tree_from_provider(
+        provider,
+        pid=881,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=881,
+        expected_window_title="Video Feed",
+        is_protected_title=guard.is_protected_window,
+    )
+
+    if dialog_mode in {"protected", "ipc_error"}:
+        assert tree == "", f"expected abort for {frame_mode}/{dialog_mode}"
+        assert "UNDERLAY-CTYPES" not in tree
+    else:
+        assert 'text "UNDERLAY-CTYPES"' in tree
+        for suppressed in ("Open Account", "SliverChildButton", "SliverChildText"):
+            assert suppressed not in tree
+        # In suppress_emit=True mode, child_btn NEVER reads labels/AXValue/flags, and leaf
+        # child_text NEVER reads frame/label/AXValue/flags.
+        btn_reads = {attr for ptr, attr in copied_attrs if ptr == child_btn}
+        assert btn_reads.isdisjoint(
+            {
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXValue",
+                "AXFocused",
+                "AXSelected",
+                "AXEnabled",
+            }
+        )
+        text_reads = {attr for ptr, attr in copied_attrs if ptr == child_text}
+        assert text_reads.isdisjoint(
+            {
+                "AXFrame",
+                "AXPosition",
+                "AXSize",
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXValue",
+                "AXFocused",
+                "AXSelected",
+                "AXEnabled",
+            }
+        )
+
+    # Verify zero CoreFoundation leaks across all frame/dialog modes.
+    cached_ptrs = set(provider._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"CF leak on seeded {ptr}: {rc}"
+        else:
+            assert rc == 0, f"CF leak on transient {ptr} ({objects[ptr]}): {rc}"
+
+
+def test_sliver_popup_button_prunes_offscreen_menu_without_starving_sheet() -> None:
+    """Off-screen menus under clamped controls are pruned in 1 visit so protected sheets never starve."""
+    guard = SafetyGuard(SafetySettings())
+
+    for count in (675, 676, 800):
+        for height in (1.0, 3.9, 4.0):
+            for position in ("after", "inside", "before", "public"):
+                underlay = _FakeNode(
+                    role="AXStaticText",
+                    value_text="UNDERLAY-431",
+                    frame=(170.0, 185.0, 185.0, 24.0),
+                )
+                popup = _FakeNode(
+                    role="AXSheet",
+                    title="Keychain Access" if position != "public" else "Options",
+                    frame=(150.0, 150.0, 300.0, 160.0),
+                )
+                menu = _FakeNode(role="AXMenu", frame=(50.0, 1025.0, 240.0, 480.0))
+                for k in range(20):
+                    sub = _FakeNode(role="AXMenu", frame=(290.0, 1025.0 + 24.0 * k, 240.0, 850.0))
+                    menu.children.append(
+                        _FakeNode(
+                            role="AXMenuItem",
+                            title=f"Group {k}",
+                            frame=(50.0, 1025.0 + 24.0 * k, 240.0, 24.0),
+                            children=[sub],
+                        )
+                    )
+                    for j in range(k, count, 20):
+                        sub.children.append(
+                            _FakeNode(
+                                role="AXMenuItem",
+                                title=f"Item {j}",
+                                frame=(290.0, 1025.0 + 24.0 * (k + j // 20), 240.0, 24.0),
+                            )
+                        )
+                trigger = _FakeNode(
+                    role="AXPopUpButton",
+                    title="Choose item",
+                    frame=(50.0, 1000.0 - height, 95.0, 24.0),
+                    children=[menu],
+                )
+                if position == "before":
+                    children = [underlay, popup, trigger]
+                elif position == "inside":
+                    trigger.children.append(popup)
+                    children = [underlay, trigger]
+                else:
+                    children = [underlay, trigger, popup]
+                win = _FakeNode(
+                    role="AXWindow",
+                    title="Public",
+                    window_id=882,
+                    frame=(0.0, 0.0, 1000.0, 1000.0),
+                    children=children,
+                )
+                prov = _FakeAXProvider(root_win=win, supports_wid=True)
+                tree = extract_ax_tree_from_provider(
+                    prov,
+                    pid=882,
+                    screen_bounds=(0, 0, 1000, 1000),
+                    expected_window_id=882,
+                    expected_window_title="Public",
+                    is_protected_title=guard.is_protected_window,
+                )
+                assert prov.live_handles == {}
+                visits = sum(attr == "AXRole" for _, attr in prov.attr_reads)
+                assert visits <= 10, f"expected off-screen menu pruned early, got visits={visits}"
+                assert "Keychain Access" not in tree
+                assert "Group 0" not in tree and "Item 0" not in tree
+                if position != "public":
+                    assert tree == "", f"expected abort for {(count, height, position)}"
+                    assert "UNDERLAY-431" not in tree
+                else:
+                    assert 'text "UNDERLAY-431"' in tree
+                    assert not tree.endswith("(truncated)")
+                    if height >= 4.0:
+                        assert 'popup_button "Choose item"' in tree
+                    else:
+                        assert "Choose item" not in tree
+
+
+def test_sliver_onscreen_hidden_menu_budget_fails_closed_normal_truncates() -> None:
+    """On-screen hidden scan exhausting budget/timeout fails closed; normal 120-node pages truncate."""
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. On-screen 800-item menu under a 1px AXPopUpButton cannot be off-screen pruned, hits the
+    #    720-visit budget during suppressed security scan, and MUST fail closed ("" + 0 leaks).
+    underlay = _FakeNode(
+        role="AXStaticText",
+        value_text="UNDERLAY-ONSCREEN",
+        frame=(170.0, 185.0, 185.0, 24.0),
+    )
+    onscreen_menu = _FakeNode(role="AXMenu", frame=(50.0, 200.0, 240.0, 480.0))
+    for k in range(20):
+        sub = _FakeNode(role="AXMenu", frame=(290.0, 200.0 + 10.0 * k, 240.0, 400.0))
+        onscreen_menu.children.append(
+            _FakeNode(
+                role="AXMenuItem",
+                title=f"OnscreenGroup {k}",
+                frame=(50.0, 200.0 + 10.0 * k, 240.0, 24.0),
+                children=[sub],
+            )
+        )
+        for j in range(k, 800, 20):
+            sub.children.append(
+                _FakeNode(
+                    role="AXMenuItem",
+                    title=f"OnscreenItem {j}",
+                    frame=(290.0, 200.0 + 10.0 * (j % 40), 240.0, 24.0),
+                )
+            )
+    sliver_trigger = _FakeNode(
+        role="AXPopUpButton",
+        title="Dense Menu",
+        frame=(50.0, 999.0, 95.0, 24.0),
+        children=[onscreen_menu],
+    )
+    protected_sheet = _FakeNode(
+        role="AXSheet",
+        title="Keychain Access",
+        frame=(150.0, 150.0, 300.0, 160.0),
+    )
+    win_onscreen = _FakeNode(
+        role="AXWindow",
+        title="Dense App",
+        window_id=883,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[underlay, sliver_trigger, protected_sheet],
+    )
+    prov_onscreen = _FakeAXProvider(root_win=win_onscreen, supports_wid=True)
+    out_onscreen = extract_ax_tree_from_provider(
+        prov_onscreen,
+        pid=883,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=883,
+        expected_window_title="Dense App",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert out_onscreen == ""
+    assert "UNDERLAY-ONSCREEN" not in out_onscreen
+    assert prov_onscreen.live_handles == {}
+
+    # 2. Timeout triggered mid-scan inside a suppressed sliver subtree also fails closed ("").
+    timeout_child_group = _FakeNode(
+        role="AXGroup",
+        frame=(100.0, 100.0, 200.0, 200.0),
+        children=[
+            _FakeNode(
+                role="AXButton",
+                title="Child",
+                frame=(120.0, 120.0, 80.0, 24.0),
+            )
+        ],
+    )
+    timeout_trigger = _FakeNode(
+        role="AXButton",
+        title="Slow Sliver",
+        frame=(50.0, 999.0, 95.0, 24.0),
+        children=[timeout_child_group],
+    )
+    win_timeout = _FakeNode(
+        role="AXWindow",
+        title="Timeout App",
+        window_id=884,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[underlay, timeout_trigger],
+    )
+    prov_timeout = _FakeAXProvider(root_win=win_timeout, supports_wid=True)
+    # Expire deadline only after underlay has emitted and traversal reaches timeout_child_group.
+    out_timeout = extract_ax_tree_from_provider(
+        prov_timeout,
+        pid=884,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=884,
+        expected_window_title="Timeout App",
+        timeout_ms=80,
+        is_protected_title=guard.is_protected_window,
+        clock=lambda: (
+            1.0
+            if any(nid == id(timeout_child_group) for nid, _ in prov_timeout.attr_reads)
+            else 0.0
+        ),
+    )
+    assert any(nid == id(underlay) and attr == "AXValue" for nid, attr in prov_timeout.attr_reads)
+    assert any(nid == id(timeout_child_group) for nid, _ in prov_timeout.attr_reads)
+    assert out_timeout == ""
+    assert prov_timeout.live_handles == {}
+
+    # 3. Normal 130-button visible page (never entering suppress_emit) caps at max_nodes=120
+    #    with "... (truncated)" cleanly instead of aborting.
+    groups = [
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(
+                    role="AXButton",
+                    title=f"B{g * 40 + i}",
+                    frame=(20.0 + (i % 10) * 90.0, 20.0 + (g * 4 + i // 10) * 30.0, 80.0, 24.0),
+                )
+                for i in range(40)
+            ],
+        )
+        for g in range(4)
+    ]
+    win_normal = _FakeNode(
+        role="AXWindow",
+        title="Big Normal Page",
+        window_id=885,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=groups,
+    )
+    prov_normal = _FakeAXProvider(root_win=win_normal, supports_wid=True)
+    out_normal = extract_ax_tree_from_provider(
+        prov_normal,
+        pid=885,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=885,
+        expected_window_title="Big Normal Page",
+        max_nodes=120,
+        max_chars=16_000,
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov_normal.live_handles == {}
+    assert out_normal.endswith("... (truncated)")
+    assert '[e1] button "B0"' in out_normal
+    assert '[e120] button "B119"' in out_normal
+    assert 'button "B120"' not in out_normal
+
+
+def test_suppressed_scan_followed_by_normal_visit_or_time_exhaustion_fails_closed() -> None:
+    """Any visit-cap or timeout truncation after a suppressed scan aborts; benign pages still emit."""
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. 1px trigger with 643..675 on-screen menu items ends hidden scan before 720 visits, then
+    #    a normal 32-button toolbar exhausts remaining visits before a trailing AXSheet.
+    for count in (643, 650, 660, 675):
+        underlay = _FakeNode(
+            role="AXStaticText",
+            value_text="EARLY-CAPTION-273",
+            frame=(170.0, 185.0, 185.0, 24.0),
+        )
+        menu = _FakeNode(role="AXMenu", frame=(140.0, 230.0, 300.0, 375.0))
+        for k in range(20):
+            sub = _FakeNode(role="AXMenu", frame=(140.0, 230.0, 300.0, 375.0))
+            menu.children.append(
+                _FakeNode(
+                    role="AXMenuItem",
+                    title="Group",
+                    frame=(180.0, 230.0 + 18.0 * k, 120.0, 17.0),
+                    children=[sub],
+                )
+            )
+            for j in range(k, count, 20):
+                sub.children.append(
+                    _FakeNode(
+                        role="AXMenuItem",
+                        title=f"Meta {j}",
+                        frame=(310.0, 200.0 + 17.0 * (j // 20), 110.0, 16.0),
+                    )
+                )
+        trigger = _FakeNode(
+            role="AXPopUpButton",
+            title="CHOOSE",
+            frame=(50.0, 999.0, 95.0, 24.0),
+            children=[menu],
+        )
+        toolbar = _FakeNode(
+            role="AXToolbar",
+            frame=(25.0, 30.0, 940.0, 65.0),
+            children=[
+                _FakeNode(
+                    role="AXButton",
+                    title=f"Tool {i}",
+                    frame=(35.0 + i * 25.0, 40.0, 20.0, 20.0),
+                )
+                for i in range(32)
+            ],
+        )
+        sheet = _FakeNode(
+            role="AXSheet",
+            title="Keychain Access",
+            frame=(150.0, 150.0, 300.0, 160.0),
+        )
+        win = _FakeNode(
+            role="AXWindow",
+            title="Public",
+            window_id=890,
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[underlay, trigger, toolbar, sheet],
+        )
+        prov = _FakeAXProvider(root_win=win, supports_wid=True)
+        out = extract_ax_tree_from_provider(
+            prov,
+            pid=890,
+            screen_bounds=(0, 0, 1000, 1000),
+            expected_window_id=890,
+            expected_window_title="Public",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert out == "", f"expected whole-frame abort for count={count}"
+        assert "EARLY-CAPTION-273" not in out
+        assert "Tool 0" not in out
+        assert prov.live_handles == {}
+
+    # 2. After a suppressed scan completes, a timeout on a subsequent normal button fails closed.
+    underlay_t = _FakeNode(
+        role="AXStaticText",
+        value_text="EARLY-TIMEOUT-99",
+        frame=(170.0, 185.0, 185.0, 24.0),
+    )
+    small_sliver = _FakeNode(
+        role="AXButton",
+        title="Sliver",
+        frame=(50.0, 999.0, 95.0, 24.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText",
+                value_text="HiddenText",
+                frame=(60.0, 960.0, 80.0, 20.0),
+            )
+        ],
+    )
+    later_normal_btn = _FakeNode(
+        role="AXButton",
+        title="Normal Later",
+        frame=(100.0, 100.0, 120.0, 32.0),
+    )
+    win_t = _FakeNode(
+        role="AXWindow",
+        title="Later Timeout",
+        window_id=891,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[underlay_t, small_sliver, later_normal_btn],
+    )
+    prov_t = _FakeAXProvider(root_win=win_t, supports_wid=True)
+    out_t = extract_ax_tree_from_provider(
+        prov_t,
+        pid=891,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=891,
+        expected_window_title="Later Timeout",
+        timeout_ms=80,
+        is_protected_title=guard.is_protected_window,
+        clock=lambda: (
+            1.0 if any(nid == id(later_normal_btn) for nid, _ in prov_t.attr_reads) else 0.0
+        ),
+    )
+    assert any(nid == id(later_normal_btn) for nid, _ in prov_t.attr_reads)
+    assert out_t == ""
+    assert prov_t.live_handles == {}
+
+    # 3. Control A: 1px button (2 benign children) + 150 normal visible buttons hitting max_nodes=120
+    #    (visits << 720, not timed out) STILL emits 120 buttons + "... (truncated)".
+    benign_sliver = _FakeNode(
+        role="AXButton",
+        title="GhostSubmit",
+        frame=(50.0, 999.0, 95.0, 24.0),
+        children=[
+            _FakeNode(role="AXStaticText", value_text="GhostA", frame=(60.0, 960.0, 60.0, 20.0)),
+            _FakeNode(role="AXStaticText", value_text="GhostB", frame=(60.0, 940.0, 60.0, 20.0)),
+        ],
+    )
+    normal_groups = [
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(
+                    role="AXButton",
+                    title=f"Item {g * 38 + i}",
+                    frame=(20.0 + (i % 10) * 90.0, 20.0 + (g * 4 + i // 10) * 24.0, 80.0, 20.0),
+                )
+                for i in range(38)
+            ],
+        )
+        for g in range(4)
+    ]
+    win_ctrl_a = _FakeNode(
+        role="AXWindow",
+        title="Normal With Sliver",
+        window_id=892,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[benign_sliver, *normal_groups],
+    )
+    prov_ctrl_a = _FakeAXProvider(root_win=win_ctrl_a, supports_wid=True)
+    out_ctrl_a = extract_ax_tree_from_provider(
+        prov_ctrl_a,
+        pid=892,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=892,
+        expected_window_title="Normal With Sliver",
+        max_nodes=120,
+        max_chars=16_000,
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov_ctrl_a.live_handles == {}
+    assert out_ctrl_a.endswith("... (truncated)")
+    assert '[e1] button "Item 0"' in out_ctrl_a
+    assert '[e120] button "Item 119"' in out_ctrl_a
+    assert "GhostSubmit" not in out_ctrl_a and "GhostA" not in out_ctrl_a
+
+    # 4. Control B: Pure normal page (zero suppressed visits) hitting max_visited=720 STILL emits
+    #    visible buttons + "... (truncated)" without aborting.
+    empty_groups = [
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0)) for _ in range(40)
+            ],
+        )
+        for _ in range(20)
+    ]
+    visible_head = _FakeNode(
+        role="AXButton",
+        title="VisibleHead",
+        frame=(50.0, 50.0, 120.0, 32.0),
+    )
+    win_ctrl_b = _FakeNode(
+        role="AXWindow",
+        title="Pure Normal High Visits",
+        window_id=893,
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[visible_head, *empty_groups],
+    )
+    prov_ctrl_b = _FakeAXProvider(root_win=win_ctrl_b, supports_wid=True)
+    out_ctrl_b = extract_ax_tree_from_provider(
+        prov_ctrl_b,
+        pid=893,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=893,
+        expected_window_title="Pure Normal High Visits",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert prov_ctrl_b.live_handles == {}
+    assert '[e1] button "VisibleHead"' in out_ctrl_b
+    assert out_ctrl_b.endswith("... (truncated)")
 
 
 def test_secure_text_field_editable_input_children_and_subrole_error_fail_closed() -> None:
@@ -1204,20 +2261,27 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
     ):
         monkeypatch.delenv(key, raising=False)
     default_ax = AxTreeSettings.from_env()
+    assert DEFAULT_AX_MAX_DEPTH == 26
+    assert MAX_AX_MAX_DEPTH == 32
     assert default_ax == AxTreeSettings(
-        enabled=True, max_nodes=120, max_depth=26, timeout_ms=80, max_chars=3200
+        enabled=True,
+        max_nodes=120,
+        max_depth=DEFAULT_AX_MAX_DEPTH,
+        timeout_ms=80,
+        max_chars=3200,
     )
+    assert default_ax.max_depth == 26
     for runtime_cls in (DesktopRuntime, LocalDesktopRuntime, VirtualDesktopRuntime):
         params = inspect.signature(runtime_cls.capture_ax_tree).parameters
-        assert params["max_depth"].default == 26
+        assert params["max_depth"].default == DEFAULT_AX_MAX_DEPTH == 26
         assert params["is_protected_bundle_id"].default is None
     for fn in (_AXTreeCollector.__init__, extract_ax_tree_from_provider, extract_macos_ax_tree):
-        assert inspect.signature(fn).parameters["max_depth"].default == 26
+        assert inspect.signature(fn).parameters["max_depth"].default == DEFAULT_AX_MAX_DEPTH == 26
 
     monkeypatch.setenv("MYSKY_AX_TREE_MAX_DEPTH", "32")
-    assert AxTreeSettings.from_env().max_depth == 32
+    assert AxTreeSettings.from_env().max_depth == MAX_AX_MAX_DEPTH == 32
     monkeypatch.setenv("MYSKY_AX_TREE_MAX_DEPTH", "64")
-    assert AxTreeSettings.from_env().max_depth == 32
+    assert AxTreeSettings.from_env().max_depth == MAX_AX_MAX_DEPTH == 32
 
     monkeypatch.setenv("MYSKY_AX_TREE_ENABLED", "false")
     monkeypatch.setenv("MYSKY_AX_TREE_MAX_NODES", "60")
@@ -2105,7 +3169,16 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
 
 
 def test_redundant_decorative_label_word_and_number_boundaries() -> None:
-    """Latin/numeric labels enforce word and decimal boundaries; CJK labels keep substring dedup."""
+    """Latin/numeric labels enforce word, decimal (dot/comma), thousands, and NFKC boundaries."""
+    assert _normalize_dedup_key("原价 ¥12,999") == "原价 ¥12999"
+    assert _normalize_dedup_key("1,234,567") == "1234567"
+    assert _normalize_dedup_key("€19,90") == "€19,90"
+    assert _normalize_dedup_key("4,5%") == "4,5%"
+    assert _normalize_dedup_key("1,5 L") == "1,5 l"
+    assert _normalize_dedup_key("原价 ¥19, 90") == "原价 ¥19, 90"
+    assert _normalize_dedup_key("¥１９９") == "¥199"
+    assert _normalize_dedup_key("１２８ＧＢ") == "128gb"
+
     preserve_pairs = (
         ("¥19", "原价 ¥199"),
         ("¥19", "¥19.90"),
@@ -2113,6 +3186,19 @@ def test_redundant_decorative_label_word_and_number_boundaries() -> None:
         ("28GB", "128GB"),
         ("v2", "v2.1"),
         ("99+", "199+"),
+        ("¥12", "原价 ¥12,999"),
+        ("999", "原价 ¥12,999"),
+        ("¥1", "原价 ¥1,999.00"),
+        ("€19", "€19,90"),
+        ("90", "€19,90"),
+        ("€19,90", "€1990"),
+        ("€1990", "€19,90"),
+        ("45%", "4,5%"),
+        ("4,5%", "45%"),
+        ("1,5 L", "15 L"),
+        ("15 L", "1,5 L"),
+        ("¥１９", "¥１９９"),
+        ("２８ＧＢ", "１２８ＧＢ"),
     )
     suppress_pairs = (
         ("¥199", "原价 ¥199."),
@@ -2121,6 +3207,13 @@ def test_redundant_decorative_label_word_and_number_boundaries() -> None:
         ("消息", "99+ 消息"),
         ("submit", "submit order"),
         ("登录", "登录注册"),
+        ("¥12,999", "原价 ¥12,999"),
+        ("¥12999", "原价 ¥12,999"),
+        ("1234567", "总计 1,234,567"),
+        ("€19,90", "€19,90"),
+        ("€19,90", "€19,90 起"),
+        ("¥199", "原价 ¥１９９"),
+        ("90", "原价 ¥19, 90"),
     )
     for child, parent in preserve_pairs:
         got = _is_redundant_decorative_label(child.casefold(), parent.casefold())
@@ -2174,6 +3267,75 @@ def test_redundant_decorative_label_word_and_number_boundaries() -> None:
         ),
         _FakeNode(
             role="AXLink",
+            title="原价 ¥12,999",
+            frame=(40.0, 340.0, 260.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥12", frame=(50.0, 350.0, 50.0, 20.0)),
+                _FakeNode(role="AXStaticText", value_text="999", frame=(110.0, 350.0, 50.0, 20.0)),
+                _FakeNode(
+                    role="AXStaticText", value_text="¥12,999", frame=(170.0, 350.0, 60.0, 20.0)
+                ),
+                _FakeNode(
+                    role="AXStaticText", value_text="¥12999", frame=(235.0, 350.0, 55.0, 20.0)
+                ),
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="€19,90",
+            frame=(40.0, 400.0, 260.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="€19", frame=(50.0, 410.0, 50.0, 20.0)),
+                _FakeNode(role="AXStaticText", value_text="90", frame=(130.0, 410.0, 40.0, 20.0)),
+                _FakeNode(
+                    role="AXStaticText", value_text="€19,90", frame=(180.0, 410.0, 60.0, 20.0)
+                ),
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="€1990",
+            frame=(40.0, 580.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="€19,90", frame=(60.0, 590.0, 70.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="4,5%",
+            frame=(40.0, 640.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="45%", frame=(60.0, 650.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="15 L",
+            frame=(40.0, 700.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="1,5 L", frame=(60.0, 710.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="¥１９９",
+            frame=(40.0, 460.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥１９", frame=(60.0, 470.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="１２８ＧＢ",
+            frame=(40.0, 520.0, 220.0, 40.0),
+            children=[
+                _FakeNode(
+                    role="AXStaticText", value_text="２８ＧＢ", frame=(60.0, 530.0, 70.0, 20.0)
+                )
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
             title="原价 ¥199.",
             frame=(400.0, 40.0, 220.0, 40.0),
             children=[
@@ -2217,6 +3379,22 @@ def test_redundant_decorative_label_word_and_number_boundaries() -> None:
                 _FakeNode(role="AXStaticText", value_text="登录", frame=(420.0, 290.0, 60.0, 20.0))
             ],
         ),
+        _FakeNode(
+            role="AXLink",
+            title="原价 ¥１９９",
+            frame=(400.0, 340.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥199", frame=(420.0, 350.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="原价 ¥19, 90",
+            frame=(400.0, 400.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="90", frame=(480.0, 410.0, 40.0, 20.0))
+            ],
+        ),
     ]
     win = _FakeNode(
         role="AXWindow",
@@ -2232,20 +3410,39 @@ def test_redundant_decorative_label_word_and_number_boundaries() -> None:
         expected_window_title="Pricing Catalog",
     )
     assert prov.live_handles == {}
-    # Preserved independent prices/versions/counts:
+    # Preserved independent prices/versions/counts (and raw unnormalized labels stay intact):
+    assert 'link "原价 ¥12,999"' in tree
+    assert 'link "€19,90"' in tree
+    assert 'link "¥１９９"' in tree
+    assert 'button "１２８ＧＢ"' in tree
+    assert 'link "原价 ¥１９９"' in tree
+    assert 'link "原价 ¥19, 90"' in tree
     assert tree.count('text "¥19"') == 2
-    assert 'text "90"' in tree
+    assert 'text "90" @(150,120)' in tree
+    assert 'text "90" @(150,420)' in tree
     assert 'text "28GB"' in tree
     assert 'text "v2"' in tree
     assert 'text "99+" @(85,300)' in tree
+    assert 'text "¥12"' in tree
+    assert 'text "999"' in tree
+    assert 'text "€19"' in tree
+    assert 'text "€19,90" @(95,600)' in tree
+    assert 'text "45%"' in tree
+    assert 'text "1,5 L"' in tree
+    assert 'text "¥１９"' in tree
+    assert 'text "２８ＧＢ"' in tree
     # Suppressed redundant decorative children:
     for suppressed in (
         'text "¥199"',
         'text "¥19.90"',
+        'text "¥12,999"',
+        'text "¥12999"',
+        'text "€19,90" @(210,420)',
         'text "99+" @(445,180)',
         'text "消息"',
         'text "submit"',
         'text "登录"',
+        'text "90" @(500,420)',
     ):
         assert suppressed not in tree
 

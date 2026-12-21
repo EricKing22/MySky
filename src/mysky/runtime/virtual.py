@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 
 from PIL import Image, ImageDraw
 
-from ..protocol import ActionKind, DesktopAction, ExecutionReceipt, FrameRecord, truncate_ax_tree
+from ..protocol import (
+    DEFAULT_AX_MAX_DEPTH,
+    ActionKind,
+    DesktopAction,
+    ExecutionReceipt,
+    FrameRecord,
+    truncate_ax_tree,
+)
 from .base import DesktopRuntime, WindowInfo
 from .macos_ax import clean_ax_label, format_ax_line, normalize_ax_rect
 
@@ -75,7 +82,7 @@ class VirtualDesktopRuntime(DesktopRuntime):
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 26,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
