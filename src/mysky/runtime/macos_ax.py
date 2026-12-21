@@ -222,6 +222,8 @@ class AXNodeProvider(Protocol):
 
     def description_status(self, node: Any) -> AttrResult: ...
 
+    def placeholder_status(self, node: Any) -> AttrResult: ...
+
     def placeholder(self, node: Any) -> str: ...
 
     def static_value_text(self, node: Any) -> str: ...
@@ -367,6 +369,17 @@ def _resolve_compact_role(ax_role: str, ax_subrole: str) -> tuple[str | None, bo
 
 def _box_contains_center(outer: NormalizedBox, inner: NormalizedBox) -> bool:
     return outer.x1 <= inner.cx <= outer.x2 and outer.y1 <= inner.cy <= outer.y2
+
+
+def _is_redundant_decorative_label(child_cf: str, parent_cf: str) -> bool:
+    """Return True when a child text/image label is already represented by its parent control label."""
+    if not child_cf or not parent_cf:
+        return False
+    if child_cf == parent_cf:
+        return True
+    if child_cf in parent_cf.split():
+        return True
+    return len(child_cf) >= 2 and child_cf in parent_cf
 
 
 def _title_matches_expected(
@@ -592,6 +605,16 @@ class _AXTreeCollector:
         )
         self._emit_line(line)
 
+    def _placeholder_status(self, node: Any) -> AttrResult:
+        """Query `AXPlaceholderValue` with status; fall back cleanly for legacy stubs without `placeholder_status`."""
+        status_fn = getattr(self._provider, "placeholder_status", None)
+        if callable(status_fn):
+            res = status_fn(node)
+            if isinstance(res, AttrResult):
+                return res
+        raw = self._provider.placeholder(node)
+        return AttrResult(value=raw, ok=bool(raw), missing=not bool(raw))
+
     def _handle_text_input(
         self,
         node: Any,
@@ -610,7 +633,7 @@ class _AXTreeCollector:
         if self._is_timed_out():
             self._truncated = True
             return
-        raw_ph = self._provider.placeholder(node)
+        ph_res = self._placeholder_status(node)
         if self._is_timed_out():
             self._truncated = True
             return
@@ -620,13 +643,16 @@ class _AXTreeCollector:
         if (
             title_res.failed
             or desc_failed
-            or any(self._is_protected(cand) for cand in (title_res.value, desc_res.value, raw_ph))
+            or ph_res.failed
+            or any(
+                self._is_protected(cand) for cand in (title_res.value, desc_res.value, ph_res.value)
+            )
         ):
             self._emit_secure_field(node, ax_role=ax_role, box=box, indent_level=indent_level)
             return
         if box is None:
             return
-        label = clean_ax_label(title_res.value or desc_res.value or raw_ph)
+        label = clean_ax_label(title_res.value or desc_res.value or ph_res.value)
         flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
         if self._is_timed_out():
             self._truncated = True
@@ -682,7 +708,7 @@ class _AXTreeCollector:
         return clean_ax_label(
             self._provider.title_status(node).value
             or self._provider.description_status(node).value
-            or self._provider.placeholder(node)
+            or self._placeholder_status(node).value
         )
 
     def _visit(
@@ -739,10 +765,6 @@ class _AXTreeCollector:
                 self._truncated = True
                 return
 
-        # 3b. Suppress redundant decorative text/image descendants inside an already-labeled control.
-        if inside_labeled_control and ax_role in _REDUNDANT_DECORATIVE_ROLES:
-            return
-
         # 3. Coarse screen-bounds pruning for containers with explicit off-screen geometry.
         raw_rect = self._provider.frame(node)
         if self._is_timed_out():
@@ -795,41 +817,58 @@ class _AXTreeCollector:
                         self._truncated = True
                         return
 
-                skip_emit = (not is_interactive and not label) or (
-                    ax_role == "AXStaticText"
-                    and bool(label)
-                    and bool(parent_label_cf)
-                    and label.casefold() == parent_label_cf
-                    and parent_box is not None
-                    and _box_contains_center(parent_box, box)
-                )
-                if not skip_emit:
+                if is_interactive or label:
                     flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
-                    line = format_ax_line(
-                        len(self._lines) + 1,
-                        compact_role,
-                        box,
-                        label=label,
-                        flags=flags,
-                        indent_level=indent_level,
-                    )
-                    if not self._emit_line(line):
+                    if self._is_timed_out():
+                        self._truncated = True
                         return
-                    emitted_here = True
-                    next_parent_label_cf = label.casefold() if label else ""
-                    next_parent_box = box
+                    label_cf = label.casefold() if label else ""
+                    in_parent_box = (
+                        bool(label_cf)
+                        and bool(parent_label_cf)
+                        and parent_box is not None
+                        and _box_contains_center(parent_box, box)
+                    )
+                    skip_emit = (
+                        inside_labeled_control
+                        and ax_role in _REDUNDANT_DECORATIVE_ROLES
+                        and not flags
+                        and in_parent_box
+                        and _is_redundant_decorative_label(label_cf, parent_label_cf)
+                    ) or (
+                        ax_role == "AXStaticText"
+                        and not flags
+                        and in_parent_box
+                        and label_cf == parent_label_cf
+                    )
+                    if not skip_emit:
+                        line = format_ax_line(
+                            len(self._lines) + 1,
+                            compact_role,
+                            box,
+                            label=label,
+                            flags=flags,
+                            indent_level=indent_level,
+                        )
+                        if not self._emit_line(line):
+                            return
+                        emitted_here = True
+                        next_parent_label_cf = label_cf
+                        next_parent_box = box
 
             if not child_nodes:
                 return
 
             next_indent = indent_level + (1 if (emitted_here or ax_role in _LANDMARK_ROLES) else 0)
-            if emitted_here and ax_role in _LABELED_CONTROL_ROLES:
-                next_inside_labeled = bool(label)
-            elif (
+            if (
                 ax_role in _WINDOW_CONTAINER_ROLES
                 or subrole_res.value in _WINDOW_CONTAINER_SUBROLES
             ):
+                next_parent_label_cf = ""
+                next_parent_box = None
                 next_inside_labeled = False
+            elif emitted_here:
+                next_inside_labeled = ax_role in _LABELED_CONTROL_ROLES and bool(label)
             else:
                 next_inside_labeled = inside_labeled_control
             for child in child_nodes:
@@ -1220,8 +1259,11 @@ class _MacOSCTypesAXProvider:
     def description_status(self, node: Any) -> AttrResult:
         return self._copy_str_status(node, "AXDescription")
 
+    def placeholder_status(self, node: Any) -> AttrResult:
+        return self._copy_str_status(node, "AXPlaceholderValue")
+
     def placeholder(self, node: Any) -> str:
-        return self._copy_str_status(node, "AXPlaceholderValue").value
+        return self.placeholder_status(node).value
 
     def static_value_text(self, node: Any) -> str:
         return self._copy_str_status(node, "AXValue").value

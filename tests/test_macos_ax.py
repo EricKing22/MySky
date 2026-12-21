@@ -79,6 +79,7 @@ class _FakeNode:
     description: str = ""
     description_error: bool = False
     placeholder: str = ""
+    placeholder_error: bool = False
     value_text: str = ""
     checked: bool | None = None
     enabled: bool | None = True
@@ -182,9 +183,16 @@ class _FakeAXProvider:
             return AttrResult(value="", ok=False, missing=True)
         return AttrResult(value=node.description, ok=True, missing=False)
 
-    def placeholder(self, node: _FakeNode) -> str:
+    def placeholder_status(self, node: _FakeNode) -> AttrResult:
         self.attr_reads.append((id(node), "AXPlaceholderValue"))
-        return node.placeholder
+        if node.placeholder_error:
+            return AttrResult(value="", ok=False, missing=False)
+        if not node.placeholder:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.placeholder, ok=True, missing=False)
+
+    def placeholder(self, node: _FakeNode) -> str:
+        return self.placeholder_status(node).value
 
     def static_value_text(self, node: _FakeNode) -> str:
         self.attr_reads.append((id(node), "AXValue"))
@@ -1804,62 +1812,82 @@ def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
 def test_labeled_link_button_suppresses_decorative_text_preserving_nested_controls() -> None:
     guard = SafetyGuard(SafetySettings())
 
-    # 1. Labeled AXLink & AXButton with compound/redundant child AXStaticText + AXImage noise.
-    dup_text_direct = _FakeNode(
-        role="AXStaticText", value_text="看跨晚", frame=(110.0, 110.0, 100.0, 20.0)
+    # 1. Redundant unflagged AXStaticText/AXImage matching parent label (exact, token, or substring)
+    #    inside labeled AXLink/AXButton (including across AXGroup wrappers) are suppressed.
+    news_dup_text = _FakeNode(
+        role="AXStaticText", value_text="新闻", frame=(110.0, 110.0, 80.0, 20.0)
     )
-    dup_text_nested = _FakeNode(
-        role="AXStaticText", value_text="2026跨年盛典", frame=(110.0, 130.0, 120.0, 20.0)
+    news_dup_image = _FakeNode(role="AXImage", description="新闻", frame=(110.0, 130.0, 80.0, 20.0))
+    news_focused_text = _FakeNode(
+        role="AXStaticText", value_text="新闻", focused=True, frame=(110.0, 150.0, 80.0, 20.0)
     )
-    dup_image = _FakeNode(role="AXImage", description="封面图片", frame=(100.0, 100.0, 180.0, 80.0))
-    labeled_link = _FakeNode(
+    news_selected_text = _FakeNode(
+        role="AXStaticText", value_text="新闻", selected=True, frame=(200.0, 150.0, 80.0, 20.0)
+    )
+    news_link = _FakeNode(
         role="AXLink",
-        title="看跨晚 图片 看跨晚",
+        title="新闻",
         frame=(100.0, 100.0, 200.0, 80.0),
+        children=[news_dup_text, news_dup_image, news_focused_text, news_selected_text],
+    )
+    badge_link = _FakeNode(
+        role="AXLink",
+        title="99+ 消息",
+        frame=(100.0, 200.0, 200.0, 40.0),
         children=[
-            dup_image,
-            dup_text_direct,
+            _FakeNode(role="AXStaticText", value_text="99+", frame=(110.0, 210.0, 40.0, 20.0)),
             _FakeNode(
                 role="AXGroup",
-                frame=(100.0, 100.0, 200.0, 80.0),
-                children=[dup_text_nested],
+                frame=(100.0, 200.0, 200.0, 40.0),
+                children=[
+                    _FakeNode(
+                        role="AXStaticText", value_text="消息", frame=(160.0, 210.0, 60.0, 20.0)
+                    ),
+                ],
             ),
         ],
     )
-    btn_dup_text_1 = _FakeNode(
-        role="AXStaticText", value_text="Submit", frame=(110.0, 210.0, 80.0, 20.0)
-    )
-    btn_dup_text_2 = _FakeNode(
-        role="AXStaticText", value_text="Now", frame=(190.0, 210.0, 50.0, 20.0)
+    # Independent price text and sold-out image badge inside a product card link MUST be preserved!
+    product_card_link = _FakeNode(
+        role="AXLink",
+        title="商品卡片",
+        frame=(100.0, 260.0, 220.0, 80.0),
+        children=[
+            _FakeNode(
+                role="AXStaticText", value_text="商品卡片", frame=(110.0, 270.0, 100.0, 20.0)
+            ),
+            _FakeNode(role="AXStaticText", value_text="¥199", frame=(110.0, 295.0, 80.0, 20.0)),
+            _FakeNode(role="AXImage", description="售罄", frame=(220.0, 295.0, 60.0, 20.0)),
+        ],
     )
     labeled_btn = _FakeNode(
         role="AXButton",
         title="Submit Order",
-        frame=(100.0, 200.0, 200.0, 40.0),
-        children=[btn_dup_text_1, btn_dup_text_2],
+        frame=(100.0, 360.0, 200.0, 40.0),
+        children=[
+            _FakeNode(role="AXStaticText", value_text="Submit", frame=(110.0, 370.0, 80.0, 20.0)),
+            _FakeNode(role="AXStaticText", value_text="Order", frame=(190.0, 370.0, 60.0, 20.0)),
+        ],
     )
 
     # 2. Unlabeled AXLink & AXButton still hoist immediate child AXStaticText (and suppress duplicate).
     unlabeled_hoist_link = _FakeNode(
         role="AXLink",
         title="",
-        frame=(100.0, 260.0, 200.0, 40.0),
+        frame=(100.0, 420.0, 200.0, 40.0),
         children=[
             _FakeNode(
-                role="AXStaticText", value_text="Hoisted Link", frame=(120.0, 270.0, 120.0, 20.0)
-            ),
-            _FakeNode(
-                role="AXStaticText", value_text="Extra Subtitle", frame=(120.0, 285.0, 120.0, 12.0)
+                role="AXStaticText", value_text="Hoisted Link", frame=(120.0, 430.0, 120.0, 20.0)
             ),
         ],
     )
     unlabeled_hoist_btn = _FakeNode(
         role="AXButton",
         title="",
-        frame=(100.0, 320.0, 200.0, 40.0),
+        frame=(100.0, 480.0, 200.0, 40.0),
         children=[
             _FakeNode(
-                role="AXStaticText", value_text="Hoisted Button", frame=(120.0, 330.0, 120.0, 20.0)
+                role="AXStaticText", value_text="Hoisted Button", frame=(120.0, 490.0, 120.0, 20.0)
             ),
         ],
     )
@@ -1867,16 +1895,16 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
     unlabeled_deep_link = _FakeNode(
         role="AXLink",
         title="",
-        frame=(100.0, 380.0, 200.0, 40.0),
+        frame=(100.0, 540.0, 200.0, 40.0),
         children=[
             _FakeNode(
                 role="AXGroup",
-                frame=(100.0, 380.0, 200.0, 40.0),
+                frame=(100.0, 540.0, 200.0, 40.0),
                 children=[
                     _FakeNode(
                         role="AXStaticText",
                         value_text="Deep Fallback Text",
-                        frame=(120.0, 390.0, 150.0, 20.0),
+                        frame=(120.0, 550.0, 150.0, 20.0),
                     )
                 ],
             )
@@ -1928,8 +1956,8 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
         children=[
             _FakeNode(
                 role="AXStaticText",
-                value_text="Redundant Card Copy",
-                frame=(520.0, 300.0, 180.0, 16.0),
+                value_text="Interactive",
+                frame=(520.0, 300.0, 100.0, 16.0),
             ),
             _FakeNode(
                 role="AXGroup",
@@ -1951,7 +1979,9 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
         title="Video Feed",
         frame=(0.0, 0.0, 1000.0, 1000.0),
         children=[
-            labeled_link,
+            news_link,
+            badge_link,
+            product_card_link,
             labeled_btn,
             unlabeled_hoist_link,
             unlabeled_hoist_btn,
@@ -1960,18 +1990,24 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
             trailing_btn,
         ],
     )
-    # Tight max_nodes=13 would drop trailing_btn if redundant text/image nodes consumed budget.
+    # Exact max_nodes=19: would drop trailing_btn if any suppressed decorative child consumed budget.
     prov = _FakeAXProvider(root_win=win)
     tree = extract_ax_tree_from_provider(
         prov,
         pid=750,
         screen_bounds=(0, 0, 1000, 1000),
         expected_window_title="Video Feed",
-        max_nodes=13,
+        max_nodes=19,
         is_protected_title=guard.is_protected_window,
     )
     assert prov.live_handles == {}
-    assert 'link "看跨晚 图片 看跨晚"' in tree
+    assert 'link "新闻"' in tree
+    assert 'text "新闻" @(150,160) [110,150,190,170] focused' in tree
+    assert 'text "新闻" @(240,160) [200,150,280,170] selected' in tree
+    assert 'link "99+ 消息"' in tree
+    assert 'link "商品卡片"' in tree
+    assert 'text "¥199"' in tree
+    assert 'image "售罄"' in tree
     assert 'button "Submit Order"' in tree
     assert 'link "Hoisted Link"' in tree
     assert 'button "Hoisted Button"' in tree
@@ -1982,17 +2018,18 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
     assert 'text_field "Quick reply"' in tree
     assert 'button "Footer CTA"' in tree
     assert tree.count("secure_field ") == 2
+    assert tree.count('text "新闻"') == 2
 
     for suppressed in (
-        'text "看跨晚"',
-        'text "2026跨年盛典"',
-        'image "封面图片"',
+        'image "新闻"',
+        'text "99+"',
+        'text "消息"',
+        'text "商品卡片"',
         'text "Submit"',
-        'text "Now"',
+        'text "Order"',
         'text "Hoisted Link"',
-        'text "Extra Subtitle"',
         'text "Hoisted Button"',
-        'text "Redundant Card Copy"',
+        'text "Interactive"',
         'text "Watch Later"',
         'text "Share"',
         "SecretNestedDraft",
@@ -2003,10 +2040,6 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
     ):
         assert suppressed not in tree
 
-    # Skipped decorative nodes never even triggered AXValue/AXTitle reads; inputs never read AXValue.
-    for skipped_node in (dup_text_direct, dup_text_nested, dup_image, btn_dup_text_1):
-        reads = {attr for nid, attr in prov.attr_reads if nid == id(skipped_node)}
-        assert reads.isdisjoint({"AXValue", "AXTitle", "AXDescription"})
     assert {attr for nid, attr in prov.attr_reads if nid == id(nested_text_field)}.isdisjoint(
         {"AXValue", "AXChildren", "AXVisibleChildren"}
     )
@@ -2732,6 +2765,405 @@ def test_ctypes_provider_textedit_textarea_desc_failure_narrow_carveout() -> Non
             assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
         else:
             assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
+
+
+def test_ctypes_provider_placeholder_status_fail_closed_and_legacy_stub_fallback() -> None:
+    """AXPlaceholderValue IPC errors fail closed as unlabeled secure_field across all text inputs."""
+    guard = SafetyGuard(SafetySettings())
+    type_ids = {
+        "str": 1,
+        "arr": 2,
+        "bool": 3,
+        "num": 4,
+        "elem": 5,
+        "val": 6,
+    }
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+    next_id = 800
+    copied_attrs: list[tuple[int, str]] = []
+    win_ids: dict[int, int] = {}
+
+    def alloc(kind: str, payload: Any) -> int:
+        nonlocal next_id
+        next_id += 1
+        objects[next_id] = (kind, payload)
+        refcounts[next_id] = 1
+        return next_id
+
+    # 1. Single-error: all 4 text-input roles failing AXPlaceholderValue (-25200/-25204/-25211/CFNumber).
+    tf_ph_fail = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextField"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "LEAK-TF-TITLE"),
+            "AXDescription": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_FAILURE),
+            "AXValue": ("str", "SecretTFValue"),
+            "AXFrame": ("rect", (100.0, 50.0, 400.0, 40.0)),
+        },
+    )
+    ta_ph_timeout = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "LEAK-TA-TITLE"),
+            "AXDescription": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXPlaceholderValue": ("err", -25204),
+            "AXValue": ("str", "SecretTAValue"),
+            "AXFrame": ("rect", (100.0, 100.0, 400.0, 40.0)),
+        },
+    )
+    sf_ph_api_disabled = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXSearchField"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "LEAK-SF-TITLE"),
+            "AXDescription": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXPlaceholderValue": ("err", -25211),
+            "AXValue": ("str", "SecretSFValue"),
+            "AXFrame": ("rect", (100.0, 150.0, 400.0, 40.0)),
+        },
+    )
+    cb_ph_cfnum = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXComboBox"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "LEAK-CB-TITLE"),
+            "AXDescription": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXPlaceholderValue": ("num", 123),
+            "AXValue": ("str", "SecretCBValue"),
+            "AXFrame": ("rect", (100.0, 200.0, 400.0, 40.0)),
+        },
+    )
+
+    # 2. Dual-error repro: AXTextArea with AXTitle + AXDescription=-25200 + AXPlaceholderValue failure.
+    ta_dual_fail_25200 = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "UNIQUE-CAPTION-952"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_FAILURE),
+            "AXValue": ("str", "SecretDual25200"),
+            "AXFrame": ("rect", (100.0, 260.0, 400.0, 40.0)),
+        },
+    )
+    ta_dual_fail_25204 = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "UNIQUE-CAPTION-952"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("err", -25204),
+            "AXValue": ("str", "SecretDual25204"),
+            "AXFrame": ("rect", (100.0, 310.0, 400.0, 40.0)),
+        },
+    )
+    ta_dual_fail_25211 = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "UNIQUE-CAPTION-952"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("err", -25211),
+            "AXValue": ("str", "SecretDual25211"),
+            "AXFrame": ("rect", (100.0, 360.0, 400.0, 40.0)),
+        },
+    )
+
+    # 3. Controls: AXTextArea with AXDescription=-25200 + missing AXPlaceholderValue (-25205/-25212/-25208).
+    ta_missing_ph_25205 = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "SafeDraft-25205"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXValue": ("str", "MustNotReadDraft1"),
+            "AXFrame": ("rect", (100.0, 420.0, 400.0, 40.0)),
+        },
+    )
+    ta_missing_ph_25212 = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_ATTR_UNSUPPORTED),
+            "AXTitle": ("str", "SafeDraft-25212"),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("err", _K_AX_ERROR_NO_VALUE),
+            "AXValue": ("str", "MustNotReadDraft2"),
+            "AXFrame": ("rect", (100.0, 470.0, 400.0, 40.0)),
+        },
+    )
+    ta_valid_ph_probe = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXTextArea"),
+            "AXSubrole": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXTitle": ("err", _K_AX_ERROR_NOT_IMPLEMENTED),
+            "AXDescription": ("err", _K_AX_ERROR_FAILURE),
+            "AXPlaceholderValue": ("str", "Write note"),
+            "AXValue": ("str", "MustNotReadDraft3"),
+            "AXFrame": ("rect", (100.0, 520.0, 400.0, 40.0)),
+        },
+    )
+
+    all_elems = (
+        tf_ph_fail,
+        ta_ph_timeout,
+        sf_ph_api_disabled,
+        cb_ph_cfnum,
+        ta_dual_fail_25200,
+        ta_dual_fail_25204,
+        ta_dual_fail_25211,
+        ta_missing_ph_25205,
+        ta_missing_ph_25212,
+        ta_valid_ph_probe,
+    )
+    root_win = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXWindow"),
+            "AXTitle": ("str", "PlaceholderAudit"),
+            "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
+            "AXChildren": ("arr", list(all_elems)),
+        },
+    )
+    win_ids[root_win] = 952
+    app_elem = alloc(
+        "elem",
+        {
+            "AXRole": ("str", "AXApplication"),
+            "AXTitle": ("str", "AuditApp"),
+            "AXFocusedWindow": ("elem_ref", root_win),
+        },
+    )
+    initial_live = dict(refcounts)
+
+    class _Fn:
+        def __init__(self, impl: Any) -> None:
+            self.impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    def _cf_retain(ptr: int) -> int:
+        assert ptr in refcounts and refcounts[ptr] > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def _cf_release(ptr: int) -> None:
+        assert ptr in refcounts and refcounts[ptr] > 0, f"Invalid CFRelease({ptr})"
+        refcounts[ptr] -= 1
+
+    def _cf_str_create(_alloc: Any, cstr: bytes, _enc: int) -> int:
+        return alloc("str", cstr.decode("utf-8"))
+
+    def _cf_str_get_cstring(ptr: int, buf: Any, buf_len: int, _enc: int) -> int:
+        raw = objects[ptr][1].encode("utf-8")
+        if len(raw) + 1 > buf_len:
+            return 0
+        buf.value = raw
+        return 1
+
+    def _cf_num_get_value(ptr: int, _ntype: int, out_ptr: Any) -> int:
+        out_ptr._obj.value = int(objects[ptr][1])
+        return 1
+
+    def _ax_get_window(ptr: int, out_wid: Any) -> int:
+        if ptr in win_ids:
+            out_wid._obj.value = win_ids[ptr]
+            return _K_AX_ERROR_SUCCESS
+        return _K_AX_ERROR_NO_VALUE
+
+    def _ax_copy_attr(node_ptr: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        copied_attrs.append((node_ptr, attr_name))
+        node_map = objects[node_ptr][1]
+        if attr_name not in node_map:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = node_map[attr_name]
+        if kind == "err":
+            return int(val)
+        if kind == "elem_ref":
+            out_ref._obj.value = _cf_retain(val)
+            return _K_AX_ERROR_SUCCESS
+        if kind == "arr":
+            out_ref._obj.value = alloc("arr", list(val))
+            return _K_AX_ERROR_SUCCESS
+        if kind == "rect":
+            out_ref._obj.value = alloc("val", (kind, val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def _ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        target = out_ptr._obj
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        return 0
+
+    cf_lib = type(
+        "FakeCFPlaceholder",
+        (),
+        {
+            "CFRetain": _Fn(_cf_retain),
+            "CFRelease": _Fn(_cf_release),
+            "CFGetTypeID": _Fn(lambda ptr: type_ids[objects[ptr][0]]),
+            "CFEqual": _Fn(lambda a, b: 1 if a == b else 0),
+            "CFStringGetTypeID": _Fn(lambda: type_ids["str"]),
+            "CFArrayGetTypeID": _Fn(lambda: type_ids["arr"]),
+            "CFBooleanGetTypeID": _Fn(lambda: type_ids["bool"]),
+            "CFNumberGetTypeID": _Fn(lambda: type_ids["num"]),
+            "CFStringCreateWithCString": _Fn(_cf_str_create),
+            "CFStringGetLength": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFStringGetMaximumSizeForEncoding": _Fn(lambda n, _enc: n * 4),
+            "CFStringGetCString": _Fn(_cf_str_get_cstring),
+            "CFArrayGetCount": _Fn(lambda ptr: len(objects[ptr][1])),
+            "CFArrayGetValueAtIndex": _Fn(lambda ptr, idx: objects[ptr][1][idx]),
+            "CFBooleanGetValue": _Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+            "CFNumberGetValue": _Fn(_cf_num_get_value),
+        },
+    )()
+    as_lib = type(
+        "FakeASPlaceholder",
+        (),
+        {
+            "AXIsProcessTrusted": _Fn(lambda: 1),
+            "AXUIElementGetTypeID": _Fn(lambda: type_ids["elem"]),
+            "AXValueGetTypeID": _Fn(lambda: type_ids["val"]),
+            "AXUIElementCreateApplication": _Fn(lambda _pid: _cf_retain(app_elem)),
+            "AXUIElementSetMessagingTimeout": _Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+            "AXUIElementCopyAttributeValue": _Fn(_ax_copy_attr),
+            "AXValueGetType": _Fn(lambda _ptr: _K_AX_VALUE_CGRECT),
+            "AXValueGetValue": _Fn(_ax_val_get),
+            "_AXUIElementGetWindow": _Fn(_ax_get_window),
+        },
+    )()
+
+    provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    tree = extract_ax_tree_from_provider(
+        provider,
+        pid=952,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_id=952,
+        expected_window_title="PlaceholderAudit",
+        is_protected_title=guard.is_protected_window,
+    )
+
+    assert "[e1] secure_field @(300,70) [100,50,500,90]" in tree
+    assert "[e2] secure_field @(300,120) [100,100,500,140]" in tree
+    assert "[e3] secure_field @(300,170) [100,150,500,190]" in tree
+    assert "[e4] secure_field @(300,220) [100,200,500,240]" in tree
+    assert "[e5] secure_field @(300,280) [100,260,500,300]" in tree
+    assert "[e6] secure_field @(300,330) [100,310,500,350]" in tree
+    assert "[e7] secure_field @(300,380) [100,360,500,400]" in tree
+    assert '[e8] text_area "SafeDraft-25205" @(300,440) [100,420,500,460]' in tree
+    assert '[e9] text_area "SafeDraft-25212" @(300,490) [100,470,500,510]' in tree
+    assert '[e10] text_area "Write note" @(300,540) [100,520,500,560]' in tree
+    assert tree.count("secure_field ") == 7
+    assert tree.count("text_area ") == 3
+
+    for forbidden in (
+        "LEAK-TF-TITLE",
+        "LEAK-TA-TITLE",
+        "LEAK-SF-TITLE",
+        "LEAK-CB-TITLE",
+        "UNIQUE-CAPTION-952",
+        "SecretTFValue",
+        "SecretTAValue",
+        "SecretSFValue",
+        "SecretCBValue",
+        "SecretDual25200",
+        "SecretDual25204",
+        "SecretDual25211",
+        "MustNotReadDraft1",
+        "MustNotReadDraft2",
+        "MustNotReadDraft3",
+    ):
+        assert forbidden not in tree
+
+    for elem_ptr in all_elems:
+        attrs = {attr for ptr, attr in copied_attrs if ptr == elem_ptr}
+        assert attrs.isdisjoint({"AXValue", "AXChildren", "AXVisibleChildren"})
+
+    # Direct placeholder_status vs missing-code & compatibility checks.
+    for elem_ptr, expected_err in (
+        (tf_ph_fail, _K_AX_ERROR_FAILURE),
+        (ta_ph_timeout, -25204),
+        (sf_ph_api_disabled, -25211),
+        (cb_ph_cfnum, 0),
+    ):
+        res = provider.placeholder_status(elem_ptr)
+        assert res.failed is True
+        assert res == AttrResult(value="", ok=False, missing=False)
+        assert res.error_code == expected_err
+
+    for missing_elem in (ta_missing_ph_25205, ta_missing_ph_25212):
+        res_m = provider.placeholder_status(missing_elem)
+        assert res_m.failed is False
+        assert res_m == AttrResult(value="", ok=False, missing=True)
+
+    res_ok = provider.placeholder_status(ta_valid_ph_probe)
+    assert res_ok == AttrResult(value="Write note", ok=True, missing=False)
+    assert res_ok.failed is False
+    assert provider.placeholder(ta_valid_ph_probe) == "Write note"
+
+    # Zero CoreFoundation handle leaks across all placeholder_status calls.
+    cached_ptrs = set(provider._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
+        else:
+            assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
+
+    # Backward compatibility: custom provider stub exposing only placeholder() (no placeholder_status).
+    legacy_win = _FakeNode(
+        role="AXWindow",
+        title="LegacyStub",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[
+            _FakeNode(
+                role="AXTextField",
+                placeholder="Legacy Hint",
+                value_text="DoNotReadLegacy",
+                frame=(100.0, 100.0, 300.0, 40.0),
+            )
+        ],
+    )
+    inner_prov = _FakeAXProvider(root_win=legacy_win)
+
+    class _LegacyPlaceholderOnlyProvider:
+        def __getattr__(self, name: str) -> Any:
+            if name == "placeholder_status":
+                raise AttributeError(name)
+            return getattr(inner_prov, name)
+
+    legacy_tree = extract_ax_tree_from_provider(
+        _LegacyPlaceholderOnlyProvider(),  # type: ignore[arg-type]
+        pid=953,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="LegacyStub",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert inner_prov.live_handles == {}
+    assert 'text_field "Legacy Hint" @(250,120) [100,100,400,140]' in legacy_tree
+    assert "DoNotReadLegacy" not in legacy_tree
 
 
 def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
