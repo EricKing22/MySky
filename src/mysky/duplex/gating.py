@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 
 SILENT_TOKENS: frozenset[str] = frozenset(
@@ -15,10 +16,13 @@ SILENT_TOKENS: frozenset[str] = frozenset(
 )
 
 _RESPOND_BOUNDARY_TAGS: tuple[str, ...] = ("<|respond|>", "</|respond|>")
+_DUPLEX_DURATION_TAG_PATTERN = r"<\s*\d{1,6}(?:\.\d{1,3})?\s*seconds?\s*>"
+_LEADING_DUPLEX_DURATION_RE = re.compile(rf"\A{_DUPLEX_DURATION_TAG_PATTERN}", re.IGNORECASE)
+_TRAILING_DUPLEX_DURATION_RE = re.compile(rf"{_DUPLEX_DURATION_TAG_PATTERN}\Z", re.IGNORECASE)
 
 
 def strip_duplex_control_tags(text: str) -> str:
-    """Strip outer full-duplex response boundary tags (e.g. `<|respond|>`) without altering body."""
+    """Strip outer full-duplex response boundary and timestamp tags without altering body."""
     cleaned = (text or "").strip()
     changed = True
     while changed and cleaned:
@@ -32,6 +36,15 @@ def strip_duplex_control_tags(text: str) -> str:
             if low.endswith(tag):
                 cleaned = cleaned[: -len(tag)].strip()
                 low = cleaned.lower()
+                changed = True
+        lead_match = _LEADING_DUPLEX_DURATION_RE.match(cleaned)
+        if lead_match:
+            cleaned = cleaned[lead_match.end() :].strip()
+            changed = True
+        if cleaned:
+            trail_match = _TRAILING_DUPLEX_DURATION_RE.search(cleaned)
+            if trail_match:
+                cleaned = cleaned[: trail_match.start()].strip()
                 changed = True
     return cleaned
 

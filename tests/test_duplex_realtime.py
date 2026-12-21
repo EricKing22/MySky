@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import Any
 
 import pytest
+import uvicorn
 import websockets
 
-from mysky.config import DuplexSettings
+from mysky.config import AppSettings, DuplexSettings, ModelSettings, SafetySettings
 from mysky.duplex import RealtimeDuplexPlanner
 from mysky.duplex.realtime_adapter import _SKYDIVE_SILENT_RETRY_NOTE
+from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, FrameRecord, NormCoord
 from mysky.providers import PlannerError, TurnContext
 from mysky.runtime import VirtualDesktopRuntime
@@ -414,3 +417,158 @@ async def test_issue19_skydive_silent_retry_note_distinguishes_websites_vs_nativ
     assert "ONLY for a native desktop app" in seen_updates[1]["aura_user_text"]
     assert "{" not in seen_updates[1]["aura_user_text"]
     assert "}" not in seen_updates[1]["aura_user_text"]
+
+
+@pytest.mark.asyncio
+async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_retry_prefix_and_fail_closed() -> None:
+    """R4-P0-2a: `<N seconds>` strips as silent/prefix while malformed tags fail closed."""
+    scripted_deltas: list[str] = [
+        # 1) Task with prior progress: `<0 seconds>`, `<1 second>`, `<2.5 seconds>`,
+        #    and `<|respond|><0 seconds></|respond|>` settle cleanly to NOOP(duplex_silent_gate).
+        "<0 seconds>",
+        "<1 second>",
+        "<2.5 seconds>",
+        "<|respond|><0 seconds></|respond|>",
+        # 2) Zero-progress Step 1: `<0 seconds>` triggers silent retry; retry returns prefixed click.
+        "<0 seconds>",
+        "<0 seconds>\nmove 500,500\nclick",
+        # 3) Gateway passive frame: `<0 seconds>` returns wire `turn.silent`.
+        "<0 seconds>",
+        # 4) Malformed tags: strictly fail closed with PlannerError.
+        "<-1 seconds>",
+        "<foo seconds>",
+        "<abc seconds>",
+        "<script>",
+        "<1e309 seconds>",
+        "move 500,500\n<0 seconds>\nclick",
+    ]
+    ws_connections = 0
+    seen_updates: list[dict[str, Any]] = []
+
+    async def _handler(ws: Any) -> None:
+        nonlocal ws_connections
+        ws_connections += 1
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                seen_updates.append(msg["session"].get("extra_body") or {})
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                delta = scripted_deltas.pop(0)
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    rt = VirtualDesktopRuntime()
+    frame = rt.capture_frame(1)
+    prior_progress = ({"action": {"kind": "open_app", "app": "Calculator"}, "ok": True},)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        duplex_cfg = DuplexSettings(
+            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+            profile="aura_silent",
+            mode="single",
+            action_format="skydive_17",
+            persistent_session=True,
+            force_respond=False,
+            max_parse_retries=0,
+        )
+        planner = RealtimeDuplexPlanner(duplex_cfg)
+        try:
+            # 1) With prior mutating progress, timestamp-only outputs cleanly gate to NOOP.
+            for step_no in range(2, 6):
+                res = await planner.plan(
+                    TurnContext(
+                        "s-ts-progress",
+                        1,
+                        step_no,
+                        "Open Calculator",
+                        frame,
+                        history=prior_progress,
+                    )
+                )
+                assert res.action.kind is ActionKind.NOOP
+                assert res.action.reason == "duplex_silent_gate"
+
+            # 2) Zero-progress Step 1 retries on `<0 seconds>` and parses prefixed `<0 seconds>\nmove...`.
+            ws_before_retry = ws_connections
+            r_retry = await planner.plan(TurnContext("s-ts-retry", 1, 1, "Click CONFIRM", frame))
+            assert r_retry.action.kind is ActionKind.CLICK
+            assert r_retry.action.target == NormCoord(500, 500)
+            assert ws_connections == ws_before_retry + 2
+            assert seen_updates[-1]["aura_force_respond"] is True
+
+            # 3) Passive frame through gateway emits `turn.silent` when model returns `<0 seconds>`.
+            gw_cfg = AppSettings(
+                model=ModelSettings(provider="duplex"),
+                duplex=duplex_cfg,
+                safety=SafetySettings(mode="autonomous"),
+            )
+            app = create_gateway_app(gw_cfg, planner=planner)
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            srv_task = asyncio.create_task(server.serve())
+            while not server.started:
+                await asyncio.sleep(0.01)
+            try:
+                gport = server.servers[0].sockets[0].getsockname()[1]
+                async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+                    welcome = json.loads(await ws.recv())
+                    assert welcome["type"] == "welcome"
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.set",
+                                "goal": "Monitor Calculator",
+                                "revision": 1,
+                                "stream_frames": True,
+                            }
+                        )
+                    )
+                    assert json.loads(await ws.recv())["type"] == "goal.ack"
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "frame.push",
+                                "frame_seq": 2,
+                                "captured_ms": frame.captured_ms,
+                                "width": frame.width,
+                                "height": frame.height,
+                                "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
+                                "digest": frame.digest,
+                                "window_title": frame.window_title,
+                                "trigger": "passive",
+                            }
+                        )
+                    )
+                    assert json.loads(await ws.recv())["type"] == "frame.ack"
+                    silent_msg = json.loads(await ws.recv())
+                    assert silent_msg["type"] == "turn.silent"
+                    assert silent_msg["frame_seq"] == 2
+            finally:
+                server.should_exit = True
+                await srv_task
+
+            # 4) Malformed or interior tags MUST NOT be stripped and MUST fail closed.
+            for idx in range(6):
+                with pytest.raises(PlannerError, match="invalid Skydive-17 action"):
+                    await planner.plan(
+                        TurnContext(
+                            f"s-ts-bad-{idx}",
+                            1,
+                            2,
+                            "Open Calculator",
+                            frame,
+                            history=prior_progress,
+                        )
+                    )
+        finally:
+            await planner.close()
+
+    assert scripted_deltas == []
