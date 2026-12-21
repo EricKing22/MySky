@@ -701,6 +701,7 @@ class UiControlHub:
         self._controller: MySkyController | None = None
         self._active_recorder: tuple[int, _SessionRecorder] | None = None
         self._state: Literal["idle", "running", "waiting_user"] = "idle"
+        self._barge_in: bool = False
         self._goal: str = ""
         self._step: int = 0
         self._run_id: int = 0
@@ -735,6 +736,7 @@ class UiControlHub:
         return {
             "state": self._state,
             "active": self._state in {"running", "waiting_user"},
+            "barge_in": self._barge_in,
             "goal": self._goal,
             "step": self._step,
             "runtime": "virtual" if self._virtual_runtime else "desktop",
@@ -814,6 +816,7 @@ class UiControlHub:
         self._ready_event = None
         self._active_recorder = None
         self._state = "idle"
+        self._barge_in = False
         self._goal = ""
         self._step = 0
         self._active_client_req_id = None
@@ -1004,11 +1007,22 @@ class UiControlHub:
         last_ask: list[str] = []
         recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
 
+        def _on_barge_in_change(active: bool) -> None:
+            async def _sync() -> None:
+                if run_id != self._run_id or self._barge_in == active:
+                    return
+                self._barge_in = active
+                self._bump_status_seq()
+                await self._broadcast_status()
+
+            asyncio.run_coroutine_threadsafe(_sync(), loop)
+
         controller = MySkyController(
             self._make_runtime(),
             app_cfg,
             confirm_callback=self._make_confirm_callback(loop, run_id),
             on_step=self._build_step_callback(loop, run_id, last_ask, recorder),
+            on_barge_in_change=_on_barge_in_change,
         )
         ready_event = asyncio.Event()
         task = asyncio.create_task(
@@ -1032,6 +1046,7 @@ class UiControlHub:
 
             task.add_done_callback(_ensure_rec_closed)
         self._state = "running"
+        self._barge_in = False
         self._goal = clean_goal
         self._step = 0
         self._bump_status_seq()
@@ -1069,6 +1084,74 @@ class UiControlHub:
             )
         await self._broadcast_status()
         return had_active
+
+    async def barge_in(self) -> bool:
+        """Pause the active task for live voice interruption without killing the run."""
+        ctrl = self._controller
+        if ctrl is None or self._state == "idle":
+            return False
+        if not ctrl.barge_in():
+            return False
+        self._barge_in = True
+        denied = self._deny_pending_confirm_sync()
+        if self._state == "waiting_user":
+            self._state = "running"
+        self._bump_status_seq()
+        if denied is not None:
+            await self._broadcast_confirm_resolved(denied[0], False)
+        await self._broadcast_status()
+        return True
+
+    async def resume_after_barge_in(self) -> bool:
+        """Resume an active task paused by `barge_in()`."""
+        ctrl = self._controller
+        if ctrl is None or not self._barge_in:
+            return False
+        resumed = ctrl.resume_after_barge_in()
+        self._barge_in = False
+        self._bump_status_seq()
+        await self._broadcast_status()
+        return resumed
+
+    async def steer_goal(self, text: str) -> bool:
+        """Live-steer the active task in-place, seamlessly falling back to `start_goal()` if idle."""
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        ctrl = self._controller
+        if ctrl is None or self._state == "idle" or not ctrl.steer_goal(clean):
+            return await self.start_goal(clean)
+        self._barge_in = False
+        denied = self._deny_pending_confirm_sync()
+        if self._state == "waiting_user":
+            self._state = "running"
+        self._goal = clean
+        if self._active_recorder is not None:
+            rec_run_id, rec = self._active_recorder
+            if rec_run_id == self._run_id:
+                with contextlib.suppress(OSError):
+                    rec.write(
+                        {
+                            "event": "goal.steer",
+                            "ts_ms": int(time.time() * 1000),
+                            "run_id": rec_run_id,
+                            "steer_len": len(clean),
+                        }
+                    )
+        self._bump_status_seq()
+        if denied is not None:
+            await self._broadcast_confirm_resolved(denied[0], False)
+        await self._broadcast_status()
+        await self.broadcast(
+            {
+                "type": "notice",
+                "kind": "action",
+                "step": self._step,
+                "text": f"已实时纠偏：{clean}",
+                "ok": True,
+            }
+        )
+        return True
 
     async def _broadcast_run_outcome(self, summary: Any, last_ask: list[str]) -> None:
         if summary.completed:
@@ -1110,6 +1193,7 @@ class UiControlHub:
             return
         denied = self._deny_pending_confirm_sync()
         self._state = "idle"
+        self._barge_in = False
         self._active_client_req_id = None
         self._controller = None
         self._task = None
@@ -1336,7 +1420,7 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
         duplex_modes = (
             [str(m) for m in raw_modes if isinstance(m, str)] if isinstance(raw_modes, list) else []
         )
-        return {
+        result: dict[str, Any] = {
             "ok": bool(data.get("ok", True)),
             "latency_ms": latency_ms,
             "protocol": str(data.get("protocol", "")),
@@ -1348,6 +1432,11 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
             "duplex_modes": duplex_modes,
             "grounding_model": str(data.get("grounding_model", "")),
         }
+        if isinstance(data.get("duplex_streaming"), bool):
+            result["duplex_streaming"] = data["duplex_streaming"]
+        if isinstance(data.get("live_steering"), bool):
+            result["live_steering"] = data["live_steering"]
+        return result
     except Exception as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {"ok": False, "latency_ms": latency_ms, "error": _sanitize_error_detail(exc)}
@@ -1406,6 +1495,15 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
         raw_cancel_id = msg.get("cancel_req_id")
         cancel_req_id = raw_cancel_id if isinstance(raw_cancel_id, str) else None
         await ctx.hub.stop_goal(reason, cancel_req_id=cancel_req_id)
+    elif mtype == "task.barge_in":
+        await ctx.hub.barge_in()
+    elif mtype == "task.resume":
+        await ctx.hub.resume_after_barge_in()
+    elif mtype == "task.steer":
+        raw_text = msg.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        if text:
+            await ctx.hub.steer_goal(text)
     elif mtype == "confirm.reply":
         ctx.hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
     elif mtype == "recording.set":

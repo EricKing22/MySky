@@ -1182,8 +1182,9 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
             mtype = msg.get("type")
             if mtype == "session.update":
                 eb = msg["session"]["extra_body"]
-                is_dual = "watcher" in str(eb["aura_system_prompt"]).lower()
-                user_text = str(eb["aura_user_text"])
+                if "aura_system_prompt" in eb:
+                    is_dual = "watcher" in str(eb["aura_system_prompt"]).lower()
+                user_text = str(eb.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
                 if is_dual:
@@ -1278,3 +1279,303 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
         finally:
             gw_srv.should_exit = True
             await gw_task
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_barge_in_resume_steer_confirm_yield_idle_fallback_and_probe_passthrough(
+    tmp_path: pathlib.Path,
+) -> None:
+    import websockets as ws_lib
+
+    from mysky.config import GatewaySettings, SafetySettings
+
+    # 1. /api/gateway/probe passes through boolean duplex_streaming & live_steering when present.
+    probe_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "probe_cap")
+    responses = [
+        {"ok": True, "protocol": "mysky.v1", "duplex_streaming": True, "live_steering": True},
+        {"ok": True, "protocol": "mysky.v1"},
+    ]
+    idx = [0]
+
+    def _probe_handler(_req: httpx.Request) -> httpx.Response:
+        body = responses[idx[0]]
+        idx[0] += 1
+        return httpx.Response(200, json=body)
+
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_probe_client(**kwargs: Any) -> httpx.AsyncClient:
+        return orig_async_client(
+            **kwargs, transport=httpx.MockTransport(_probe_handler), trust_env=False
+        )
+
+    with (
+        patch("mysky.ui_server.httpx.AsyncClient", _mock_probe_client),
+        TestClient(probe_app) as client,
+    ):
+        r_cap = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(probe_app),
+            json={"gateway_url": "ws://127.0.0.1:8000/ws/session"},
+        )
+        assert r_cap.status_code == 200
+        cap_json = r_cap.json()
+        assert cap_json["duplex_streaming"] is True
+        assert cap_json["live_steering"] is True
+
+        r_leg = client.post(
+            "/api/gateway/probe",
+            headers=_auth_headers(probe_app),
+            json={"gateway_url": "ws://127.0.0.1:8000/ws/session"},
+        )
+        assert r_leg.status_code == 200
+        leg_json = r_leg.json()
+        assert "duplex_streaming" not in leg_json
+        assert "live_steering" not in leg_json
+
+    # 2. Live HUD WS: task.barge_in / task.resume / task.steer (active + confirm yield + idle fallback).
+    wait_started = asyncio.Event()
+    barge_seen = asyncio.Event()
+    resume_seen = asyncio.Event()
+    steer_events: list[dict[str, Any]] = []
+    goal_starts: list[str] = []
+
+    async def _duplex_ws_gw(ws: Any) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "hud-duplex",
+                    "live_steering": True,
+                    "duplex_streaming": True,
+                }
+            )
+        )
+        seq = 0
+        goal_text = ""
+        turn_n = 0
+        steered_once = False
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                goal_text = str(msg.get("goal") or "")
+                goal_starts.append(goal_text)
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "hud-duplex",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+                if msg.get("trigger") == "passive":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "turn.silent",
+                                "session_id": "hud-duplex",
+                                "revision": 1,
+                                "frame_seq": seq,
+                            }
+                        )
+                    )
+            elif mtype == "goal.barge_in":
+                barge_seen.set()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.barge_in.ack",
+                            "session_id": "hud-duplex",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.resume":
+                resume_seen.set()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.resumed",
+                            "session_id": "hud-duplex",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.steer":
+                steered_once = True
+                steer_events.append(msg)
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.steered",
+                            "session_id": "hud-duplex",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "turn.request":
+                turn_n += 1
+                if goal_text == "空闲补发任务":
+                    act: dict[str, Any] = (
+                        {"action": "click", "x": 500, "y": 500}
+                        if turn_n == 1
+                        else {"action": "done", "reason": "fallback_started_ok"}
+                    )
+                elif not steered_once:
+                    if turn_n == 1:
+                        wait_started.set()
+                        act = {"action": "wait", "duration_ms": 5000}
+                    elif turn_n == 2:
+                        # Trigger confirmation modal -> barge_in yields safely without killing run.
+                        act = {"action": "hotkey", "keys": ["cmd", "q"]}
+                    else:
+                        # Second confirmation modal -> task.steer yields safely and redirects.
+                        act = {"action": "hotkey", "keys": ["cmd", "w"]}
+                elif turn_n <= 4:
+                    act = {"action": "click", "x": 500, "y": 500}
+                else:
+                    act = {"action": "done", "reason": "steered_done"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "hud-duplex",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"hud-{turn_n}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    runtime = VirtualDesktopRuntime()
+    state_dir = tmp_path / "hud_steer_state"
+    async with ws_lib.serve(_duplex_ws_gw, "127.0.0.1", 0) as gw_srv:
+        gw_port = gw_srv.sockets[0].getsockname()[1]
+        ui_cfg = replace(
+            AppSettings(),
+            gateway=GatewaySettings(max_fps=15.0),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=SafetySettings(mode="supervised", max_steps=10),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: runtime,
+            state_dir=state_dir,
+        )
+        cur_rev = ui_app.state.mysky_ui_store.get().revision
+        ui_app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur_rev, record_session=True)
+        )
+        ui_server = uvicorn.Server(
+            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        ui_task = asyncio.create_task(ui_server.serve())
+        while not ui_server.started:
+            await asyncio.sleep(0.01)
+        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+        token = ui_app.state.mysky_ui_token
+
+        try:
+            async with ws_lib.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud",
+                additional_headers={UI_TOKEN_HEADER: token},
+            ) as ws:
+                snap = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                assert snap["type"] == "snapshot"
+                assert snap["status"]["state"] == "idle"
+                assert snap["status"]["barge_in"] is False
+
+                async def _recv_until(pred: Any) -> list[dict[str, Any]]:
+                    bag: list[dict[str, Any]] = []
+                    for _ in range(40):
+                        ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=4.0))
+                        bag.append(ev)
+                        if pred(ev):
+                            return bag
+                    raise AssertionError(f"Expected event not received; saw: {bag}")
+
+                await ws.send(json.dumps({"type": "task.start", "goal": "初始任务"}))
+                await asyncio.wait_for(wait_started.wait(), timeout=3.0)
+                await asyncio.sleep(0.05)
+
+                # A) Barge-in & resume during WAIT keeps task alive and toggles status.barge_in.
+                await ws.send(json.dumps({"type": "task.barge_in"}))
+                await asyncio.wait_for(barge_seen.wait(), timeout=2.0)
+                ev_barge = await _recv_until(
+                    lambda e: e.get("type") == "status" and e["status"].get("barge_in") is True
+                )
+                assert ev_barge[-1]["status"]["state"] == "running"
+
+                await ws.send(json.dumps({"type": "task.resume"}))
+                await asyncio.wait_for(resume_seen.wait(), timeout=2.0)
+                await _recv_until(
+                    lambda e: e.get("type") == "status" and e["status"].get("barge_in") is False
+                )
+
+                # B) First confirm.request -> task.barge_in safely denies confirm without killing run.
+                await _recv_until(lambda e: e.get("type") == "confirm.request")
+                await ws.send(json.dumps({"type": "task.barge_in"}))
+                ev_cfm_barge = await _recv_until(
+                    lambda e: e.get("type") == "status" and e["status"].get("barge_in") is True
+                )
+                assert any(
+                    e.get("type") == "confirm.resolved" and e.get("approved") is False
+                    for e in ev_cfm_barge
+                )
+                assert ev_cfm_barge[-1]["status"]["state"] == "running"
+                await ws.send(json.dumps({"type": "task.resume"}))
+
+                # C) Second confirm.request -> task.steer safely yields confirm & steers in-place.
+                await _recv_until(lambda e: e.get("type") == "confirm.request")
+                steer_text = "别关窗口，直接点确认"
+                await ws.send(json.dumps({"type": "task.steer", "text": steer_text}))
+                ev_done = await _recv_until(
+                    lambda e: e.get("type") == "status" and e["status"].get("state") == "idle"
+                )
+                assert any(
+                    e.get("type") == "confirm.resolved" and e.get("approved") is False
+                    for e in ev_done
+                )
+                assert any(
+                    e.get("type") == "notice"
+                    and e.get("kind") == "action"
+                    and e.get("text") == f"已实时纠偏：{steer_text}"
+                    for e in ev_done
+                )
+                assert any(e.get("type") == "notice" and e.get("kind") == "done" for e in ev_done)
+                assert ev_done[-1]["status"]["barge_in"] is False
+                assert runtime.hotkeys == []
+                assert runtime.buttons[0].clicked_count == 1
+                assert len(steer_events) == 1
+                assert steer_events[0]["revision"] == 1
+                assert steer_events[0]["text"] == steer_text
+
+                # Verify trace recorded goal.steer without leaking raw steering text.
+                trace_files = sorted((state_dir / "sessions").glob("run-*.jsonl"))
+                assert trace_files
+                raw_trace = trace_files[-1].read_text(encoding="utf-8")
+                assert steer_text not in raw_trace
+                trace_rows = [json.loads(line) for line in raw_trace.splitlines()]
+                assert any(
+                    r.get("event") == "goal.steer" and r.get("steer_len") == len(steer_text)
+                    for r in trace_rows
+                )
+
+                # D) Idle race: task.steer when no task is active seamlessly falls back to start_goal.
+                await ws.send(json.dumps({"type": "task.steer", "text": "空闲补发任务"}))
+                ev_fb = await _recv_until(
+                    lambda e: e.get("type") == "notice" and e.get("kind") == "done"
+                )
+                assert ev_fb[-1]["text"] == "fallback_started_ok"
+                assert runtime.buttons[0].clicked_count == 2
+                assert goal_starts == ["初始任务", "空闲补发任务"]
+        finally:
+            ui_server.should_exit = True
+            await ui_task

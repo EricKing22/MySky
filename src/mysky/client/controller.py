@@ -20,7 +20,7 @@ from subprocess import (
 from subprocess import (
     TimeoutExpired as _SubprocessTimeoutError,
 )
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 
@@ -46,10 +46,18 @@ class _DispatchOutcome(str, Enum):
     DISPATCHED = "dispatched"
     CANCELLED = "cancelled"
     BLOCKED = "blocked"
+    PREEMPTED = "preempted"
+
+
+class _DispatchPreempted(DispatchAborted):
+    """Raised mid-dispatch when live barge-in or steering preempts before input lands."""
+
+    def __init__(self, reason: str = "preempted") -> None:
+        super().__init__("cancelled", reason)
 
 
 class _RunToken:
-    """Per-run isolated cancellation & safety state bridging asyncio tasks and worker threads."""
+    """Per-run isolated cancellation, safety, and live-steering state."""
 
     def __init__(
         self,
@@ -65,6 +73,23 @@ class _RunToken:
         self.monitor = monitor
         self.flag = threading.Event()
         self.event = asyncio.Event()
+        self._state_lock = threading.Lock()
+        self.barge_in_active: bool = False
+        self.steering_queue: list[str] = []
+        self.steer_wakeup = asyncio.Event()
+
+    def _signal_steer_wakeup(self) -> None:
+        if not self.loop.is_closed():
+            try:
+                if asyncio.get_running_loop() is self.loop:
+                    self.steer_wakeup.set()
+                    return
+            except RuntimeError:
+                pass
+            with contextlib.suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self.steer_wakeup.set)
+        else:
+            self.steer_wakeup.set()
 
     def cancel(self) -> None:
         if not self.flag.is_set():
@@ -77,6 +102,58 @@ class _RunToken:
 
     def is_cancelled(self) -> bool:
         return self.flag.is_set()
+
+    def request_barge_in(self) -> bool:
+        with self._state_lock:
+            if self.flag.is_set():
+                return False
+            self.barge_in_active = True
+        self._signal_steer_wakeup()
+        return True
+
+    def resume_after_barge_in(self) -> bool:
+        with self._state_lock:
+            if self.flag.is_set() or not self.barge_in_active:
+                return False
+            self.barge_in_active = False
+        self._signal_steer_wakeup()
+        return True
+
+    def clear_barge_in(self) -> bool:
+        with self._state_lock:
+            was_active = self.barge_in_active
+            self.barge_in_active = False
+            return was_active
+
+    def enqueue_steer(self, text: str) -> bool:
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        with self._state_lock:
+            if self.flag.is_set():
+                return False
+            self.steering_queue.append(clean)
+            self.barge_in_active = False
+        self._signal_steer_wakeup()
+        return True
+
+    def is_barge_in_active(self) -> bool:
+        with self._state_lock:
+            return self.barge_in_active
+
+    def has_pending_steer(self) -> bool:
+        with self._state_lock:
+            return bool(self.steering_queue)
+
+    def has_barge_in_or_steer(self) -> bool:
+        with self._state_lock:
+            return self.barge_in_active or bool(self.steering_queue)
+
+    def pop_all_steers(self) -> list[str]:
+        with self._state_lock:
+            items = list(self.steering_queue)
+            self.steering_queue.clear()
+            return items
 
 
 _CURRENT_RUN_TOKEN: contextvars.ContextVar[_RunToken | None] = contextvars.ContextVar(
@@ -103,12 +180,17 @@ class _GoalLoopState:
     guard: SafetyGuard
     platform_os: str
     session_id: str = ""
+    supports_live_steering: bool = False
+    supports_duplex_streaming: bool = False
+    duplex_mode: str = ""
     receipts: list[ExecutionReceipt] = field(default_factory=list)
     consecutive_noops: int = 0
     succeeded_mutating_steps: int = 0
     title_reobserve_count: int = 0
     force_reobserve: bool = False
     reobserve_identity: tuple[str, str, str] | None = None
+    prefetched_proposal: tuple[FrameRecord, str, DesktopAction] | None = None
+    drain_stale_wire: bool = False
 
     @property
     def revision(self) -> int:
@@ -133,6 +215,7 @@ class _StepDispatchResult:
     post_takeover: str = ""
     summary: ControllerRunSummary | None = None
     reobserve: bool = False
+    preempted: bool = False
 
 
 class ScreenMonitor:
@@ -213,11 +296,13 @@ class MySkyController:
         *,
         confirm_callback: Callable[[DesktopAction, str], bool] | None = None,
         on_step: Callable[[int, DesktopAction, ExecutionReceipt], None] | None = None,
+        on_barge_in_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.runtime = runtime
         self.settings = settings
         self._confirm_callback = confirm_callback
         self._on_step = on_step
+        self._on_barge_in_change = on_barge_in_change
         self.guard = self._new_guard()
         self.monitor = self._new_monitor()
         self.revision = 0
@@ -250,53 +335,150 @@ class MySkyController:
         if token is not None:
             token.cancel()
 
+    def barge_in(self) -> bool:
+        """Pause the active run for live voice interruption without cancelling or bumping revision."""
+        with self._lock:
+            token = self._active_token
+        if token is None:
+            return False
+        return token.request_barge_in()
+
+    def resume_after_barge_in(self) -> bool:
+        """Resume an active run that was paused via `barge_in()`."""
+        with self._lock:
+            token = self._active_token
+        if token is None:
+            return False
+        return token.resume_after_barge_in()
+
+    def steer_goal(self, text: str) -> bool:
+        """Queue a live steering instruction for the active run without resetting the session."""
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        with self._lock:
+            token = self._active_token
+        if token is None:
+            return False
+        return token.enqueue_steer(clean)
+
+    def _bump_token_revision(self, token: _RunToken) -> int:
+        with self._lock:
+            self.revision += 1
+            token.revision = self.revision
+            return token.revision
+
     def _is_cancelled(self, active_rev: int, token: _RunToken | None = None) -> bool:
         tok = token if token is not None else _CURRENT_RUN_TOKEN.get()
         if tok is not None:
             return tok.is_cancelled() or active_rev != tok.revision
         return active_rev != self.revision
 
-    async def _sleep_or_cancel(self, seconds: float) -> bool:
-        """Sleep up to `seconds`, returning True immediately if the current run is cancelled."""
-        tok = _CURRENT_RUN_TOKEN.get()
-        if seconds <= 0.0:
-            return tok.is_cancelled() if tok is not None else False
-        if tok is None:
-            await asyncio.sleep(seconds)
-            return False
-        if tok.is_cancelled():
-            return True
-        try:
-            await asyncio.wait_for(tok.event.wait(), timeout=seconds)
-            return True
-        except asyncio.TimeoutError:
-            return tok.is_cancelled()
-
-    async def _recv_or_cancel(self, ws: Any, token: _RunToken) -> dict[str, Any] | None:
-        """Await the next gateway JSON frame unless this run is cancelled first."""
-        if token.is_cancelled():
-            return None
-        recv_task = asyncio.create_task(ws.recv())
+    @staticmethod
+    async def _await_token_events(token: _RunToken, timeout: float | None) -> bool:
+        """Wait for cancel or steer wakeup up to `timeout`; return True if an event fired."""
         cancel_task = asyncio.create_task(token.event.wait())
+        steer_task = asyncio.create_task(token.steer_wakeup.wait())
         try:
             done, pending = await asyncio.wait(
-                {recv_task, cancel_task},
+                {cancel_task, steer_task},
+                timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if token.is_cancelled() or recv_task not in done:
-                return None
-            try:
-                parsed = json.loads(recv_task.result())
-            except (ValueError, TypeError):
-                return {"type": "error", "detail": "malformed gateway JSON"}
-            return parsed if isinstance(parsed, dict) else {}
+            return bool(done)
         finally:
-            for task in (recv_task, cancel_task):
+            for task in (cancel_task, steer_task):
                 if not task.done():
                     task.cancel()
+
+    async def _sleep_or_cancel(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning True immediately on cancel or live barge-in/steer."""
+        tok = _CURRENT_RUN_TOKEN.get()
+        if seconds <= 0.0:
+            return tok is not None and (tok.is_cancelled() or tok.has_barge_in_or_steer())
+        if tok is None:
+            await asyncio.sleep(seconds)
+            return False
+
+        deadline = asyncio.get_running_loop().time() + seconds
+        while True:
+            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+                return True
+            tok.steer_wakeup.clear()
+            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+                return True
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                return tok.is_cancelled() or tok.has_barge_in_or_steer()
+            fired = await self._await_token_events(tok, remaining)
+            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+                return True
+            if not fired:
+                return False
+
+    async def _recv_or_cancel(
+        self,
+        ws: Any,
+        token: _RunToken,
+        *,
+        preempt_on_steer: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Await the next gateway JSON frame unless cancelled, preempted, or timed out."""
+        deadline = (asyncio.get_running_loop().time() + timeout) if timeout is not None else None
+        while True:
+            if token.is_cancelled():
+                return None
+            if preempt_on_steer:
+                token.steer_wakeup.clear()
+                if token.has_barge_in_or_steer():
+                    return None
+            remaining: float | None = None
+            if deadline is not None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0.0:
+                    return None
+
+            recv_task = asyncio.create_task(ws.recv())
+            cancel_task = asyncio.create_task(token.event.wait())
+            wait_set: set[asyncio.Task[Any]] = {recv_task, cancel_task}
+            steer_task: asyncio.Task[Any] | None = None
+            if preempt_on_steer:
+                steer_task = asyncio.create_task(token.steer_wakeup.wait())
+                wait_set.add(steer_task)
+            try:
+                done, pending = await asyncio.wait(
+                    wait_set,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                for task in wait_set:
+                    if not task.done():
+                        task.cancel()
+
+            if token.is_cancelled():
+                return None
+            if recv_task in done:
+                raw_msg = recv_task.result()
+                if preempt_on_steer and token.has_barge_in_or_steer():
+                    return None
+                try:
+                    parsed = json.loads(raw_msg)
+                except (ValueError, TypeError):
+                    return {"type": "error", "detail": "malformed gateway JSON"}
+                return parsed if isinstance(parsed, dict) else {}
+            if steer_task is not None and steer_task in done:
+                if token.has_barge_in_or_steer():
+                    return None
+                continue
+            return None
 
     async def _acquire_step_frame(
         self, step: int, active_rev: int, *, force: bool = False
@@ -305,14 +487,18 @@ class MySkyController:
         tok = _CURRENT_RUN_TOKEN.get()
         monitor = (tok.monitor if tok is not None else None) or self.monitor
         if step == 1 and not force:
+            if tok is not None and tok.has_barge_in_or_steer():
+                return None
             return await asyncio.to_thread(monitor.capture_now)
         while not self._is_cancelled(active_rev):
+            if tok is not None and tok.has_barge_in_or_steer():
+                return None
             wait_s = monitor.time_until_next_poll()
             if wait_s > 0.0:
                 if await self._sleep_or_cancel(wait_s):
                     return None
                 continue
-            if self._is_cancelled(active_rev):
+            if self._is_cancelled(active_rev) or (tok is not None and tok.has_barge_in_or_steer()):
                 return None
             if force:
                 return await asyncio.to_thread(monitor.capture_now)
@@ -453,6 +639,18 @@ class MySkyController:
     _ZERO_PROGRESS_GENERIC_NOOP_REASONS = frozenset(
         {"", "noop", "noop_settled", "done", "completed"}
     )
+    _BARGE_IN_AUTO_RESUME_S = 20.0
+    _STEER_ACK_TIMEOUT_S = 5.0
+    _STALE_PREEMPT_WIRE_TYPES = frozenset(
+        {
+            "frame.ack",
+            "turn.silent",
+            "action.proposal",
+            "turn.ignored",
+            "goal.barge_in.ack",
+            "goal.resumed",
+        }
+    )
 
     @staticmethod
     def _is_transient_focus_handoff(fg: WindowInfo) -> bool:
@@ -553,6 +751,8 @@ class MySkyController:
         def _evaluate(fg: WindowInfo) -> tuple[_DispatchOutcome, str] | None:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
             if self._window_is_protected(guard, fg) is not None:
                 return _DispatchOutcome.BLOCKED, self._PROTECTED_FOREGROUND
             if fg.readable:
@@ -602,14 +802,20 @@ class MySkyController:
 
         deadline = time.monotonic() + self._FOCUS_HANDOFF_SETTLE_S
         while time.monotonic() < deadline and not token.is_cancelled():
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
             time.sleep(min(self._FOCUS_HANDOFF_POLL_S, max(0.0, deadline - time.monotonic())))
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
             res = _poll_once()
             if res is not None:
                 return res
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, "cancelled"
+        if token.has_barge_in_or_steer():
+            return _DispatchOutcome.PREEMPTED, "preempted"
         return _DispatchOutcome.BLOCKED, self._UNVERIFIED_FOREGROUND
 
     @staticmethod
@@ -755,19 +961,27 @@ class MySkyController:
         while attempt < 1 + self._DISPATCH_STALE_RETRIES:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
 
             ptr_before = self.runtime.pointer_position()
             t_after_ptr1 = time.monotonic()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
 
             fg = self.runtime.foreground_window()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
 
             ptr_after = self.runtime.pointer_position()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, "preempted"
 
             win_err = self._validate_live_window(
                 guard,
@@ -854,6 +1068,7 @@ class MySkyController:
         post_ptr = self.runtime.pointer_position()
         if (
             token.is_cancelled()
+            or token.has_barge_in_or_steer()
             or post_ptr is None
             or pre_ptr is None
             or _is_settled_or_moved(post_ptr)
@@ -861,9 +1076,13 @@ class MySkyController:
             return post_ptr
         last_seen: tuple[int, int] = post_ptr
         deadline = time.monotonic() + self._POST_DISPATCH_SETTLE_S
-        while time.monotonic() < deadline and not token.is_cancelled():
+        while (
+            time.monotonic() < deadline
+            and not token.is_cancelled()
+            and not token.has_barge_in_or_steer()
+        ):
             time.sleep(min(self._POST_DISPATCH_POLL_S, max(0.0, deadline - time.monotonic())))
-            if token.is_cancelled():
+            if token.is_cancelled() or token.has_barge_in_or_steer():
                 break
             next_ptr = self.runtime.pointer_position()
             if next_ptr is None:
@@ -872,6 +1091,22 @@ class MySkyController:
             if _is_settled_or_moved(next_ptr):
                 return next_ptr
         return last_seen
+
+    @staticmethod
+    def _classify_dispatch_abort(
+        exc: DispatchAborted, token: _RunToken
+    ) -> tuple[_DispatchOutcome, str]:
+        if token.is_cancelled():
+            return _DispatchOutcome.CANCELLED, "cancelled"
+        if (
+            isinstance(exc, _DispatchPreempted)
+            or exc.reason == "preempted"
+            or token.has_barge_in_or_steer()
+        ):
+            return _DispatchOutcome.PREEMPTED, "preempted"
+        if exc.kind == "cancelled":
+            return _DispatchOutcome.CANCELLED, exc.reason
+        return _DispatchOutcome.BLOCKED, exc.reason
 
     def _prepare_action_sync(
         self,
@@ -890,17 +1125,15 @@ class MySkyController:
                 f"blocked: display bounds query failed ({self._safe_error_code(exc)})",
             )
         cancel_prep: dict[str, Any] = {
-            "_is_cancelled": token.is_cancelled,
+            "_is_cancelled": lambda: token.is_cancelled() or token.has_barge_in_or_steer(),
             "_expected_window": bound_window,
         }
         try:
             with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(cancel_prep):
                 prep = self.runtime.prepare_action(action)
         except DispatchAborted as exc:
-            outcome = (
-                _DispatchOutcome.CANCELLED if exc.kind == "cancelled" else _DispatchOutcome.BLOCKED
-            )
-            return outcome, None, {}, exc.reason
+            outcome, reason = self._classify_dispatch_abort(exc, token)
+            return outcome, None, {}, reason
         except Exception as exc:
             return (
                 _DispatchOutcome.BLOCKED,
@@ -924,6 +1157,8 @@ class MySkyController:
         guard = token.guard or self.guard
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, None, "cancelled"
+        if token.has_barge_in_or_steer():
+            return _DispatchOutcome.PREEMPTED, None, "preempted"
 
         is_mutating = action.kind not in READ_ONLY_ACTIONS
         require_wid = is_mutating and self.runtime.requires_stable_window_id()
@@ -942,9 +1177,12 @@ class MySkyController:
         def _recheck_mid_dispatch(expected_moved_ptr: tuple[int, int] | None) -> None:
             if token.is_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
-            settled_anchor: tuple[int, int] | None = None
             if expected_moved_ptr is not None:
                 guard.record_dispatched_pointer(expected_moved_ptr)
+            if token.has_barge_in_or_steer():
+                raise _DispatchPreempted("preempted")
+            settled_anchor: tuple[int, int] | None = None
+            if expected_moved_ptr is not None:
                 settled_ptr = self._wait_for_dispatched_pointer_sync(
                     guard,
                     pre_ptr=last_pre_ptr[0],
@@ -952,6 +1190,8 @@ class MySkyController:
                 )
                 if token.is_cancelled():
                     raise DispatchAborted("cancelled", "cancelled")
+                if token.has_barge_in_or_steer():
+                    raise _DispatchPreempted("preempted")
                 if guard.detect_human_takeover(settled_ptr):
                     raise DispatchAborted(
                         "blocked", "Human pointer takeover detected; yielding control"
@@ -965,8 +1205,10 @@ class MySkyController:
                 require_window_id=require_wid,
                 anchor_ptr=settled_anchor,
             )
-            if status is _DispatchOutcome.CANCELLED:
-                raise DispatchAborted("cancelled", detail)
+            if status is _DispatchOutcome.CANCELLED or token.is_cancelled():
+                raise DispatchAborted("cancelled", "cancelled" if token.is_cancelled() else detail)
+            if status is _DispatchOutcome.PREEMPTED or token.has_barge_in_or_steer():
+                raise _DispatchPreempted("preempted")
             if status is _DispatchOutcome.DISPATCHED:
                 return
             if detail == self._TITLE_CHANGED_PRE_DISPATCH:
@@ -974,7 +1216,7 @@ class MySkyController:
             raise DispatchAborted("blocked", detail)
 
         pinned_prep["_recheck"] = _recheck_mid_dispatch
-        pinned_prep["_is_cancelled"] = token.is_cancelled
+        pinned_prep["_is_cancelled"] = lambda: token.is_cancelled() or token.has_barge_in_or_steer()
 
         with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(pinned_prep):
             try:
@@ -995,17 +1237,21 @@ class MySkyController:
                 return status, None, detail
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, None, "preempted"
             last_pre_ptr[0] = sampled_ptr[-1] if sampled_ptr else None
 
             try:
                 receipt = self.runtime.dispatch(action, action_id)
             except DispatchAborted as exc:
-                outcome = (
-                    _DispatchOutcome.CANCELLED
-                    if exc.kind == "cancelled"
-                    else _DispatchOutcome.BLOCKED
-                )
-                return outcome, None, exc.reason
+                outcome, reason = self._classify_dispatch_abort(exc, token)
+                return outcome, None, reason
+
+        if not receipt.ok:
+            if token.is_cancelled():
+                return _DispatchOutcome.CANCELLED, None, "cancelled"
+            if token.has_barge_in_or_steer():
+                return _DispatchOutcome.PREEMPTED, None, "preempted"
 
         # Update only this run's isolated baseline using the deterministic dispatched target —
         # never blindly trust a post-dispatch readback that may already reflect human takeover.
@@ -1017,7 +1263,11 @@ class MySkyController:
                 pre_ptr=last_pre_ptr[0],
                 token=token,
             )
-            if not token.is_cancelled() and guard.detect_human_takeover(post_ptr):
+            if (
+                not token.is_cancelled()
+                and not token.has_barge_in_or_steer()
+                and guard.detect_human_takeover(post_ptr)
+            ):
                 return (
                     _DispatchOutcome.DISPATCHED,
                     receipt,
@@ -1044,6 +1294,264 @@ class MySkyController:
             return {"Authorization": f"Bearer {self.settings.gateway.auth_token}"}
         return {}
 
+    @staticmethod
+    def _is_older_frame_seq(msg: dict[str, Any], current_seq: int) -> bool:
+        raw = msg.get("frame_seq")
+        return isinstance(raw, int) and not isinstance(raw, bool) and raw < current_seq
+
+    @staticmethod
+    def _build_goal_set_payload(state: _GoalLoopState) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "goal.set",
+            "goal": state.goal,
+            "revision": state.revision,
+        }
+        if state.platform_os:
+            payload["platform_os"] = state.platform_os
+        if state.supports_duplex_streaming:
+            payload["stream_frames"] = True
+        if state.duplex_mode:
+            payload["duplex_mode"] = state.duplex_mode
+        return payload
+
+    @staticmethod
+    def _build_frame_push_payload(
+        frame: FrameRecord, *, trigger: str | None = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "frame.push",
+            "frame_seq": frame.frame_seq,
+            "captured_ms": frame.captured_ms,
+            "width": frame.width,
+            "height": frame.height,
+            "digest": frame.digest,
+            "window_title": frame.window_title,
+            "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
+        }
+        if trigger is not None:
+            payload["trigger"] = trigger
+        return payload
+
+    def _parse_proposal_msg(
+        self,
+        msg: dict[str, Any],
+        state: _GoalLoopState,
+        *,
+        frame_seq: int,
+        fallback_action_id: str,
+    ) -> tuple[tuple[str, DesktopAction] | None, str | None]:
+        prop_err = self._expect_wire(
+            msg,
+            "action.proposal",
+            session_id=state.session_id,
+            revision=state.revision,
+            frame_seq=frame_seq,
+        )
+        if prop_err is not None:
+            return None, prop_err
+        try:
+            action_raw = msg.get("action")
+            if not isinstance(action_raw, dict):
+                raise ProtocolError("Proposal missing 'action' object")
+            action = DesktopAction.from_dict(action_raw)
+        except ProtocolError as exc:
+            return None, str(exc)
+        action_id = str(msg.get("action_id") or fallback_action_id)
+        return (action_id, action), None
+
+    async def _recv_expected_ack(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        expected_type: str,
+        *,
+        revision: int,
+        require_session_id: bool = False,
+    ) -> str | None:
+        """Consume gateway control ack while draining stale async frames/proposals."""
+        deadline = asyncio.get_running_loop().time() + self._STEER_ACK_TIMEOUT_S
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                return f"timeout waiting for {expected_type}"
+            msg = await self._recv_or_cancel(
+                ws, state.token, preempt_on_steer=False, timeout=remaining
+            )
+            if state.token.is_cancelled():
+                return "cancelled"
+            if msg is None:
+                return f"timeout waiting for {expected_type}"
+            mtype = msg.get("type")
+            if mtype == expected_type:
+                check_sid = (
+                    state.session_id
+                    if require_session_id or msg.get("session_id") is not None
+                    else None
+                )
+                check_rev = (
+                    revision if require_session_id or msg.get("revision") is not None else None
+                )
+                return self._expect_wire(
+                    msg, expected_type, session_id=check_sid, revision=check_rev
+                )
+            if mtype in self._STALE_PREEMPT_WIRE_TYPES:
+                continue
+            return f"unexpected type {mtype!r} ({msg.get('detail') or 'no detail'})"
+
+    @staticmethod
+    def _barge_in_exit_reason(
+        token: _RunToken,
+    ) -> Literal["cancelled", "steered", "resumed"] | None:
+        if token.is_cancelled():
+            return "cancelled"
+        if token.has_pending_steer():
+            return "steered"
+        if not token.is_barge_in_active():
+            return "resumed"
+        return None
+
+    async def _wait_during_barge_in(
+        self, token: _RunToken, timeout_s: float
+    ) -> Literal["cancelled", "steered", "resumed", "timeout"]:
+        """Suspend while `barge_in_active` until steer, resume, cancel, or safety timeout."""
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            reason = self._barge_in_exit_reason(token)
+            if reason is not None:
+                return reason
+            token.steer_wakeup.clear()
+            reason = self._barge_in_exit_reason(token)
+            if reason is not None:
+                return reason
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                return "timeout"
+            fired = await self._await_token_events(token, remaining)
+            if not fired:
+                return self._barge_in_exit_reason(token) or "timeout"
+
+    async def _send_control_and_ack(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        payload: dict[str, Any],
+        expected_type: str,
+        steps_done: int,
+        *,
+        revision: int | None = None,
+        require_session_id: bool = False,
+    ) -> ControllerRunSummary | None:
+        await ws.send(json.dumps(payload))
+        ack_err = await self._recv_expected_ack(
+            ws,
+            state,
+            expected_type,
+            revision=state.revision if revision is None else revision,
+            require_session_id=require_session_id,
+        )
+        if ack_err == "cancelled":
+            return await self._cancel_run(ws, state, steps_done)
+        if ack_err is not None:
+            return state.fail(steps_done, f"gateway_error: invalid {expected_type}: {ack_err}")
+        state.drain_stale_wire = False
+        return None
+
+    async def _handle_barge_in_pause(
+        self, ws: Any, state: _GoalLoopState, steps_done: int
+    ) -> ControllerRunSummary | None:
+        """Notify gateway of barge-in pause, await steer/resume/cancel, and resume cleanly."""
+        if state.supports_live_steering:
+            err = await self._send_control_and_ack(
+                ws,
+                state,
+                {"type": "goal.barge_in", "revision": state.revision},
+                "goal.barge_in.ack",
+                steps_done,
+            )
+            if err is not None:
+                return err
+
+        outcome = await self._wait_during_barge_in(state.token, self._BARGE_IN_AUTO_RESUME_S)
+        if outcome == "cancelled":
+            return await self._cancel_run(ws, state, steps_done)
+        if outcome == "steered":
+            return None
+        if outcome == "timeout":
+            state.token.clear_barge_in()
+            if self._on_barge_in_change is not None:
+                with contextlib.suppress(Exception):
+                    self._on_barge_in_change(False)
+            if state.token.has_pending_steer():
+                return None
+
+        if state.supports_live_steering:
+            err = await self._send_control_and_ack(
+                ws,
+                state,
+                {"type": "goal.resume", "revision": state.revision},
+                "goal.resumed",
+                steps_done,
+            )
+            if err is not None:
+                return err
+        state.force_reobserve = True
+        return None
+
+    async def _apply_pending_steering(
+        self, ws: Any, state: _GoalLoopState, steps_done: int
+    ) -> ControllerRunSummary | None:
+        """Apply queued steering text in-place (or degrade cleanly to `goal.set` on legacy gateways)."""
+        steers = state.token.pop_all_steers()
+        if not steers:
+            return None
+        steering_text = "; ".join(steers)
+        merged_goal = f"{state.goal} | {steering_text}"
+        state.goal = merged_goal[-2000:] if len(merged_goal) > 2000 else merged_goal
+        state.consecutive_noops = 0
+        state.title_reobserve_count = 0
+        state.reobserve_identity = None
+        state.force_reobserve = True
+        state.guard.reset_loop_state()
+
+        if state.supports_live_steering:
+            return await self._send_control_and_ack(
+                ws,
+                state,
+                {"type": "goal.steer", "revision": state.revision, "text": steering_text},
+                "goal.steered",
+                steps_done,
+            )
+
+        next_rev = self._bump_token_revision(state.token)
+        return await self._send_control_and_ack(
+            ws,
+            state,
+            self._build_goal_set_payload(state),
+            "goal.ack",
+            steps_done,
+            revision=next_rev,
+            require_session_id=True,
+        )
+
+    async def _handle_live_interrupt(
+        self, ws: Any, state: _GoalLoopState, steps_done: int
+    ) -> ControllerRunSummary | None:
+        """Process any pending barge-in pause and/or live steering updates before continuing."""
+        state.prefetched_proposal = None
+        while not state.token.is_cancelled():
+            if state.token.is_barge_in_active():
+                err_summary = await self._handle_barge_in_pause(ws, state, steps_done)
+                if err_summary is not None:
+                    return err_summary
+                continue
+            if state.token.has_pending_steer():
+                err_summary = await self._apply_pending_steering(ws, state, steps_done)
+                if err_summary is not None:
+                    return err_summary
+                continue
+            return None
+        return await self._cancel_run(ws, state, steps_done)
+
     async def _handshake_gateway(
         self, ws: Any, state: _GoalLoopState
     ) -> ControllerRunSummary | None:
@@ -1059,22 +1567,20 @@ class MySkyController:
             await ws.close(code=1000)
             raise RuntimeError(f"Gateway welcome handshake invalid 'session_id': {exc}") from exc
 
+        state.supports_live_steering = welcome.get("live_steering") is True
+        state.supports_duplex_streaming = welcome.get("duplex_streaming") is True
+
         raw_modes = welcome.get("duplex_modes")
         advertised_modes = (
             [str(m) for m in raw_modes if isinstance(m, str)] if isinstance(raw_modes, list) else []
         )
         desired_mode = self.settings.duplex.mode
-        goal_payload: dict[str, Any] = {
-            "type": "goal.set",
-            "goal": state.goal,
-            "revision": state.revision,
-        }
         if advertised_modes:
-            goal_payload["duplex_mode"] = desired_mode
+            state.duplex_mode = desired_mode
         elif desired_mode == "dual":
             return state.fail(0, "gateway_error: dual_mode_unsupported")
 
-        await ws.send(json.dumps(goal_payload))
+        await ws.send(json.dumps(self._build_goal_set_payload(state)))
         goal_ack = await self._recv_or_cancel(ws, state.token)
         if goal_ack is None:
             return await self._cancel_run(ws, state, 0)
@@ -1087,7 +1593,7 @@ class MySkyController:
 
     async def _prepare_step_observation(
         self, ws: Any, state: _GoalLoopState, step: int
-    ) -> tuple[FrameRecord | None, ControllerRunSummary | None]:
+    ) -> tuple[FrameRecord | None, ControllerRunSummary | None, bool]:
         """Acquire a stable, verified frame for `step`, handling Step 1 HUD focus handoff."""
         frame: FrameRecord | None = None
         settled_step1_focus = False
@@ -1097,8 +1603,12 @@ class MySkyController:
             cand = await self._acquire_step_frame(
                 step, state.revision, force=(attempt > 0 or state.force_reobserve)
             )
-            if cand is None or state.token.is_cancelled():
-                return None, await self._cancel_run(ws, state, step - 1)
+            if state.token.is_cancelled():
+                return None, await self._cancel_run(ws, state, step - 1), False
+            if state.token.has_barge_in_or_steer():
+                return None, None, True
+            if cand is None:
+                return None, await self._cancel_run(ws, state, step - 1), False
             frame_err = self._frame_window_violation(state.guard, cand)
             if frame_err == self._UNVERIFIED_FOREGROUND and step == 1 and not settled_step1_focus:
                 handoff = self._step1_handoff_target(cand)
@@ -1113,14 +1623,16 @@ class MySkyController:
                         source_app=source_app,
                     )
                     if settle_outcome is _DispatchOutcome.CANCELLED:
-                        return None, await self._cancel_run(ws, state, step - 1)
+                        return None, await self._cancel_run(ws, state, step - 1), False
+                    if settle_outcome is _DispatchOutcome.PREEMPTED:
+                        return None, None, True
                     if settle_outcome is _DispatchOutcome.BLOCKED:
-                        return None, state.fail(step - 1, settle_err)
+                        return None, state.fail(step - 1, settle_err), False
                     step1_bound_target = (target_id, target_owner)
                     state.force_reobserve = True
                     continue
             if frame_err is not None:
-                return None, state.fail(step - 1, frame_err)
+                return None, state.fail(step - 1, frame_err), False
             if step1_bound_target is not None:
                 bound_id, bound_owner = step1_bound_target
                 pre_owner = cand.pre_window_owner or cand.pre_window_app
@@ -1131,15 +1643,23 @@ class MySkyController:
                     or cand.window_id != bound_id
                     or post_owner != bound_owner
                 ):
-                    return None, state.fail(
-                        step - 1, "blocked: foreground window changed during screenshot capture"
+                    return (
+                        None,
+                        state.fail(
+                            step - 1, "blocked: foreground window changed during screenshot capture"
+                        ),
+                        False,
                     )
             if state.reobserve_identity is not None:
                 pre_id = (cand.pre_window_id, cand.pre_window_app, cand.pre_window_owner)
                 post_id = self._frame_window_identity(cand)
                 if pre_id != state.reobserve_identity or post_id != state.reobserve_identity:
-                    return None, state.fail(
-                        step - 1, "blocked: foreground window changed during re-observation"
+                    return (
+                        None,
+                        state.fail(
+                            step - 1, "blocked: foreground window changed during re-observation"
+                        ),
+                        False,
                     )
             if cand.window_stable:
                 frame = cand
@@ -1149,35 +1669,74 @@ class MySkyController:
         state.force_reobserve = False
         state.reobserve_identity = None
         if frame is None:
-            return None, state.fail(
-                step - 1, "blocked: foreground window changed during screenshot capture"
+            return (
+                None,
+                state.fail(
+                    step - 1, "blocked: foreground window changed during screenshot capture"
+                ),
+                False,
             )
-        return frame, None
+        return frame, None, False
+
+    async def _recv_step_wire_msg(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        *,
+        expected_type: str,
+        frame_seq: int,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Receive `expected_type` for `frame_seq`, draining stale async frames when needed."""
+        while True:
+            msg = await self._recv_or_cancel(ws, state.token, preempt_on_steer=True)
+            if state.token.is_cancelled():
+                return None, "cancelled"
+            if msg is None or state.token.has_barge_in_or_steer():
+                state.drain_stale_wire = True
+                return None, "preempted"
+            mtype = msg.get("type")
+            if (
+                state.supports_duplex_streaming
+                and mtype in {"frame.ack", "action.proposal", "turn.silent"}
+                and self._is_older_frame_seq(msg, frame_seq)
+            ):
+                continue
+            if state.drain_stale_wire:
+                if mtype == expected_type and self._is_older_frame_seq(msg, frame_seq):
+                    continue
+                if (
+                    mtype != expected_type
+                    and mtype in self._STALE_PREEMPT_WIRE_TYPES
+                    and (
+                        mtype not in {"frame.ack", "action.proposal"}
+                        or self._is_older_frame_seq(msg, frame_seq)
+                    )
+                ):
+                    continue
+            state.drain_stale_wire = False
+            return msg, "ok"
 
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
-    ) -> tuple[tuple[str, DesktopAction] | None, ControllerRunSummary | None]:
+    ) -> tuple[tuple[str, DesktopAction] | None, ControllerRunSummary | None, bool]:
         """Push the captured frame and validate the gateway's proposed action."""
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "frame.push",
-                    "frame_seq": frame.frame_seq,
-                    "captured_ms": frame.captured_ms,
-                    "width": frame.width,
-                    "height": frame.height,
-                    "digest": frame.digest,
-                    "window_title": frame.window_title,
-                    "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
-                }
-            )
+        trigger = "active" if state.supports_duplex_streaming else None
+        await ws.send(json.dumps(self._build_frame_push_payload(frame, trigger=trigger)))
+        frame_ack, status = await self._recv_step_wire_msg(
+            ws, state, expected_type="frame.ack", frame_seq=frame.frame_seq
         )
-        frame_ack = await self._recv_or_cancel(ws, state.token)
-        if frame_ack is None:
-            return None, await self._cancel_run(ws, state, step - 1)
+        if status == "cancelled":
+            return None, await self._cancel_run(ws, state, step - 1), False
+        if status == "preempted":
+            return None, None, True
+        assert frame_ack is not None
         fack_err = self._expect_wire(frame_ack, "frame.ack", frame_seq=frame.frame_seq)
         if fack_err is not None:
-            return None, state.fail(step - 1, f"gateway_error: invalid frame.ack: {fack_err}")
+            return (
+                None,
+                state.fail(step - 1, f"gateway_error: invalid frame.ack: {fack_err}"),
+                False,
+            )
 
         await ws.send(
             json.dumps(
@@ -1188,28 +1747,21 @@ class MySkyController:
                 }
             )
         )
-        reply = await self._recv_or_cancel(ws, state.token)
-        if reply is None or state.token.is_cancelled():
-            return None, await self._cancel_run(ws, state, step - 1)
+        reply, status = await self._recv_step_wire_msg(
+            ws, state, expected_type="action.proposal", frame_seq=frame.frame_seq
+        )
+        if status == "cancelled":
+            return None, await self._cancel_run(ws, state, step - 1), False
+        if status == "preempted":
+            return None, None, True
+        assert reply is not None
 
-        prop_err = self._expect_wire(
-            reply,
-            "action.proposal",
-            session_id=state.session_id,
-            revision=state.revision,
-            frame_seq=frame.frame_seq,
+        proposal, prop_err = self._parse_proposal_msg(
+            reply, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step}"
         )
         if prop_err is not None:
-            return None, state.fail(step, f"gateway_error: {prop_err}")
-        try:
-            action_raw = reply.get("action")
-            if not isinstance(action_raw, dict):
-                raise ProtocolError("Proposal missing 'action' object")
-            action = DesktopAction.from_dict(action_raw)
-        except ProtocolError as exc:
-            return None, state.fail(step, f"gateway_error: {exc}")
-        action_id = str(reply.get("action_id") or f"step-{step}")
-        return (action_id, action), None
+            return None, state.fail(step, f"gateway_error: {prop_err}"), False
+        return proposal, None, False
 
     async def _handle_reobserve_on_title_change(
         self,
@@ -1233,6 +1785,119 @@ class MySkyController:
             denied=False,
         )
 
+    async def _send_passive_frame_and_wait(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        step: int,
+        frame: FrameRecord,
+        deadline: float,
+    ) -> str | ControllerRunSummary:
+        """Push one passive frame during WAIT; buffer proactive proposal or continue on silent."""
+        await ws.send(json.dumps(self._build_frame_push_payload(frame, trigger="passive")))
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                state.drain_stale_wire = True
+                return "timeout"
+            msg = await self._recv_or_cancel(
+                ws, state.token, preempt_on_steer=True, timeout=remaining
+            )
+            if state.token.is_cancelled():
+                return "cancelled"
+            if state.token.has_barge_in_or_steer():
+                state.drain_stale_wire = True
+                return "preempted"
+            if msg is None:
+                state.drain_stale_wire = True
+                return "timeout"
+            mtype = msg.get("type")
+            if mtype == "frame.ack":
+                err = self._expect_wire(msg, "frame.ack", frame_seq=frame.frame_seq)
+                if err is not None:
+                    if self._is_older_frame_seq(msg, frame.frame_seq):
+                        continue
+                    return state.fail(step, f"gateway_error: invalid frame.ack: {err}")
+                continue
+            if mtype == "turn.silent":
+                if self._is_older_frame_seq(msg, frame.frame_seq):
+                    continue
+                return "silent"
+            if mtype == "action.proposal":
+                if self._is_older_frame_seq(msg, frame.frame_seq):
+                    continue
+                proposal, prop_err = self._parse_proposal_msg(
+                    msg, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step + 1}"
+                )
+                if prop_err is not None:
+                    return state.fail(step, f"gateway_error: {prop_err}")
+                assert proposal is not None
+                state.prefetched_proposal = (frame, proposal[0], proposal[1])
+                return "proposal"
+            if mtype == "turn.ignored":
+                continue
+            return state.fail(
+                step,
+                f"gateway_error: unexpected type {mtype!r} ({msg.get('detail') or 'no detail'})",
+            )
+
+    async def _wait_with_passive_frames(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        step: int,
+        action_id: str,
+        duration_s: float,
+    ) -> _StepDispatchResult | None:
+        """Observe screen changes at `max_fps` during WAIT and push passive duplex frames."""
+        monitor = state.token.monitor or self.monitor
+        deadline = asyncio.get_running_loop().time() + duration_s
+        while True:
+            if state.token.is_cancelled():
+                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+            if state.token.has_barge_in_or_steer():
+                return _StepDispatchResult(preempted=True)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                return None
+
+            wait_s = monitor.time_until_next_poll()
+            if wait_s > 0.0:
+                if await self._sleep_or_cancel(min(remaining, wait_s)):
+                    if state.token.is_cancelled():
+                        return _StepDispatchResult(
+                            summary=await self._cancel_run(ws, state, step - 1)
+                        )
+                    if state.token.has_barge_in_or_steer():
+                        return _StepDispatchResult(preempted=True)
+                continue
+
+            frame = await asyncio.to_thread(monitor.poll_changed)
+            if state.token.is_cancelled():
+                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+            if state.token.has_barge_in_or_steer():
+                return _StepDispatchResult(preempted=True)
+            if frame is None:
+                continue
+
+            frame_err = self._frame_window_violation(state.guard, frame)
+            if frame_err == self._PROTECTED_FOREGROUND:
+                return _StepDispatchResult(
+                    summary=await self._reject_action(ws, state, step, action_id, frame_err)
+                )
+            if frame_err is not None or not frame.window_stable:
+                continue
+
+            outcome = await self._send_passive_frame_and_wait(ws, state, step, frame, deadline)
+            if outcome in {"proposal", "timeout"}:
+                return None
+            if outcome == "cancelled":
+                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+            if outcome == "preempted":
+                return _StepDispatchResult(preempted=True)
+            if isinstance(outcome, ControllerRunSummary):
+                return _StepDispatchResult(summary=outcome)
+
     async def _dispatch_wait_action(
         self,
         ws: Any,
@@ -1243,22 +1908,42 @@ class MySkyController:
         live_title: str,
     ) -> _StepDispatchResult:
         t_wait = time.perf_counter()
-        if await self._sleep_or_cancel(action.duration_ms / 1000.0):
+        if state.supports_duplex_streaming:
+            early = await self._wait_with_passive_frames(
+                ws, state, step, action_id, action.duration_ms / 1000.0
+            )
+            if early is not None:
+                return early
+        elif await self._sleep_or_cancel(action.duration_ms / 1000.0):
+            if state.token.is_cancelled():
+                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+            if state.token.has_barge_in_or_steer():
+                return _StepDispatchResult(preempted=True)
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+
         post_status, post_detail = await asyncio.to_thread(
             self._sample_live_invariants_sync, live_title, state.token
         )
         if post_status is _DispatchOutcome.CANCELLED:
+            state.prefetched_proposal = None
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if post_status is _DispatchOutcome.PREEMPTED or state.token.has_barge_in_or_steer():
+            state.prefetched_proposal = None
+            return _StepDispatchResult(preempted=True)
         if post_status is _DispatchOutcome.BLOCKED:
+            state.prefetched_proposal = None
             return _StepDispatchResult(
                 summary=await self._reject_action(ws, state, step, action_id, post_detail)
             )
+        elapsed_ms = (time.perf_counter() - t_wait) * 1000.0
+        detail_ms = (
+            round(elapsed_ms) if state.prefetched_proposal is not None else action.duration_ms
+        )
         receipt = ExecutionReceipt(
             action_id=action_id,
             ok=True,
-            detail=f"waited {action.duration_ms}ms",
-            latency_ms=(time.perf_counter() - t_wait) * 1000.0,
+            detail=f"waited {detail_ms}ms",
+            latency_ms=elapsed_ms,
         )
         return _StepDispatchResult(receipt=receipt)
 
@@ -1272,10 +1957,17 @@ class MySkyController:
         action: DesktopAction,
     ) -> _StepDispatchResult:
         """Check live window/pointer/safety policy, confirm if needed, and execute one action."""
+        if state.token.is_cancelled():
+            return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if state.token.has_barge_in_or_steer():
+            return _StepDispatchResult(preempted=True)
+
         live_ptr = await asyncio.to_thread(self.runtime.pointer_position)
         live_fg = await asyncio.to_thread(self.runtime.foreground_window)
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if state.token.has_barge_in_or_steer():
+            return _StepDispatchResult(preempted=True)
 
         is_mutating = action.kind not in READ_ONLY_ACTIONS
         require_wid = is_mutating and self.runtime.requires_stable_window_id()
@@ -1315,6 +2007,9 @@ class MySkyController:
         )
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if state.token.has_barge_in_or_steer():
+            state.guard.restore_loop_state(loop_snapshot)
+            return _StepDispatchResult(preempted=True)
         if not verdict.allowed:
             return _StepDispatchResult(
                 summary=await self._reject_action(
@@ -1342,6 +2037,9 @@ class MySkyController:
         )
         if outcome is _DispatchOutcome.CANCELLED:
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if outcome is _DispatchOutcome.PREEMPTED:
+            state.guard.restore_loop_state(loop_snapshot)
+            return _StepDispatchResult(preempted=True)
         if outcome is _DispatchOutcome.BLOCKED:
             if (
                 detail == self._TITLE_CHANGED_PRE_DISPATCH
@@ -1463,29 +2161,53 @@ class MySkyController:
                     if handshake_err is not None:
                         return handshake_err
 
-                    for step in range(1, self.settings.safety.max_steps + 1):
+                    step = 1
+                    while step <= self.settings.safety.max_steps:
                         if token.is_cancelled():
                             return await self._cancel_run(ws, state, step - 1)
+                        if token.has_barge_in_or_steer():
+                            int_summary = await self._handle_live_interrupt(ws, state, step - 1)
+                            if int_summary is not None:
+                                return int_summary
+                            continue
 
-                        frame, obs_summary = await self._prepare_step_observation(ws, state, step)
-                        if obs_summary is not None:
-                            return obs_summary
-                        assert frame is not None
+                        if state.prefetched_proposal is not None:
+                            frame, action_id, action = state.prefetched_proposal
+                            state.prefetched_proposal = None
+                        else:
+                            (
+                                obs_frame,
+                                obs_summary,
+                                obs_preempted,
+                            ) = await self._prepare_step_observation(ws, state, step)
+                            if obs_summary is not None:
+                                return obs_summary
+                            if obs_preempted:
+                                continue
+                            assert obs_frame is not None
+                            frame = obs_frame
 
-                        proposal, prop_summary = await self._request_step_proposal(
-                            ws, state, step, frame
-                        )
-                        if prop_summary is not None:
-                            return prop_summary
-                        assert proposal is not None
-                        action_id, action = proposal
+                            (
+                                proposal,
+                                prop_summary,
+                                prop_preempted,
+                            ) = await self._request_step_proposal(ws, state, step, frame)
+                            if prop_summary is not None:
+                                return prop_summary
+                            if prop_preempted:
+                                continue
+                            assert proposal is not None
+                            action_id, action = proposal
 
                         dispatched = await self._evaluate_and_dispatch_action(
                             ws, state, step, frame, action_id, action
                         )
                         if dispatched.summary is not None:
                             return dispatched.summary
+                        if dispatched.preempted:
+                            continue
                         if dispatched.reobserve:
+                            step += 1
                             continue
                         assert dispatched.receipt is not None
 
@@ -1493,6 +2215,12 @@ class MySkyController:
                         if dispatched.post_takeover:
                             return state.fail(step, dispatched.post_takeover)
                         if action.kind in TERMINAL_ACTIONS:
+                            if (
+                                token.has_barge_in_or_steer()
+                                and step < self.settings.safety.max_steps
+                            ):
+                                step += 1
+                                continue
                             return ControllerRunSummary(
                                 goal=state.goal,
                                 completed=action.kind.value == "done",
@@ -1505,7 +2233,14 @@ class MySkyController:
                             state, step, action, dispatched.receipt
                         )
                         if noop_summary is not None:
+                            if (
+                                token.has_barge_in_or_steer()
+                                and step < self.settings.safety.max_steps
+                            ):
+                                step += 1
+                                continue
                             return noop_summary
+                        step += 1
                 except BaseException:
                     # Cancel synchronously before `ws.__aexit__` awaits close so worker threads abort immediately.
                     token.cancel()

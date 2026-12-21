@@ -84,10 +84,14 @@ class SafetyGuard:
     def record_dispatched_pointer(self, pointer_px: tuple[int, int] | None) -> None:
         self._last_pointer_px = pointer_px
 
-    def reset_task_state(self) -> None:
-        self._last_pointer_px = None
+    def reset_loop_state(self) -> None:
+        """Reset repeated-action loop counters while preserving pointer baseline and policy."""
         self._last_loop_signature = None
         self._repeat_action_count = 0
+
+    def reset_task_state(self) -> None:
+        self._last_pointer_px = None
+        self.reset_loop_state()
 
     def snapshot_loop_state(self) -> LoopStateSnapshot:
         return (self._last_loop_signature, self._repeat_action_count)
