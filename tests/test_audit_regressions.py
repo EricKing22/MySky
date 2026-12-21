@@ -1575,7 +1575,9 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
                 return SimpleNamespace(returncode=1, stdout="")
             app_name = "1Password" if case == "app" else "Editor"
             title = "1Password" if case == "title" else "ordinary"
-            return SimpleNamespace(returncode=0, stdout=f"{app_name}\t42\t9001\t{title}\n")
+            return SimpleNamespace(
+                returncode=0, stdout=f"{app_name}\t42\t9001\t{title}\tcom.example.Editor\n"
+            )
 
         cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
         rt = _FrameRt()
@@ -1657,7 +1659,10 @@ async def test_real_platform_window_identity_and_protected_frame_blocking() -> N
                     _switch_to_b()
                 if phase == "no_id":
                     return SimpleNamespace(returncode=0, stdout=f"{app_name}, {title}\n")
-                return SimpleNamespace(returncode=0, stdout=f"{app_name}\t42\t{wid}\t{title}\n")
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{app_name}\t42\t{wid}\t{title}\tcom.apple.TextEdit\n",
+                )
             targets.append(active)
             return SimpleNamespace(returncode=0, stdout="")
 
@@ -2026,14 +2031,16 @@ async def test_macos_inprocess_enum_race_strict_window_match_and_applescript_ids
     for m in ("clean", "during_final_list", "no_row", "lost_capture_id"):
         await _mac_mode_trial(m)
 
-    # 2. AppleScript malformed PID / missing value must be unreadable; missing/legacy ID must yield empty window_id.
+    # 2. AppleScript malformed PID / missing value / missing bundle_id must fail closed;
+    #    valid PID + bundle_id without AXWindowNumber stays readable with empty window_id.
     rt_as = LocalDesktopRuntime()
     rt_as.system = "darwin"
     for bad_out, expect_readable in (
-        ("Editor\tmalformed\t701\tordinary\n", False),
-        ("Editor\t42\tmissing value\tordinary\n", False),
-        ("Editor\t42\t\tordinary\n", True),
-        ("Editor, ordinary\n", True),
+        ("Editor\tmalformed\t701\tordinary\tcom.example.Editor\n", False),
+        ("Editor\t42\tmissing value\tordinary\tcom.example.Editor\n", False),
+        ("Editor\t42\t\tordinary\tcom.example.Editor\n", True),
+        ("Editor\t42\t\tordinary\n", False),
+        ("Editor, ordinary\n", False),
     ):
         with (
             patch.dict(sys.modules, {"AppKit": None, "Quartz": None}),
@@ -3866,16 +3873,36 @@ async def test_macos_frontmost_refreshes_across_app_switches_and_worker_threads(
 
     # 3) Worker thread WITHOUT any running main-thread asyncio loop:
     #    3a) Uses live lsappinfo when available (tracks AppA -> Finder, handles UTF-8 / quotes).
-    ls_live: dict[str, Any] = {"asn": "ASN:0x0-0x100:", "pid": 101, "name": "AppA"}
+    ls_live: dict[str, Any] = {
+        "asn": "ASN:0x0-0x100:",
+        "pid": 101,
+        "name": "AppA",
+        "bundle_id": "com.example.appa",
+    }
 
     def _fake_lsappinfo(argv: list[str], **_kw: Any) -> Any:
         if argv[1:] == ["front"]:
             return SimpleNamespace(returncode=0, stdout=f"{ls_live['asn']}\n")
-        if argv[1:] == ["info", "-only", "pid", ls_live["asn"]]:
-            return SimpleNamespace(returncode=0, stdout=f'"pid"={ls_live["pid"]}\n')
-        if argv[1:] == ["info", "-only", "name", ls_live["asn"]]:
+        if argv[1:] == [
+            "info",
+            "-only",
+            "pid",
+            "-only",
+            "name",
+            "-only",
+            "bundleid",
+            ls_live["asn"],
+        ]:
             escaped = json.dumps(ls_live["name"], ensure_ascii=False)
-            return SimpleNamespace(returncode=0, stdout=f'"LSDisplayName"={escaped}\n')
+            escaped_bid = json.dumps(ls_live["bundle_id"], ensure_ascii=False)
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f'"LSDisplayName"={escaped}\n'
+                    f'"pid"={ls_live["pid"]}\n'
+                    f'"CFBundleIdentifier"={escaped_bid}\n'
+                ),
+            )
         return SimpleNamespace(returncode=1, stdout="")
 
     # Keep cached_ws frozen on stale AppA to prove worker does not trust stale NSWorkspace.
@@ -3888,7 +3915,7 @@ async def test_macos_frontmost_refreshes_across_app_switches_and_worker_threads(
         layer0_wid=702,
         layer0_title="Desktop",
     )
-    ls_live.update(asn="ASN:0x0-0x200:", pid=659, name="访达")
+    ls_live.update(asn="ASN:0x0-0x200:", pid=659, name="访达", bundle_id="com.apple.finder")
 
     def _worker_read() -> WindowInfo:
         return rt.foreground_window()
@@ -3916,6 +3943,7 @@ async def test_macos_frontmost_refreshes_across_app_switches_and_worker_threads(
             assert out_box[0].readable is True
             assert out_box[0].app_name == "访达"
             assert out_box[0].window_id == "cgwin:659:702"
+            assert out_box[0].bundle_id == "com.apple.finder"
 
         # 3b) Without main-thread loop AND without lsappinfo when CoreFoundation is present:
         #     fail closed instead of trusting frozen NSWorkspace.
@@ -4089,10 +4117,20 @@ async def test_macos_finder_desktop_localized_open_app_and_lsappinfo_header(
     def _fake_lsappinfo_header(argv: list[str], **_kw: Any) -> Any:
         if argv[1:] == ["front"]:
             return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x12012:\n")
-        if argv[1:] == ["info", "-only", "pid", "ASN:0x0-0x12012:"]:
-            return SimpleNamespace(returncode=0, stdout='"pid"=659\n')
-        if argv[1:] == ["info", "-only", "name", "ASN:0x0-0x12012:"]:
-            return SimpleNamespace(returncode=0, stdout='"Finder" ASN:0x0-0x12012:\n')
+        if argv[1:] == [
+            "info",
+            "-only",
+            "pid",
+            "-only",
+            "name",
+            "-only",
+            "bundleid",
+            "ASN:0x0-0x12012:",
+        ]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"Finder" ASN:0x0-0x12012:\n    "pid"=659\n',
+            )
         return SimpleNamespace(returncode=1, stdout="")
 
     with patch.object(
@@ -9323,3 +9361,93 @@ async def test_astra_p1_2_x11_same_coord_pointer_and_drag_skip_mousemove_keep_re
         ["xdotool", "mousemove", "--sync", "800", "500"],
         ["xdotool", "mouseup", "1"],
     ]
+
+
+@pytest.mark.asyncio
+async def test_r4_chinese_protected_window_and_bundle_id_block_e2e() -> None:
+    """R4-P1-1 E2E: Chinese 系统设置 and localized bundle_id apps block at 0 uploaded frames."""
+    from mysky.runtime.base import WindowInfo
+
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+
+    class _ProtRt(VirtualDesktopRuntime):
+        def __init__(self, win: WindowInfo) -> None:
+            super().__init__()
+            self._win = win
+            self.dispatched: list[DesktopAction] = []
+
+        def foreground_window(self) -> WindowInfo:
+            return self._win
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            self.dispatched.append(action)
+            return super().dispatch(action, action_id)
+
+    for label, prot_win in (
+        (
+            "zh_sys_settings_no_bundle",
+            WindowInfo(
+                title="",
+                app_name="系统设置",
+                owner_name="系统设置",
+                window_id="cgwin:801:10",
+                readable=True,
+                bundle_id="",
+            ),
+        ),
+        (
+            "fr_sys_settings_bundle_id",
+            WindowInfo(
+                title="",
+                app_name="Réglages Système",
+                owner_name="Réglages Système",
+                window_id="cgwin:802:11",
+                readable=True,
+                bundle_id="com.apple.systempreferences",
+            ),
+        ),
+        (
+            "jp_passwords_bundle_id",
+            WindowInfo(
+                title="",
+                app_name="パスワード",
+                owner_name="パスワード",
+                window_id="cgwin:803:12",
+                readable=True,
+                bundle_id="com.apple.Passwords",
+            ),
+        ),
+        (
+            "onepassword_bundle_id",
+            WindowInfo(
+                title="",
+                app_name="Vault",
+                owner_name="Vault",
+                window_id="cgwin:804:13",
+                readable=True,
+                bundle_id="com.1password.1password",
+            ),
+        ),
+    ):
+        rt = _ProtRt(prot_win)
+        planner = ScriptedPlanner(
+            [
+                DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                DesktopAction(kind=ActionKind.DONE),
+            ]
+        )
+        srv, task, port = await _run_with_server(create_gateway_app(cfg, planner=planner))
+        try:
+            ctrl = MySkyController(rt, cfg)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal(f"test-{label}", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=6.0,
+            )
+        finally:
+            srv.should_exit = True
+            await task
+        assert summary.completed is False, label
+        assert "protected" in summary.reason.lower(), (label, summary.reason)
+        assert summary.steps == 0, (label, summary.steps)
+        assert rt.dispatched == [], (label, rt.dispatched)
+        assert len(planner.seen_turns) == 0, (label, planner.seen_turns)

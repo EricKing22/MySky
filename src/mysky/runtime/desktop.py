@@ -294,49 +294,8 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
 
 def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
     """Query live LaunchServices frontmost `(pid, app_name)` without relying on NSRunLoop."""
-    try:
-        proc_front = subprocess.run(
-            [_LSAPPINFO_PATH, "front"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=2,
-        )
-        if proc_front.returncode != 0:
-            return None
-        asn = (proc_front.stdout or "").strip()
-        if not asn or not asn.startswith("ASN:") or len(asn.split()) != 1:
-            return None
-        proc_pid = subprocess.run(
-            [_LSAPPINFO_PATH, "info", "-only", "pid", asn],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=2,
-        )
-        if proc_pid.returncode != 0:
-            return None
-        m_pid = _LSAPPINFO_PID_RE.search(proc_pid.stdout or "")
-        pid = _parse_positive_int(m_pid.group(1)) if m_pid else None
-        if pid is None:
-            return None
-        proc_name = subprocess.run(
-            [_LSAPPINFO_PATH, "info", "-only", "name", asn],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=2,
-        )
-        if proc_name.returncode != 0:
-            return None
-        name_out = proc_name.stdout or ""
-        m_name = _LSAPPINFO_NAME_RE.search(name_out) or _LSAPPINFO_HEADER_NAME_RE.search(name_out)
-        if not m_name:
-            return None
-        app_name = _unescape_quoted_string(m_name.group(1))
-        return (pid, app_name) if app_name else None
-    except Exception:
-        return None
+    info = _macos_frontmost_info_via_lsappinfo()
+    return (info[0], info[1]) if info is not None else None
 
 
 def _is_macos_finder_app(app_name: str, bundle_id: str = "") -> bool:
@@ -369,13 +328,18 @@ def _is_same_pid_transient_child(
 ) -> bool:
     """Return True when a smaller same-PID Layer-0 window is a transient child bubble/helper.
 
-    Only two narrow overlay classes qualify to anchor onto an underlying same-PID main window:
-    1. Ultra-thin untitled status/preview strips (e.g. bottom URL preview bar, `ch <= 40`).
-    2. Small transient bubbles with a distinct non-empty title (`cw <= 440`, `ch <= 280`,
+    Only three narrow overlay classes qualify to anchor onto an underlying same-PID main window:
+    1. Ultra-thin untitled status/preview strips (e.g. bottom URL preview bar, `ch <= 40`,
+       `<= 15%` area).
+    2. Untitled in-window dropdown/completion popups below the title bar of a titled main window
+       (e.g. Chrome Omnibox autocomplete or IME candidate panel: `bool(main_title.strip())`,
+       strictly smaller than main, `<= 65%` area, contained within main bounds plus `<= 8px`
+       shadow slack, and `cy >= my + 20`).
+    3. Small transient bubbles with a distinct non-empty title (`cw <= 440`, `ch <= 280`,
        `< 15%` area), such as translate or save-password popups.
 
-    Independent same-title, untitled regular, or normal-sized secondary windows never qualify and
-    keep their own `window_id`, `title`, and `bounds`.
+    Independent same-title, full-size untitled, untitled-parent, or normal-sized secondary windows
+    never qualify and keep their own `window_id`, `title`, and `bounds`.
     """
     cx, cy, cw, ch = child_bounds
     mx, my, mw, mh = main_bounds
@@ -390,9 +354,21 @@ def _is_same_pid_transient_child(
     if (ov_w * ov_h) * 2 < child_area:
         return False
     norm_child = child_title.strip()
+    norm_main = main_title.strip()
     if not norm_child:
-        return ch <= 40 and child_area * 100 <= main_area * 15
-    if norm_child == main_title.strip():
+        if ch <= 40 and child_area * 100 <= main_area * 15:
+            return True
+        return (
+            bool(norm_main)
+            and cw < mw
+            and ch < mh
+            and child_area * 100 <= main_area * 65
+            and cx >= mx - 8
+            and cy >= my + 20
+            and cx + cw <= mx + mw + 8
+            and cy + ch <= my + mh + 8
+        )
+    if norm_child == norm_main:
         return False
     return cw <= 440 and ch <= 280 and child_area * 100 < main_area * 15
 
@@ -570,10 +546,10 @@ def _read_macos_frontmost_app(
                     return result_box[0]
 
     if _lsappinfo_available():
-        live = _macos_frontmost_via_lsappinfo()
+        live = _macos_frontmost_info_via_lsappinfo()
         if live is None:
             return _MacFrontmostApp(None, "", False, "")
-        return _MacFrontmostApp(live[0], live[1], False, "")
+        return _MacFrontmostApp(live[0], live[1], False, live[2])
 
     if _has_corefoundation_runloop():
         return _MacFrontmostApp(None, "", False, "")
@@ -1122,8 +1098,15 @@ class LocalDesktopRuntime(DesktopRuntime):
                     owner_name=app_name,
                     window_id=f"cgdesktop:{pid}",
                     readable=True,
+                    bundle_id=bundle_id,
                 )
-            return WindowInfo(title="", app_name=app_name, window_id="", readable=False)
+            return WindowInfo(
+                title="",
+                app_name=app_name,
+                window_id="",
+                readable=False,
+                bundle_id=bundle_id,
+            )
 
         owner_pid = _parse_positive_int(top.get("kCGWindowOwnerPID"))
         if owner_pid != pid:
@@ -1140,6 +1123,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     owner_name=owner_name or app_name,
                     window_id=f"cgdesktop:{pid}",
                     readable=True,
+                    bundle_id=bundle_id,
                 )
             handoff_wid = (
                 f"cgwin:{owner_pid}:{win_num}"
@@ -1156,6 +1140,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 window_id="",
                 readable=False,
                 handoff_target_id=handoff_wid,
+                bundle_id=bundle_id,
             )
 
         primary, combined_title, primary_bounds = cls._select_macos_primary_window(visible_l0, pid)
@@ -1168,6 +1153,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 owner_name=primary_owner,
                 window_id="",
                 readable=False,
+                bundle_id=bundle_id,
             )
         return WindowInfo(
             title=combined_title,
@@ -1176,6 +1162,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             window_id=f"cgwin:{pid}:{primary_wid}",
             readable=True,
             bounds=primary_bounds,
+            bundle_id=bundle_id,
         )
 
     @classmethod
@@ -1214,22 +1201,31 @@ class LocalDesktopRuntime(DesktopRuntime):
         try:
             front = _read_front(0.0)
             if front.pid is None or not front.app_name:
-                return WindowInfo(readable=False)
+                return WindowInfo(readable=False, bundle_id=front.bundle_id)
             used_runloop = front.used_runloop
             for attempt in range(2):
                 windows = copy_fn(opts, null_wid) or []
                 after = _read_front(0.0)
                 if after.pid is None or not after.app_name:
                     return WindowInfo(
-                        title="", app_name=front.app_name, window_id="", readable=False
+                        title="",
+                        app_name=front.app_name,
+                        window_id="",
+                        readable=False,
+                        bundle_id=after.bundle_id or front.bundle_id,
                     )
-                if after.pid != front.pid or after.app_name != front.app_name:
+                if (
+                    after.pid != front.pid
+                    or after.app_name != front.app_name
+                    or (front.bundle_id and after.bundle_id and after.bundle_id != front.bundle_id)
+                ):
                     return WindowInfo(
                         title="",
                         app_name=after.app_name or front.app_name,
                         owner_name=front.app_name,
                         window_id="",
                         readable=False,
+                        bundle_id=after.bundle_id or front.bundle_id,
                     )
                 if after.bundle_id and not front.bundle_id:
                     front = _MacFrontmostApp(
@@ -1247,13 +1243,23 @@ class LocalDesktopRuntime(DesktopRuntime):
                     refreshed = _read_front(0.01)
                     if refreshed.pid is None or not refreshed.app_name:
                         return WindowInfo(
-                            title="", app_name=front.app_name, window_id="", readable=False
+                            title="",
+                            app_name=front.app_name,
+                            window_id="",
+                            readable=False,
+                            bundle_id=refreshed.bundle_id or front.bundle_id,
                         )
                     if refreshed.pid != front.pid or refreshed.app_name != front.app_name:
                         front = refreshed
                         continue
                 return cls._macos_resolve_foreground_windows(visible_l0, front)
-            return WindowInfo(title="", app_name=front.app_name, window_id="", readable=False)
+            return WindowInfo(
+                title="",
+                app_name=front.app_name,
+                window_id="",
+                readable=False,
+                bundle_id=front.bundle_id,
+            )
         except Exception:
             return None
 
@@ -1291,6 +1297,13 @@ class LocalDesktopRuntime(DesktopRuntime):
             "set p to first application process whose frontmost is true\n"
             "set appName to name of p\n"
             "set appPid to unix id of p\n"
+            'set bundleId to ""\n'
+            "try\n"
+            "set rawBid to bundle identifier of p\n"
+            "if rawBid is not missing value then\n"
+            "set bundleId to rawBid as text\n"
+            "end if\n"
+            "end try\n"
             'set winTitle to ""\n'
             'set winId to ""\n'
             "try\n"
@@ -1306,7 +1319,8 @@ class LocalDesktopRuntime(DesktopRuntime):
             "end try\n"
             "end try\n"
             "end try\n"
-            "return appName & tab & (appPid as text) & tab & winId & tab & winTitle\n"
+            "return appName & tab & (appPid as text) & tab & winId "
+            "& tab & winTitle & tab & bundleId\n"
             "end tell"
         )
         try:
@@ -1317,8 +1331,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                 text=True,
                 timeout=2,
             )
-            raw = (proc.stdout or "").strip() if proc.returncode == 0 else ""
-            if not raw:
+            raw = (proc.stdout or "").rstrip("\r\n") if proc.returncode == 0 else ""
+            if not raw.strip():
                 return WindowInfo(readable=False)
             if "\t" in raw:
                 parts = raw.split("\t", 3)
@@ -1326,21 +1340,68 @@ class LocalDesktopRuntime(DesktopRuntime):
                 pid_int = _parse_positive_int(parts[1]) if len(parts) > 1 else None
                 wid_raw = parts[2].strip() if len(parts) > 2 else ""
                 wid_int = _parse_positive_int(wid_raw) if wid_raw else None
-                title = parts[3].strip() if len(parts) > 3 else ""
+                rest = parts[3] if len(parts) > 3 else ""
+                if "\t" in rest:
+                    title_raw, bid_raw = rest.rsplit("\t", 1)
+                else:
+                    title_raw, bid_raw = rest, ""
+                title = title_raw.strip()
+                bundle_id = bid_raw.strip()
+                if bundle_id.lower() == "missing value":
+                    bundle_id = ""
                 if not app_name or pid_int is None or (wid_raw and wid_int is None):
-                    return WindowInfo(title=title, app_name=app_name, window_id="", readable=False)
+                    return WindowInfo(
+                        title=title,
+                        app_name=app_name,
+                        owner_name=app_name,
+                        window_id="",
+                        bundle_id=bundle_id,
+                        readable=False,
+                    )
+                if not bundle_id and _lsappinfo_available():
+                    live = _macos_frontmost_info_via_lsappinfo()
+                    if live is not None:
+                        live_pid, live_app, live_bid = live
+                        if live_pid != pid_int:
+                            return WindowInfo(
+                                title="",
+                                app_name=live_app or app_name,
+                                owner_name=app_name,
+                                window_id="",
+                                bundle_id=live_bid or bundle_id,
+                                readable=False,
+                            )
+                        bundle_id = live_bid.strip()
+                        if bundle_id.lower() == "missing value":
+                            bundle_id = ""
+                if not bundle_id:
+                    return WindowInfo(
+                        title=title,
+                        app_name=app_name,
+                        owner_name=app_name,
+                        window_id="",
+                        bundle_id="",
+                        readable=False,
+                    )
                 window_id = f"macos:{pid_int}:{wid_int}" if wid_int is not None else ""
                 return WindowInfo(
-                    title=title, app_name=app_name, window_id=window_id, readable=True
+                    title=title,
+                    app_name=app_name,
+                    owner_name=app_name,
+                    window_id=window_id,
+                    bundle_id=bundle_id,
+                    readable=True,
                 )
             parts = [p.strip() for p in raw.split(",", 1)]
             if not parts[0]:
                 return WindowInfo(readable=False)
             return WindowInfo(
                 app_name=parts[0],
+                owner_name=parts[0],
                 title=parts[1] if len(parts) > 1 else "",
                 window_id="",
-                readable=True,
+                bundle_id="",
+                readable=False,
             )
         except Exception:
             return WindowInfo(readable=False)

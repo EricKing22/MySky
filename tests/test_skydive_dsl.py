@@ -581,3 +581,144 @@ def test_issue19_skydive_prompts_distinguish_native_apps_vs_foreground_browser_w
         "use the browser address bar or new tab — NEVER search a website in Spotlight"
         in user_prompt
     )
+
+
+def test_r4_p0_2b_compound_focus_plus_text_first_step_split_and_fail_closed() -> None:
+    """R4-P0-2b: safely emit leading atomic focus action when chained with valid trailing text."""
+    assert len(SkydiveVerb) == 17
+    assert (
+        "Emit ONE atomic action per turn (do not chain click/hotkey and text in one turn; "
+        "focus first, then type on the next turn)."
+    ) in SKYDIVE_17_SYSTEM_PROMPT
+    assert "{" not in SKYDIVE_17_SYSTEM_PROMPT and "}" not in SKYDIVE_17_SYSTEM_PROMPT
+
+    # 1) Leading click / double-click / right-click / move / focus hotkey + valid text body
+    assert parse_skydive_to_desktop_action(
+        "move 500,320\nclick\ntext 百度一下\npress enter"
+    ) == DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 320))
+
+    assert parse_skydive_to_desktop_action("move 500,320\ntext 百度一下") == DesktopAction(
+        kind=ActionKind.MOVE, target=NormCoord(500, 320)
+    )
+
+    assert parse_skydive_to_desktop_action("move 500,320\nclick\nclick\ntext foo") == DesktopAction(
+        kind=ActionKind.DOUBLE_CLICK, target=NormCoord(500, 320)
+    )
+
+    assert parse_skydive_to_desktop_action("move 500,320\nclick right\ntext foo") == DesktopAction(
+        kind=ActionKind.RIGHT_CLICK, target=NormCoord(500, 320)
+    )
+
+    for mod, key, payload in (
+        ("cmd", "t", "https://www.xiaohongshu.com"),
+        ("ctrl", "t", "https://www.xiaohongshu.com"),
+        ("cmd", "l", "https://www.baidu.com"),
+        ("ctrl", "l", "https://example.com"),
+        ("cmd", "f", "search term"),
+        ("ctrl", "f", "search term"),
+        ("cmd", "k", "command palette"),
+        ("ctrl", "k", "command palette"),
+    ):
+        assert parse_skydive_to_desktop_action(
+            f"hold {mod}\npress {key}\nrelease\nsleep 300\ntext {payload}\npress enter"
+        ) == DesktopAction(kind=ActionKind.HOTKEY, keys=(mod, key))
+
+    # Focus action followed by select-all (`cmd+a`/`ctrl+a` + optional backspace) + text
+    assert parse_skydive_to_desktop_action(
+        "move 500,320\nclick\nhold cmd\npress a\nrelease\ntext new"
+    ) == DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 320))
+
+    assert parse_skydive_to_desktop_action(
+        "move 500,320\nclick\nsleep 100\nhold ctrl\npress a\nrelease\npress backspace\ntext new\npress enter"
+    ) == DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 320))
+
+    assert parse_skydive_to_desktop_action(
+        "hold cmd\npress l\nrelease\nsleep 100\nhold cmd\npress a\nrelease\ntext https://example.com"
+    ) == DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "l"))
+
+    # Confirm risk & label are preserved on split leading action
+    assert parse_skydive_to_desktop_action(
+        "confirm 3000 500,320 : Send\nmove 500,320\nclick\ntext hi"
+    ) == DesktopAction(
+        kind=ActionKind.CLICK,
+        target=NormCoord(500, 320),
+        risk="destructive",
+        label="Send",
+    )
+
+    # Cross-step initial_pos works for bare click/relative move + text, while None stays strict
+    origin = NormCoord(500, 320)
+    assert parse_skydive_to_desktop_action("click\ntext hi", initial_pos=origin) == DesktopAction(
+        kind=ActionKind.CLICK, target=origin
+    )
+    assert parse_skydive_to_desktop_action(
+        "move +10,-20\ntext hi", initial_pos=origin
+    ) == DesktopAction(kind=ActionKind.MOVE, target=NormCoord(510, 300))
+
+    # 2) Existing behaviors remain 100% unchanged
+    assert parse_skydive_to_desktop_action("press x") == DesktopAction(
+        kind=ActionKind.HOTKEY, keys=("x",)
+    )
+    assert parse_skydive_to_desktop_action(
+        "hold cmd\npress a\nrelease\ntext replacement"
+    ) == DesktopAction(kind=ActionKind.TYPE_TEXT, text="replacement", replace=True)
+    assert parse_skydive_to_desktop_action(
+        "hold ctrl\npress a\nrelease\npress backspace\nsleep 50\ntext replacement"
+    ) == DesktopAction(kind=ActionKind.TYPE_TEXT, text="replacement", replace=True)
+    assert parse_skydive_to_desktop_action("press enter\ntext hi") == DesktopAction(
+        kind=ActionKind.HOTKEY, keys=("enter",)
+    )
+    assert parse_skydive_to_desktop_action(
+        "press enter\nsleep 100\ntext next line"
+    ) == DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",))
+    assert parse_skydive_to_desktop_action(
+        "hotkey spotlight\nsleep 300\ntext Calculator\npress enter"
+    ) == DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator")
+
+    # 3) Negative / fail-closed cases MUST still raise ProtocolError
+    invalid_programs = [
+        "move 500,320\nclick\ntext hi\nstop",
+        "move 500,320\nclick\ntext hi\nmove 100,100\nclick",
+        "move 500,320\nclick\nhold cmd\npress a\nrelease\ntext new\nstop",
+        "move 500,320\nclick middle\ntext hi",
+        "move 100,100\nclick\nmove 200,200\nclick\ntext hi",
+        "move 500,320\nclick\nmove 600,400\ntext hi",
+        "move 500,320\nclick\nclick\nclick\ntext hi",
+        "move +10,-20\ntext hi",
+        "click\ntext hi",
+        "scroll -3\ntext hi",
+        "move 500,500\nscroll -3\ntext hi",
+        "move 100,100\ndrag\nmove 200,200\nrelease\ntext hi",
+        "hold cmd\npress t\nrelease\nhold cmd\npress l\nrelease\ntext hi",
+        "move 500,320\nclick\npress enter\ntext hi",
+        "hold cmd\npress shift\nrelease\ntext hi",
+        # Bare single keys and non-focus hotkeys before `text` MUST fail closed
+        "press x\ntext hi",
+        "press delete\ntext hi",
+        "press backspace\ntext hi",
+        "hold ctrl\npress x\nrelease\ntext hi",
+        "press x\nhold cmd\npress a\nrelease\ntext hi",
+        "hold cmd\npress w\nrelease\ntext hi",
+        "hold cmd\npress q\nrelease\ntext hi",
+        "hold cmd\npress v\nrelease\ntext hi",
+    ]
+    for bad in invalid_programs:
+        with pytest.raises(ProtocolError):
+            parse_skydive_to_desktop_action(bad)
+
+
+def test_standalone_release_maps_to_noop_and_keeps_invalid_release_combos_closed() -> None:
+    """EXP-P0-1: lone `release` after completing a turn degrades to NOOP instead of crashing."""
+    assert parse_skydive_to_desktop_action("release") == DesktopAction(
+        kind=ActionKind.NOOP, reason="skydive_release"
+    )
+    assert parse_skydive_to_desktop_action("sleep 150\nrelease") == DesktopAction(
+        kind=ActionKind.NOOP, reason="skydive_release"
+    )
+    assert parse_skydive_to_desktop_action("release\nrelease") == DesktopAction(
+        kind=ActionKind.NOOP, reason="skydive_release"
+    )
+
+    for bad in ("release extra", "hold cmd\nrelease", "move 500,500\nclick\nrelease"):
+        with pytest.raises(ProtocolError):
+            parse_skydive_to_desktop_action(bad)

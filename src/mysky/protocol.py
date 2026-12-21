@@ -542,4 +542,6 @@ class FrameRecord:
     pre_window_id: str = ""
     pre_handoff_target_id: str = ""
     handoff_target_id: str = ""
+    pre_window_bundle_id: str = ""
+    window_bundle_id: str = ""
     ax_tree: str = ""

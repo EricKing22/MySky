@@ -46,6 +46,43 @@ def test_silent_token_detection_and_utterance_cache_lifecycle() -> None:
         '{"action":"click","x":1,"y":1}<|silent|>'
     )
 
+    # R4-P0-2a: outer non-negative `<N seconds>` duplex timestamp tags strip cleanly;
+    # inner or malformed tags remain intact and fail closed.
+    for silent_tag in (
+        "<0 seconds>",
+        "<1 second>",
+        "<2.5 seconds>",
+        "< 0.125  SECONDS >",
+        "<|respond|><0 seconds></|respond|>",
+        "<0 seconds><|respond|><1 second></|respond|>",
+    ):
+        assert strip_duplex_control_tags(silent_tag) == ""
+        assert is_silent_output(silent_tag) is True
+
+    assert strip_duplex_control_tags("<0 seconds>\nmove 500,500\nclick") == "move 500,500\nclick"
+    assert is_silent_output("<0 seconds>\nmove 500,500\nclick") is False
+    assert (
+        strip_duplex_control_tags("<|respond|><0 seconds>\nmove 500,500\nclick</|respond|>")
+        == "move 500,500\nclick"
+    )
+    assert strip_duplex_control_tags("move 500,500\nclick\n<0 seconds>") == "move 500,500\nclick"
+    assert (
+        strip_duplex_control_tags("move 500,500\n<0 seconds>\nclick")
+        == "move 500,500\n<0 seconds>\nclick"
+    )
+
+    for bad_tag in (
+        "<-1 seconds>",
+        "<abc seconds>",
+        "<foo seconds>",
+        "<script>",
+        "<1e309 seconds>",
+        "<1000000 seconds>",
+        "<1.2345 seconds>",
+    ):
+        assert strip_duplex_control_tags(bad_tag) == bad_tag
+        assert is_silent_output(bad_tag) is False
+
     cache = UtteranceCache(max_entries=4)
     cache.put("s1", 1, "utt-1", "Click CONFIRM")
     assert cache.get("s1", 1, "utt-1") == "Click CONFIRM"

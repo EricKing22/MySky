@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mysky.config import SafetySettings
 from mysky.protocol import ActionKind, DesktopAction, NormCoord
 from mysky.safety import SafetyGuard
@@ -303,3 +305,184 @@ def test_loop_guard_blocks_oscillating_scroll_digests_without_false_positive_on_
     ).allowed
     assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
     assert guard.check_action(scroll_up, window_title="Browser", frame_digest="B").allowed
+
+
+def test_protected_titles_chinese_and_bundle_id_blocklist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-P1-1: Chinese protected titles + language-independent macOS bundle_id blocklist."""
+    from typing import Any
+
+    from PIL import Image
+
+    from mysky import ui_server
+    from mysky.client.controller import MySkyController
+    from mysky.runtime.base import DesktopRuntime, WindowInfo
+
+    # 1) Single source of truth between SafetySettings and ui_server.
+    defaults = SafetySettings()
+    assert defaults.protected_titles == ui_server._DEFAULT_PROTECTED_TITLES
+    for expected_title in (
+        "1password",
+        "bitwarden",
+        "keychain",
+        "password",
+        "system settings",
+        "system preferences",
+        "系统设置",
+        "系统偏好设置",
+        "钥匙串",
+        "密码",
+    ):
+        assert expected_title in defaults.protected_titles
+
+    # 2) MYSKY_PROTECTED_BUNDLE_IDS env override + whitespace-only fallback.
+    monkeypatch.setenv("MYSKY_PROTECTED_BUNDLE_IDS", " , , ")
+    assert SafetySettings.from_env().protected_bundle_ids == SafetySettings.protected_bundle_ids
+    monkeypatch.setenv("MYSKY_PROTECTED_BUNDLE_IDS", "Com.Example.Vault, com.custom.secret.")
+    custom_cfg = SafetySettings.from_env()
+    assert custom_cfg.protected_bundle_ids == ("com.example.vault", "com.custom.secret.")
+    monkeypatch.delenv("MYSKY_PROTECTED_BUNDLE_IDS", raising=False)
+
+    # 3) SafetyGuard title & bundle_id matching (including dot-boundary precision).
+    guard = SafetyGuard(SafetySettings(mode="autonomous"))
+    for title in ("系统设置", "系统偏好设置", "钥匙串访问", "密码", "System Preferences"):
+        assert guard.is_protected_window(title) is True
+    for title in ("Google Chrome", "微信", "备忘录", ""):
+        assert guard.is_protected_window(title) is False
+
+    for bid in (
+        "com.apple.systempreferences",
+        "com.apple.systempreferences.Extension",
+        "COM.APPLE.SYSTEMPREFERENCES",
+        "com.apple.Passwords",
+        "com.apple.passwords.helper",
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.1password.browser-helper",
+        "com.agilebits.onepassword",
+        "com.agilebits.onepassword.helper",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword7.helper",
+        "com.bitwarden.desktop",
+    ):
+        assert guard.is_protected_bundle_id(bid) is True, bid
+    for bid in (
+        "",
+        "   ",
+        "com.google.Chrome",
+        "com.apple.finder",
+        "com.apple.systempreferences2",
+        "com.1password",
+        "com.bitwarden",
+    ):
+        assert guard.is_protected_bundle_id(bid) is False, bid
+
+    # 4) Controller _window_is_protected, _frame_window_violation, and capture_frame propagation.
+    for fg in (
+        WindowInfo(title="", app_name="系统设置", owner_name="系统设置", window_id="cgwin:1:1"),
+        WindowInfo(title="钥匙串访问", app_name="Keychain", window_id="cgwin:1:2"),
+        WindowInfo(title="", app_name="密码", window_id="cgwin:1:3"),
+        WindowInfo(
+            title="",
+            app_name="Systemeinstellungen",
+            owner_name="Systemeinstellungen",
+            window_id="cgwin:1:4",
+            bundle_id="com.apple.systempreferences",
+        ),
+        WindowInfo(
+            title="",
+            app_name="Mots de passe",
+            owner_name="Mots de passe",
+            window_id="cgwin:1:5",
+            bundle_id="com.apple.Passwords",
+        ),
+        WindowInfo(
+            title="",
+            app_name="VaultApp",
+            owner_name="VaultApp",
+            window_id="cgwin:1:6",
+            bundle_id="com.1password.1password",
+        ),
+    ):
+        assert MySkyController._window_is_protected(guard, fg) is not None, fg
+
+    safe_win = WindowInfo(
+        title="New Tab",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:300:1",
+        bundle_id="com.google.Chrome",
+    )
+    assert MySkyController._window_is_protected(guard, safe_win) is None
+
+    class _SeqRuntime(DesktopRuntime):
+        def __init__(self, seq: list[WindowInfo]) -> None:
+            self._seq = list(seq)
+
+        def screen_size(self) -> tuple[int, int]:
+            return (64, 48)
+
+        def capture_image(self) -> Image.Image:
+            return Image.new("RGB", (64, 48), (120, 140, 160))
+
+        def foreground_window(self) -> WindowInfo:
+            return self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (10, 10)
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> Any:
+            raise AssertionError("not used")
+
+    # 4a) Protected pre-capture bundle_id or post-capture bundle_id blocks frame.
+    prot_sys_de = WindowInfo(
+        title="",
+        app_name="Systemeinstellungen",
+        owner_name="Systemeinstellungen",
+        window_id="cgwin:800:1",
+        bundle_id="com.apple.systempreferences",
+    )
+    prot_pw_fr = WindowInfo(
+        title="",
+        app_name="Mots de passe",
+        owner_name="Mots de passe",
+        window_id="cgwin:801:1",
+        bundle_id="com.apple.Passwords",
+    )
+    prot_zh = WindowInfo(
+        title="",
+        app_name="系统设置",
+        owner_name="系统设置",
+        window_id="cgwin:802:1",
+        bundle_id="",
+    )
+    for pre_w, post_w in (
+        (prot_sys_de, safe_win),
+        (safe_win, prot_pw_fr),
+        (prot_zh, prot_zh),
+    ):
+        rt = _SeqRuntime([pre_w, post_w])
+        frame = rt.capture_frame(1)
+        assert frame.pre_window_bundle_id == pre_w.bundle_id
+        assert frame.window_bundle_id == post_w.bundle_id
+        assert (
+            MySkyController._frame_window_violation(guard, frame)
+            == MySkyController._PROTECTED_FOREGROUND
+        )
+
+        rt2 = _SeqRuntime([pre_w, post_w])
+        frame2 = rt2.capture_if_changed(2, last_digest="", force=True)
+        assert frame2 is not None
+        assert frame2.pre_window_bundle_id == pre_w.bundle_id
+        assert frame2.window_bundle_id == post_w.bundle_id
+        assert (
+            MySkyController._frame_window_violation(guard, frame2)
+            == MySkyController._PROTECTED_FOREGROUND
+        )
+
+    # 4b) Non-protected window captures cleanly with bundle_id populated.
+    ok_frame = _SeqRuntime([safe_win, safe_win]).capture_frame(3)
+    assert ok_frame.pre_window_bundle_id == "com.google.Chrome"
+    assert ok_frame.window_bundle_id == "com.google.Chrome"
+    assert MySkyController._frame_window_violation(guard, ok_frame) is None

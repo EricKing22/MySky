@@ -229,11 +229,12 @@ SKYDIVE_17_SYSTEM_PROMPT = (
     "on macOS; `hold ctrl` -> `press t` -> `release` on Linux) or focus the address bar "
     "(`cmd+l` / `ctrl+l`), then type the `https://...` URL and `press enter`. If no browser "
     "is visible, open Chrome/Safari first or launch the `https://...` URL directly via Spotlight.\n"
-    "Rules: Always `move X,Y` before `click` or `drag`. Key combos use `hold <MOD>` -> "
-    "`press <KEY>` -> `release`. Always `release` every `hold`/`drag` before turn end. "
-    "Before any destructive or irreversible action (delete, erase, close unsaved, pay, send), "
-    "emit `confirm 3000 X,Y : <short reason>` first. Output `<|silent|>` only during passive "
-    "monitoring when no action is needed.\n"
+    "Rules: Emit ONE atomic action per turn (do not chain click/hotkey and text in one turn; "
+    "focus first, then type on the next turn). Always `move X,Y` before `click` or `drag`. "
+    "Key combos use `hold <MOD>` -> `press <KEY>` -> `release`. Always `release` every "
+    "`hold`/`drag` before turn end. Before any destructive or irreversible action (delete, "
+    "erase, close unsaved, pay, send), emit `confirm 3000 X,Y : <short reason>` first. "
+    "Output `<|silent|>` only during passive monitoring when no action is needed.\n"
     "Commands (17 primitives + <|silent|>):\n"
     "move X,Y [SPEED] | move +DX,-DY [SPEED] | click [left|right] | "
     "drag | scroll DY[,DX] | angle DEGREES | press <KEY|CHAR> | "
@@ -928,34 +929,114 @@ def _convert_spotlight_open_app(
     return DesktopAction(kind=ActionKind.OPEN_APP, text=app_text, risk=risk, label=label)
 
 
+_FOCUS_HOTKEYS_BEFORE_TEXT: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("cmd", "t"),
+        ("ctrl", "t"),
+        ("cmd", "l"),
+        ("ctrl", "l"),
+        ("cmd", "f"),
+        ("ctrl", "f"),
+        ("cmd", "k"),
+        ("ctrl", "k"),
+    }
+)
+
+
+def _split_compound_text_prefix(
+    non_confirm: Sequence[SkydiveCommand],
+    first_text_idx: int,
+) -> tuple[Sequence[SkydiveCommand], Sequence[SkydiveCommand]]:
+    """Split a leading focus prefix from trailing text (including optional select-all)."""
+    for idx in range(1, first_text_idx):
+        cmd = non_confirm[idx]
+        if cmd.verb is SkydiveVerb.HOLD and normalize_key_name(cmd.key) in {"cmd", "ctrl"}:
+            tail = non_confirm[idx:]
+            try:
+                _, is_replace = _extract_typed_text(tail)
+            except ProtocolError:
+                continue
+            if is_replace:
+                return non_confirm[:idx], tail
+    return non_confirm[:first_text_idx], non_confirm[first_text_idx:]
+
+
+def _convert_leading_text_prefix(
+    prefix: Sequence[SkydiveCommand],
+    *,
+    initial_pos: NormCoord | None,
+    risk: ActionRisk,
+    label: str,
+) -> DesktopAction | None:
+    """Convert an allowed single atomic focus prefix before `text`, or None if unsupported."""
+    if not prefix:
+        return None
+    if all(
+        (c.verb is SkydiveVerb.PRESS and normalize_key_name(c.key) == "enter")
+        or c.verb is SkydiveVerb.SLEEP
+        for c in prefix
+    ) and any(c.verb is SkydiveVerb.PRESS for c in prefix):
+        return DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",), risk=risk, label=label)
+
+    prefix_verbs = {c.verb for c in prefix}
+    if (
+        prefix_verbs <= {SkydiveVerb.MOVE, SkydiveVerb.CLICK, SkydiveVerb.SLEEP}
+        and SkydiveVerb.CLICK in prefix_verbs
+    ):
+        prefix_trace = _trace_pointer_events(prefix, initial_pos=initial_pos)
+        return _convert_click_program(prefix, prefix_trace, risk=risk, label=label)
+
+    if prefix_verbs <= {SkydiveVerb.MOVE, SkydiveVerb.SLEEP} and SkydiveVerb.MOVE in prefix_verbs:
+        prefix_trace = _trace_pointer_events(prefix, initial_pos=initial_pos)
+        if prefix_trace.cur_pos is None:
+            raise ProtocolError("Skydive move requires absolute X,Y coordinates")
+        return DesktopAction(
+            kind=ActionKind.MOVE,
+            target=prefix_trace.cur_pos,
+            risk=risk,
+            label=label,
+        )
+
+    non_sleep = tuple(c for c in prefix if c.verb is not SkydiveVerb.SLEEP)
+    if non_sleep:
+        combo = SkydiveProgram(commands=non_sleep).hotkey_combo()
+        if combo is not None and combo in _FOCUS_HOTKEYS_BEFORE_TEXT:
+            return DesktopAction(kind=ActionKind.HOTKEY, keys=combo, risk=risk, label=label)
+
+    return None
+
+
 def _convert_text_program(
     non_confirm: Sequence[SkydiveCommand],
     *,
+    initial_pos: NormCoord | None = None,
     risk: ActionRisk,
     label: str,
 ) -> DesktopAction:
-    first_text_idx = next(idx for idx, c in enumerate(non_confirm) if c.verb is SkydiveVerb.TEXT)
-    prefix = non_confirm[:first_text_idx]
-    if (
-        prefix
-        and all(
-            (c.verb is SkydiveVerb.PRESS and normalize_key_name(c.key) == "enter")
-            or c.verb is SkydiveVerb.SLEEP
-            for c in prefix
+    try:
+        typed_text, replace_flag = _extract_typed_text(non_confirm)
+        return DesktopAction(
+            kind=ActionKind.TYPE_TEXT,
+            text=typed_text,
+            replace=replace_flag,
+            risk=risk,
+            label=label,
         )
-        and any(c.verb is SkydiveVerb.PRESS for c in prefix)
-    ):
-        # Validate the entire trailing text body before emitting the leading atomic `enter`.
-        _extract_typed_text(non_confirm[first_text_idx:])
-        return DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",), risk=risk, label=label)
-    typed_text, replace_flag = _extract_typed_text(non_confirm)
-    return DesktopAction(
-        kind=ActionKind.TYPE_TEXT,
-        text=typed_text,
-        replace=replace_flag,
-        risk=risk,
-        label=label,
-    )
+    except ProtocolError as base_exc:
+        first_text_idx = next(
+            idx for idx, c in enumerate(non_confirm) if c.verb is SkydiveVerb.TEXT
+        )
+        if first_text_idx == 0:
+            raise
+        prefix, body = _split_compound_text_prefix(non_confirm, first_text_idx)
+        # Validate the entire trailing text body before emitting the leading atomic action.
+        _extract_typed_text(body)
+        leading_action = _convert_leading_text_prefix(
+            prefix, initial_pos=initial_pos, risk=risk, label=label
+        )
+        if leading_action is not None:
+            return leading_action
+        raise base_exc from None
 
 
 def _convert_click_program(
@@ -1087,6 +1168,12 @@ def _convert_non_pointer_program(
         reason = "skydive_hangup" if SkydiveVerb.HANGUP in verbs else "skydive_stop"
         return DesktopAction(kind=ActionKind.DONE, reason=reason)
 
+    if (
+        set(verbs).issubset({SkydiveVerb.RELEASE, SkydiveVerb.SLEEP})
+        and SkydiveVerb.RELEASE in verbs
+    ):
+        return DesktopAction(kind=ActionKind.NOOP, reason="skydive_release")
+
     if len(non_confirm) == 1:
         only = non_confirm[0]
         if only.verb is SkydiveVerb.INSPECT:
@@ -1134,7 +1221,7 @@ def skydive_program_to_desktop_action(
     if SkydiveVerb.HOTKEY in verb_set and SkydiveVerb.TEXT in verb_set:
         return _convert_spotlight_open_app(non_confirm, risk=risk, label=label)
     if SkydiveVerb.TEXT in verb_set:
-        return _convert_text_program(non_confirm, risk=risk, label=label)
+        return _convert_text_program(non_confirm, initial_pos=initial_pos, risk=risk, label=label)
     if trace.click_events:
         return _convert_click_program(non_confirm, trace, risk=risk, label=label)
     if SkydiveVerb.SCROLL in verb_set:

@@ -260,6 +260,20 @@ class SafetySettings:
         "keychain",
         "password",
         "system settings",
+        "system preferences",
+        "系统设置",
+        "系统偏好设置",
+        "钥匙串",
+        "密码",
+    )
+    protected_bundle_ids: tuple[str, ...] = (
+        "com.apple.systempreferences",
+        "com.apple.passwords",
+        "com.apple.keychainaccess",
+        "com.1password.",
+        "com.agilebits.onepassword",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.",
     )
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 40
@@ -278,9 +292,16 @@ class SafetySettings:
             parsed = tuple(t.strip().lower() for t in extra.split(",") if t.strip())
             if parsed:
                 titles = parsed
+        extra_bids = _env_str("MYSKY_PROTECTED_BUNDLE_IDS", "")
+        bundle_ids = cls.protected_bundle_ids
+        if extra_bids:
+            parsed_bids = tuple(b.strip().lower() for b in extra_bids.split(",") if b.strip())
+            if parsed_bids:
+                bundle_ids = parsed_bids
         return cls(
             mode=mode,
             protected_titles=titles,
+            protected_bundle_ids=bundle_ids,
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
             max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
