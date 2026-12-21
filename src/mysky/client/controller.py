@@ -230,6 +230,7 @@ class _GoalLoopState:
     reobserve_identity: tuple[str, str, str] | None = None
     prefetched_proposal: tuple[FrameRecord, str, DesktopAction] | None = None
     drain_stale_wire: bool = False
+    dropped_passive_frame_seqs: set[int] = field(default_factory=set)
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     ws_inbox: asyncio.Queue[tuple[int, str | bytes | None, Exception | None]] = field(
         default_factory=asyncio.Queue
@@ -1043,6 +1044,7 @@ class MySkyController:
     )
     _BARGE_IN_AUTO_RESUME_S = 20.0
     _STEER_ACK_TIMEOUT_S = 5.0
+    _MIN_PASSIVE_WAIT_BUDGET_S: float = 0.8
     _STALE_PREEMPT_WIRE_TYPES = frozenset(
         {
             "frame.ack",
@@ -1881,6 +1883,50 @@ class MySkyController:
         action_id = str(msg.get("action_id") or fallback_action_id)
         return (action_id, action), None
 
+    @staticmethod
+    def _discard_dropped_passive_seq(state: _GoalLoopState, msg: dict[str, Any]) -> None:
+        raw_seq = msg.get("frame_seq")
+        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+            state.dropped_passive_frame_seqs.discard(raw_seq)
+
+    async def _ack_dropped_passive_proposal(
+        self, ws: Any, state: _GoalLoopState, msg: dict[str, Any]
+    ) -> None:
+        """Report `dropped:wait_timeout` when a timed-out passive proposal arrives late."""
+        raw_seq = msg.get("frame_seq")
+        if (
+            not isinstance(raw_seq, int)
+            or isinstance(raw_seq, bool)
+            or raw_seq not in state.dropped_passive_frame_seqs
+        ):
+            return
+        state.dropped_passive_frame_seqs.discard(raw_seq)
+        if state.token.is_cancelled():
+            return
+        if msg.get("session_id") is not None and msg.get("session_id") != state.session_id:
+            return
+        if msg.get("revision") is not None and msg.get("revision") != state.revision:
+            return
+        raw_aid = msg.get("action_id")
+        action_id = (
+            raw_aid.strip()
+            if isinstance(raw_aid, str) and raw_aid.strip()
+            else f"dropped-passive-{raw_seq}"
+        )
+        wire_receipt = ExecutionReceipt(
+            action_id=action_id,
+            ok=False,
+            detail="dropped:wait_timeout",
+            blocked=False,
+            denied=False,
+        )
+        payload: dict[str, Any] = {"type": "action.receipt", **wire_receipt.to_dict()}
+        action_raw = msg.get("action")
+        if isinstance(action_raw, dict):
+            with contextlib.suppress(ProtocolError):
+                payload["action"] = summarize_action(DesktopAction.from_dict(action_raw))
+        await self._ws_send_json(ws, state, payload)
+
     async def _recv_expected_ack(
         self,
         state: _GoalLoopState,
@@ -1888,6 +1934,7 @@ class MySkyController:
         *,
         revision: int,
         require_session_id: bool = False,
+        ws: Any = None,
     ) -> str | None:
         """Consume gateway control ack while draining stale async frames/proposals."""
         deadline = asyncio.get_running_loop().time() + self._STEER_ACK_TIMEOUT_S
@@ -1914,6 +1961,10 @@ class MySkyController:
                     msg, expected_type, session_id=check_sid, revision=check_rev
                 )
             if mtype in self._STALE_PREEMPT_WIRE_TYPES:
+                if mtype == "action.proposal" and ws is not None:
+                    await self._ack_dropped_passive_proposal(ws, state, msg)
+                elif mtype == "turn.silent":
+                    self._discard_dropped_passive_seq(state, msg)
                 continue
             return f"unexpected type {mtype!r} ({msg.get('detail') or 'no detail'})"
 
@@ -1945,7 +1996,7 @@ class MySkyController:
                 self._on_barge_in_change(False)
 
     async def _wait_during_barge_in(
-        self, state: _GoalLoopState, timeout_s: float
+        self, state: _GoalLoopState, timeout_s: float, *, ws: Any = None
     ) -> tuple[
         Literal["cancelled", "steered", "native_steered", "resumed", "timeout", "audio_error"],
         str,
@@ -1997,6 +2048,16 @@ class MySkyController:
                     parsed = json.loads(raw_msg)
                 except (ValueError, TypeError):
                     parsed = None
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("type") == "action.proposal"
+                    and ws is not None
+                ):
+                    await self._ack_dropped_passive_proposal(ws, state, parsed)
+                    continue
+                if isinstance(parsed, dict) and parsed.get("type") == "turn.silent":
+                    self._discard_dropped_passive_seq(state, parsed)
+                    continue
                 if isinstance(parsed, dict) and parsed.get("type") == "error":
                     detail = str(parsed.get("detail") or "gateway_error").strip()
                     if "audio" in detail.lower():
@@ -2050,6 +2111,7 @@ class MySkyController:
             expected_type,
             revision=state.revision if revision is None else revision,
             require_session_id=require_session_id,
+            ws=ws,
         )
         if ack_err == "cancelled":
             return await self._cancel_run(ws, state, steps_done)
@@ -2076,6 +2138,7 @@ class MySkyController:
                         state,
                         "goal.barge_in.ack",
                         revision=state.revision,
+                        ws=ws,
                     )
                     if ack_err == "cancelled":
                         return await self._cancel_run(ws, state, steps_done)
@@ -2093,7 +2156,7 @@ class MySkyController:
                 await self._push_initial_context_frame_if_safe(ws, state, None)
 
             outcome, err_detail = await self._wait_during_barge_in(
-                state, self._BARGE_IN_AUTO_RESUME_S
+                state, self._BARGE_IN_AUTO_RESUME_S, ws=ws
             )
             if outcome == "cancelled":
                 return await self._cancel_run(ws, state, steps_done)
@@ -2161,6 +2224,7 @@ class MySkyController:
                 steps_done,
             )
 
+        state.dropped_passive_frame_seqs.clear()
         next_rev = self._bump_token_revision(state.token)
         return await self._send_control_and_ack(
             ws,
@@ -2475,6 +2539,7 @@ class MySkyController:
         *,
         expected_type: str,
         frame_seq: int,
+        ws: Any = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """Receive `expected_type` for `frame_seq`, draining stale async frames when needed."""
         while True:
@@ -2494,9 +2559,15 @@ class MySkyController:
                 and mtype in {"frame.ack", "action.proposal", "turn.silent"}
                 and self._is_older_frame_seq(msg, frame_seq)
             ):
+                if mtype == "action.proposal" and ws is not None:
+                    await self._ack_dropped_passive_proposal(ws, state, msg)
+                elif mtype == "turn.silent":
+                    self._discard_dropped_passive_seq(state, msg)
                 continue
             if state.drain_stale_wire:
                 if mtype == expected_type and self._is_older_frame_seq(msg, frame_seq):
+                    if mtype == "action.proposal" and ws is not None:
+                        await self._ack_dropped_passive_proposal(ws, state, msg)
                     continue
                 if (
                     mtype != expected_type
@@ -2506,6 +2577,10 @@ class MySkyController:
                         or self._is_older_frame_seq(msg, frame_seq)
                     )
                 ):
+                    if mtype == "action.proposal" and ws is not None:
+                        await self._ack_dropped_passive_proposal(ws, state, msg)
+                    elif mtype == "turn.silent":
+                        self._discard_dropped_passive_seq(state, msg)
                     continue
             state.drain_stale_wire = False
             return msg, "ok"
@@ -2518,7 +2593,7 @@ class MySkyController:
         state.last_pushed_digest = frame.digest
         await self._ws_send_json(ws, state, self._build_frame_push_payload(frame, trigger=trigger))
         frame_ack, status = await self._recv_step_wire_msg(
-            state, expected_type="frame.ack", frame_seq=frame.frame_seq
+            state, expected_type="frame.ack", frame_seq=frame.frame_seq, ws=ws
         )
         if status == "cancelled":
             return None, await self._cancel_run(ws, state, step - 1), False
@@ -2544,7 +2619,7 @@ class MySkyController:
             },
         )
         reply, status = await self._recv_step_wire_msg(
-            state, expected_type="action.proposal", frame_seq=frame.frame_seq
+            state, expected_type="action.proposal", frame_seq=frame.frame_seq, ws=ws
         )
         if status == "cancelled":
             return None, await self._cancel_run(ws, state, step - 1), False
@@ -2597,6 +2672,7 @@ class MySkyController:
         while True:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.0:
+                state.dropped_passive_frame_seqs.add(frame.frame_seq)
                 state.drain_stale_wire = True
                 return "timeout"
             msg = await self._recv_or_cancel(state, preempt_on_steer=True, timeout=remaining)
@@ -2606,6 +2682,7 @@ class MySkyController:
                 state.drain_stale_wire = True
                 return "preempted"
             if msg is None:
+                state.dropped_passive_frame_seqs.add(frame.frame_seq)
                 state.drain_stale_wire = True
                 return "timeout"
             mtype = msg.get("type")
@@ -2622,10 +2699,12 @@ class MySkyController:
                 continue
             if mtype == "turn.silent":
                 if self._is_older_frame_seq(msg, frame.frame_seq):
+                    self._discard_dropped_passive_seq(state, msg)
                     continue
                 return "silent"
             if mtype == "action.proposal":
                 if self._is_older_frame_seq(msg, frame.frame_seq):
+                    await self._ack_dropped_passive_proposal(ws, state, msg)
                     continue
                 proposal, prop_err = self._parse_proposal_msg(
                     msg, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step + 1}"
@@ -2641,6 +2720,18 @@ class MySkyController:
                 step,
                 f"gateway_error: unexpected type {mtype!r} ({msg.get('detail') or 'no detail'})",
             )
+
+    async def _sleep_wait_remaining(
+        self, ws: Any, state: _GoalLoopState, step: int, seconds: float
+    ) -> _StepDispatchResult | None:
+        """Sleep out a WAIT slice without passive frames; return early on cancel or preemption."""
+        if not await self._sleep_or_cancel(seconds):
+            return None
+        if state.token.is_cancelled():
+            return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        if state.token.has_barge_in_or_steer():
+            return _StepDispatchResult(preempted=True)
+        return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
 
     async def _wait_with_passive_frames(
         self,
@@ -2661,9 +2752,13 @@ class MySkyController:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.0:
                 return None
+            if remaining < self._MIN_PASSIVE_WAIT_BUDGET_S:
+                return await self._sleep_wait_remaining(ws, state, step, remaining)
 
             wait_s = monitor.time_until_next_poll()
             if wait_s > 0.0:
+                if (remaining - wait_s) < self._MIN_PASSIVE_WAIT_BUDGET_S:
+                    return await self._sleep_wait_remaining(ws, state, step, remaining)
                 if await self._sleep_or_cancel(min(remaining, wait_s)):
                     if state.token.is_cancelled():
                         return _StepDispatchResult(
@@ -2689,6 +2784,9 @@ class MySkyController:
             if frame_err is not None or not frame.window_stable:
                 continue
 
+            if (deadline - asyncio.get_running_loop().time()) < self._MIN_PASSIVE_WAIT_BUDGET_S:
+                continue
+
             outcome = await self._send_passive_frame_and_wait(ws, state, step, frame, deadline)
             if isinstance(outcome, ControllerRunSummary):
                 return _StepDispatchResult(summary=outcome)
@@ -2709,18 +2807,13 @@ class MySkyController:
         live_title: str,
     ) -> _StepDispatchResult:
         t_wait = time.perf_counter()
-        if state.supports_duplex_streaming:
-            early = await self._wait_with_passive_frames(
-                ws, state, step, action_id, action.duration_ms / 1000.0
-            )
-            if early is not None:
-                return early
-        elif await self._sleep_or_cancel(action.duration_ms / 1000.0):
-            if state.token.is_cancelled():
-                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-            if state.token.has_barge_in_or_steer():
-                return _StepDispatchResult(preempted=True)
-            return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
+        duration_s = action.duration_ms / 1000.0
+        if state.supports_duplex_streaming and duration_s >= self._MIN_PASSIVE_WAIT_BUDGET_S:
+            early = await self._wait_with_passive_frames(ws, state, step, action_id, duration_s)
+        else:
+            early = await self._sleep_wait_remaining(ws, state, step, duration_s)
+        if early is not None:
+            return early
 
         post_status, post_detail = await asyncio.to_thread(
             self._sample_live_invariants_sync, live_title, state.token

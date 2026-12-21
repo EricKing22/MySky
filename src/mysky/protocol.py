@@ -37,6 +37,7 @@ WIRE_REJECTION_CODES: frozenset[str] = frozenset(
         "confirmation_required",
         "user_denied",
         "denied",
+        "dropped:wait_timeout",
     }
 )
 

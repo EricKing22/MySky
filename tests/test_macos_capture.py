@@ -619,3 +619,161 @@ def test_doctor_checks_reports_macos_capture_backend_and_screencapture_cli(
     assert rep_missing_sc["screencapture_cli"] is False
     assert rep_missing_sc["macos_capture_backend"] == "screencapture"
     assert any("screencapture CLI missing" in w for w in rep_missing_sc["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_macos_lsappinfo_type_text_rechecks_every_char_zero_leak_on_protected_switch_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P1-3: lsappinfo typing rechecks every char with 0 leaked chars on protected switch."""
+    import asyncio
+
+    from mysky.client.controller import MySkyController, _DispatchOutcome, _RunToken
+    from mysky.config import AppSettings, SafetySettings
+    from mysky.protocol import ActionKind, DesktopAction
+    from mysky.runtime.base import WindowInfo
+
+    monkeypatch.delenv("MYSKY_MACOS_FRONTMOST_BACKEND", raising=False)
+    monkeypatch.setattr(desktop_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(desktop_mod.platform, "mac_ver", _make_mac_ver("26.6"))
+    monkeypatch.setattr(desktop_mod, "_lsappinfo_available", lambda: True)
+    assert desktop_mod._use_macos_lsappinfo_frontmost() is True
+
+    text_50 = "测试受保护窗口零泄字" * 5
+    assert len(text_50) == 50
+
+    async def _run_case(
+        *,
+        switch_at: int | None = None,
+        switch_app: tuple[int, str, str] = (999, "1Password", "com.1password.1password"),
+        cancel_at: int | None = None,
+    ) -> tuple[_DispatchOutcome, str, list[str], int]:
+        posted_downs: list[str] = []
+        recheck_count = [0]
+        front_state: dict[str, Any] = {
+            "app": (300, "Google Chrome", "com.google.Chrome"),
+            "windows": [
+                {
+                    "kCGWindowLayer": 0,
+                    "kCGWindowAlpha": 1.0,
+                    "kCGWindowOwnerPID": 300,
+                    "kCGWindowOwnerName": "Google Chrome",
+                    "kCGWindowName": "Search Page",
+                    "kCGWindowNumber": 7001,
+                    "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 1440.0, "Height": 875.0},
+                }
+            ],
+        }
+        ctrl_box: list[MySkyController] = []
+
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and "text" in ev:
+                posted_downs.append(ev["text"])
+            elif not ev.get("down") and "text" in ev:
+                n = len(posted_downs)
+                if switch_at is not None and n == switch_at:
+                    pid, name, bid = switch_app
+                    front_state["app"] = (pid, name, bid)
+                    front_state["windows"] = [
+                        {
+                            "kCGWindowLayer": 0,
+                            "kCGWindowAlpha": 1.0,
+                            "kCGWindowOwnerPID": pid,
+                            "kCGWindowOwnerName": name,
+                            "kCGWindowName": name,
+                            "kCGWindowNumber": 9001,
+                            "kCGWindowBounds": {
+                                "X": 0.0,
+                                "Y": 25.0,
+                                "Width": 900.0,
+                                "Height": 600.0,
+                            },
+                        }
+                    ]
+                if cancel_at is not None and n == cancel_at and ctrl_box:
+                    ctrl_box[0].cancel()
+
+        fake_quartz = SimpleNamespace(
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGWindowListExcludeDesktopElements=16,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda _o, _n: list(front_state["windows"]),
+            CGEventCreate=lambda _s: object(),
+            CGEventGetLocation=lambda _e: SimpleNamespace(x=200.0, y=200.0),
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down, "flags": 0},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, n, s: ev.update({"text": s, "u16_len": n}),
+            CGEventPost=_post,
+        )
+
+        class _CountingMacRt(LocalDesktopRuntime):
+            def _recheck_before_input(
+                self, expected_pointer: tuple[int, int] | None = None
+            ) -> None:
+                recheck_count[0] += 1
+                super()._recheck_before_input(expected_pointer)
+
+        monkeypatch.setattr(
+            desktop_mod,
+            "_macos_frontmost_info_via_lsappinfo",
+            lambda: front_state["app"],
+        )
+
+        rt = _CountingMacRt()
+        rt.system = "darwin"
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        ctrl = MySkyController(rt, cfg)
+        ctrl_box.append(ctrl)
+        tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+        ctrl._active_token = tok
+        ctrl.guard.record_dispatched_pointer((200, 200))
+        expected_win = WindowInfo(
+            title="Search Page",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:300:7001",
+            readable=True,
+        )
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text=text_50)
+        with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
+            outcome, _rec, detail = await asyncio.to_thread(
+                ctrl._safe_dispatch_sync,
+                act,
+                "act-lsappinfo-type",
+                "Search Page",
+                tok,
+                expected_window=expected_win,
+            )
+        return outcome, detail, posted_downs, recheck_count[0]
+
+    # 1) Switch to 1Password after char 3 -> strictly 0 leaked chars (stops at 3).
+    out_3, det_3, posted_3, rec_3 = await _run_case(
+        switch_at=3, switch_app=(999, "1Password", "com.1password.1password")
+    )
+    assert out_3 is _DispatchOutcome.BLOCKED
+    assert "protected" in det_3.lower()
+    assert len(posted_3) == 3
+    assert rec_3 == 3
+
+    # 2) Switch to Keychain Access after char 17 -> strictly 0 leaked chars (stops at 17).
+    out_17, det_17, posted_17, rec_17 = await _run_case(
+        switch_at=17, switch_app=(998, "Keychain Access", "com.apple.keychainaccess")
+    )
+    assert out_17 is _DispatchOutcome.BLOCKED
+    assert "protected" in det_17.lower()
+    assert len(posted_17) == 17
+    assert rec_17 == 17
+
+    # 3) Mid-typing cancel after char 5 -> immediate O(1) abort before char 6.
+    out_can, _det_can, posted_can, _rec_can = await _run_case(cancel_at=5)
+    assert out_can is _DispatchOutcome.CANCELLED
+    assert len(posted_can) == 5
+
+    # 4) Clean 50-char typing under lsappinfo completes all 50 chars with 49 mid-loop rechecks.
+    out_ok, _det_ok, posted_ok, rec_ok = await _run_case()
+    assert out_ok is _DispatchOutcome.DISPATCHED
+    assert "".join(posted_ok) == text_50
+    assert rec_ok == 49

@@ -232,3 +232,74 @@ def test_failed_type_text_rollback_allows_retry_without_weakening_repeat_guard()
     stuck_click = guard.check_action(click_act, window_title="App", frame_digest="same")
     assert not stuck_click.allowed and stuck_click.blocked
     assert "repeated click" in stuck_click.reason
+
+
+def test_loop_guard_blocks_oscillating_scroll_digests_without_false_positive_on_real_scroll() -> (
+    None
+):
+    """R3-P2-1: catch A/B and period-3/4 ping-pong scrolls while allowing continuous real scrolls."""
+    scroll_up = DesktopAction(kind=ActionKind.SCROLL, delta_y=4)
+    scroll_down = DesktopAction(kind=ActionKind.SCROLL, delta_y=-4)
+
+    # 1) A <-> B ping-pong with screen_changed=None trips loop_guard at step 4 (limit=3).
+    guard = SafetyGuard(SafetySettings(mode="autonomous", loop_repeat_limit=3))
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="B").allowed
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    blocked_ab = guard.check_action(scroll_up, window_title="Browser", frame_digest="B")
+    assert not blocked_ab.allowed and blocked_ab.blocked
+    assert "repeated scroll" in blocked_ab.reason
+
+    # 2) Same A <-> B ping-pong when controller computes adjacent screen_changed=True (A != B).
+    guard.reset_loop_state()
+    assert guard.check_action(
+        scroll_up, window_title="Browser", frame_digest="A", screen_changed=None
+    ).allowed
+    assert guard.check_action(
+        scroll_up, window_title="Browser", frame_digest="B", screen_changed=True
+    ).allowed
+    assert guard.check_action(
+        scroll_up, window_title="Browser", frame_digest="A", screen_changed=True
+    ).allowed
+    blocked_ab_ctrl = guard.check_action(
+        scroll_up, window_title="Browser", frame_digest="B", screen_changed=True
+    )
+    assert not blocked_ab_ctrl.allowed and blocked_ab_ctrl.blocked
+    assert "repeated scroll" in blocked_ab_ctrl.reason
+
+    # 3) Period-4 oscillation (A -> B -> C -> D -> A -> B) also triggers loop_guard cleanly.
+    guard.reset_loop_state()
+    for d in ("A", "B", "C", "D", "A"):
+        assert guard.check_action(scroll_up, window_title="Browser", frame_digest=d).allowed
+    blocked_p4 = guard.check_action(scroll_up, window_title="Browser", frame_digest="B")
+    assert not blocked_p4.allowed and blocked_p4.blocked
+
+    # 4) Continuous real scrolling (every frame has a distinct digest) never false-triggers.
+    guard.reset_loop_state()
+    for idx in range(15):
+        assert guard.check_action(
+            scroll_down,
+            window_title="Browser",
+            frame_digest=f"scroll-pos-{idx}",
+            screen_changed=(None if idx == 0 else True),
+        ).allowed
+
+    # 5) Direction change, non-scroll action, and snapshot/restore isolate the digest window.
+    guard.reset_loop_state()
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="B").allowed
+    snap = guard.snapshot_loop_state()
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    # Restoring snapshot rolls back both count and recent digest window cleanly.
+    guard.restore_loop_state(snap)
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    # Switching direction clears the window -> returning to "A" is allowed fresh.
+    assert guard.check_action(scroll_down, window_title="Browser", frame_digest="A").allowed
+    # Switching to non-scroll action clears the window cleanly.
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("tab",)),
+        window_title="Browser",
+        frame_digest="A",
+    ).allowed
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="A").allowed
+    assert guard.check_action(scroll_up, window_title="Browser", frame_digest="B").allowed

@@ -1495,6 +1495,7 @@ async def test_x11_late_human_takeover_during_post_move_foreground_query_blocks_
     from mysky.runtime.base import WindowInfo
 
     screen = VirtualDesktopRuntime()
+    screen.pointer_px = (100, 100)
     trace: list[str] = []
 
     class _LateMoveDesktop(LocalDesktopRuntime):
@@ -2607,6 +2608,12 @@ async def test_same_window_title_reobserve_capture_jitter_and_strict_gateway_enu
             "blocked:foreground_title_changed", ok=False, blocked=True
         )
         == "blocked:foreground_title_changed"
+    )
+    assert (
+        server_mod._sanitize_receipt_detail(
+            "dropped:wait_timeout", ok=False, blocked=False, action_kind="type_text"
+        )
+        == "dropped:wait_timeout"
     )
 
 
@@ -6342,7 +6349,7 @@ async def test_controller_duplex_wait_timeout_drops_late_older_proposal_after_ne
                                 "revision": msg["revision"],
                                 "frame_seq": seq,
                                 "action_id": "wait-1",
-                                "action": {"action": "wait", "duration_ms": 250},
+                                "action": {"action": "wait", "duration_ms": 1150},
                             }
                         )
                     )
@@ -6406,7 +6413,7 @@ async def test_controller_duplex_wait_timeout_drops_late_older_proposal_after_ne
         await asyncio.sleep(0.05)
         rt.alert_banner = "Still loading..."
         await asyncio.wait_for(passive_pushed.wait(), timeout=2.0)
-        summary = await asyncio.wait_for(run_task, timeout=3.0)
+        summary = await asyncio.wait_for(run_task, timeout=4.0)
 
     assert late_sent[0] is True
     assert summary.completed is True
@@ -8717,3 +8724,602 @@ async def test_r2_p1_2_unmocked_oversized_audio_chunk_error_drain_on_resume_and_
             await srv_task
 
     assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_r3_p1_1_short_wait_skips_passive_frames_and_long_wait_timeout_emits_dropped_receipt() -> (
+    None
+):
+    """R3-P1-1: short waits (<800ms) never push passive frames; timed-out long waits emit dropped receipt."""
+    # 1) Short wait (300ms): even with screen mutations at 15 FPS, zero passive frames are pushed.
+    short_wait_issued = asyncio.Event()
+    short_seen_frames: list[dict[str, Any]] = []
+    short_turn_reqs: list[dict[str, Any]] = []
+
+    async def _short_wait_gw(ws: Any) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "short-wait-sess",
+                    "live_steering": True,
+                    "duplex_streaming": True,
+                }
+            )
+        )
+        seq = 0
+        turn_n = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "short-wait-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                short_seen_frames.append({"frame_seq": seq, "trigger": msg.get("trigger")})
+                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+            elif mtype == "turn.request":
+                turn_n += 1
+                short_turn_reqs.append(msg)
+                if turn_n == 1:
+                    short_wait_issued.set()
+                    act: dict[str, Any] = {"action": "wait", "duration_ms": 300}
+                elif turn_n == 2:
+                    act = {"action": "type_text", "text": "计算器"}
+                else:
+                    act = {"action": "done", "reason": "short_wait_clean"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "short-wait-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"sw-{turn_n}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    rt_short = VirtualDesktopRuntime()
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="autonomous", max_steps=6),
+    )
+    ctrl_short = MySkyController(rt_short, cfg)
+    assert ctrl_short._MIN_PASSIVE_WAIT_BUDGET_S == 0.8
+    async with websockets.serve(_short_wait_gw, "127.0.0.1", 0) as srv:
+        port = srv.sockets[0].getsockname()[1]
+        run_task = asyncio.create_task(
+            ctrl_short.run_goal("Open calculator", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+        )
+        await asyncio.wait_for(short_wait_issued.wait(), timeout=2.0)
+        for idx in range(3):
+            await asyncio.sleep(0.05)
+            rt_short.alert_banner = f"Spotlight opening {idx}"
+        summary_short = await asyncio.wait_for(run_task, timeout=3.0)
+
+    assert summary_short.completed is True
+    assert summary_short.reason == "short_wait_clean"
+    assert rt_short.typed_text == "计算器"
+    assert [f["trigger"] for f in short_seen_frames] == ["active", "active", "active"]
+    assert len(short_turn_reqs) == 3
+
+    # 1b) Inside a longer wait (1000ms), once passive frame 1 returns turn.silent leaving <800ms
+    #     remaining, further screen changes must NOT push a second passive frame.
+    mid_wait_ev = asyncio.Event()
+    mid_silent_ev = asyncio.Event()
+    mid_passive_count = [0]
+
+    async def _mid_budget_gw(ws: Any) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "mid-budget-sess",
+                    "live_steering": True,
+                    "duplex_streaming": True,
+                }
+            )
+        )
+        seq = 0
+        turn_n = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "mid-budget-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+                if msg.get("trigger") == "passive":
+                    mid_passive_count[0] += 1
+                    await asyncio.sleep(0.45)
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "turn.silent",
+                                "session_id": "mid-budget-sess",
+                                "revision": 1,
+                                "frame_seq": seq,
+                            }
+                        )
+                    )
+                    mid_silent_ev.set()
+            elif mtype == "turn.request":
+                turn_n += 1
+                if turn_n == 1:
+                    mid_wait_ev.set()
+                    act = {"action": "wait", "duration_ms": 1150}
+                else:
+                    act = {"action": "done", "reason": "mid_budget_ok"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "mid-budget-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"mb-{turn_n}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    rt_mid = VirtualDesktopRuntime()
+    ctrl_mid = MySkyController(rt_mid, cfg)
+    async with websockets.serve(_mid_budget_gw, "127.0.0.1", 0) as srv:
+        port = srv.sockets[0].getsockname()[1]
+        run_task = asyncio.create_task(
+            ctrl_mid.run_goal("Mid budget wait", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+        )
+        await asyncio.wait_for(mid_wait_ev.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        rt_mid.alert_banner = "First change"
+        await asyncio.wait_for(mid_silent_ev.wait(), timeout=2.0)
+        rt_mid.alert_banner = "Second change with <800ms left"
+        summary_mid = await asyncio.wait_for(run_task, timeout=4.0)
+
+    assert summary_mid.completed is True
+    assert mid_passive_count[0] == 1
+
+    # 2) Long wait (>=800ms) whose passive proposal arrives late (both before frame.ack and after
+    #    frame.ack) emits action.receipt(ok=False, blocked=False, detail="dropped:wait_timeout")
+    #    without executing the dropped action or polluting local summary.receipts.
+    for delivery_phase in ("before_frame_ack", "after_frame_ack"):
+        wait_ev = asyncio.Event()
+        passive_ev = asyncio.Event()
+        wire_receipts: list[dict[str, Any]] = []
+        receipt_before_turn2 = [False]
+
+        async def _late_receipt_gw(
+            ws: Any,
+            *,
+            _phase: str = delivery_phase,
+            _wait_ev: asyncio.Event = wait_ev,
+            _passive_ev: asyncio.Event = passive_ev,
+            _wire_receipts: list[dict[str, Any]] = wire_receipts,
+            _before_t2: list[bool] = receipt_before_turn2,
+        ) -> None:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "welcome",
+                        "session_id": f"drop-sess-{_phase}",
+                        "live_steering": True,
+                        "duplex_streaming": True,
+                    }
+                )
+            )
+            seq = 0
+            passive_seq = 0
+            turn_n = 0
+            late_emitted = False
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg["type"]
+                if mtype == "goal.set":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "goal.ack",
+                                "session_id": f"drop-sess-{_phase}",
+                                "revision": msg["revision"],
+                            }
+                        )
+                    )
+                elif mtype == "action.receipt":
+                    _wire_receipts.append(msg)
+                elif mtype == "frame.push":
+                    seq = msg["frame_seq"]
+                    if msg.get("trigger") == "passive":
+                        passive_seq = seq
+                        await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+                        _passive_ev.set()
+                        continue
+                    if _phase == "before_frame_ack" and passive_seq > 0 and not late_emitted:
+                        late_emitted = True
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action.proposal",
+                                    "session_id": f"drop-sess-{_phase}",
+                                    "revision": 1,
+                                    "frame_seq": passive_seq,
+                                    "action_id": "late-passive-type",
+                                    "action": {"action": "type_text", "text": "计算器"},
+                                }
+                            )
+                        )
+                    await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+                elif mtype == "turn.request":
+                    turn_n += 1
+                    if turn_n == 1:
+                        _wait_ev.set()
+                        act = {"action": "wait", "duration_ms": 1150}
+                    elif turn_n == 2:
+                        if _phase == "before_frame_ack":
+                            _before_t2[0] = any(
+                                r.get("action_id") == "late-passive-type"
+                                and r.get("detail") == "dropped:wait_timeout"
+                                for r in _wire_receipts
+                            )
+                        elif not late_emitted:
+                            late_emitted = True
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "action.proposal",
+                                        "session_id": f"drop-sess-{_phase}",
+                                        "revision": msg["revision"],
+                                        "frame_seq": passive_seq,
+                                        "action_id": "late-passive-type",
+                                        "action": {"action": "type_text", "text": "计算器"},
+                                    }
+                                )
+                            )
+                        act = {"action": "click", "x": 500, "y": 500}
+                    else:
+                        act = {"action": "done", "reason": "dropped_receipt_sent"}
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "action.proposal",
+                                "session_id": f"drop-sess-{_phase}",
+                                "revision": msg["revision"],
+                                "frame_seq": seq,
+                                "action_id": f"act-{turn_n}",
+                                "action": act,
+                            }
+                        )
+                    )
+
+        rt_late = VirtualDesktopRuntime()
+        ctrl_late = MySkyController(rt_late, cfg)
+        async with websockets.serve(_late_receipt_gw, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            run_task = asyncio.create_task(
+                ctrl_late.run_goal(
+                    f"Late passive {delivery_phase}",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                )
+            )
+            await asyncio.wait_for(wait_ev.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            rt_late.alert_banner = "Still opening..."
+            await asyncio.wait_for(passive_ev.wait(), timeout=2.0)
+            summary_late = await asyncio.wait_for(run_task, timeout=4.0)
+
+        assert summary_late.completed is True
+        assert rt_late.typed_text == ""
+        assert rt_late.buttons[0].clicked_count == 1
+        dropped = [r for r in wire_receipts if r.get("action_id") == "late-passive-type"]
+        assert len(dropped) == 1
+        assert dropped[0]["ok"] is False
+        assert dropped[0]["blocked"] is False
+        assert dropped[0]["detail"] == "dropped:wait_timeout"
+        assert dropped[0].get("action") == {"kind": "type_text", "text_len": 3, "replace": False}
+        assert all(r.action_id != "late-passive-type" for r in summary_late.receipts)
+        if delivery_phase == "before_frame_ack":
+            assert receipt_before_turn2[0] is True
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_1_controller_e2e_ab_oscillating_scroll_triggers_loop_guard_and_real_scroll_passes() -> (
+    None
+):
+    """R3-P2-1 E2E: controller trips loop_guard on A/B ping-pong scroll without breaking real scroll."""
+    from PIL import ImageDraw
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="autonomous", loop_repeat_limit=3, max_steps=12),
+    )
+
+    class _AlternatingScrollRuntime(VirtualDesktopRuntime):
+        def __init__(self, *, mode: str) -> None:
+            super().__init__()
+            self._mode = mode
+            self._cap_idx = 0
+
+        def capture_image(self) -> Any:
+            self._cap_idx += 1
+            img = super().capture_image()
+            draw = ImageDraw.Draw(img)
+            if self._mode == "pingpong":
+                # Strict A <-> B visual oscillation (e.g. blinking caret / banner at scrollY=0).
+                color = (220, 40, 40) if (self._cap_idx % 2 == 1) else (40, 220, 40)
+                draw.rectangle([20, 20, 240, 140], fill=color)
+            else:
+                # Genuine scrolling: every frame has unique visual content.
+                c = (self._cap_idx * 37) % 240
+                draw.rectangle(
+                    [20, 20 + self._cap_idx * 15, 240, 80 + self._cap_idx * 15],
+                    fill=(c, 120, 240 - c),
+                )
+            return img
+
+    # 1) A <-> B ping-pong at top of page trips loop_guard at step 4 (never runs all 12 steps).
+    rt_pp = _AlternatingScrollRuntime(mode="pingpong")
+    scroll_actions = [DesktopAction(kind=ActionKind.SCROLL, delta_y=4) for _ in range(12)]
+    srv1, task1, port1 = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(scroll_actions))
+    )
+    try:
+        ctrl1 = MySkyController(rt_pp, cfg)
+        res_pp = await asyncio.wait_for(
+            ctrl1.run_goal("Scroll to top", gateway_url=f"ws://127.0.0.1:{port1}/ws/session"),
+            timeout=5.0,
+        )
+    finally:
+        srv1.should_exit = True
+        await task1
+
+    assert res_pp.completed is False
+    assert res_pp.steps == 4
+    assert "loop guard" in res_pp.reason.lower()
+    assert "repeated scroll" in res_pp.reason.lower()
+
+    # 2) Genuine continuous scrolling with distinct frames completes all 6 scrolls + DONE.
+    rt_real = _AlternatingScrollRuntime(mode="real")
+    real_actions = [DesktopAction(kind=ActionKind.SCROLL, delta_y=-4) for _ in range(6)] + [
+        DesktopAction(kind=ActionKind.DONE, reason="scrolled_to_target")
+    ]
+    srv2, task2, port2 = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(real_actions))
+    )
+    try:
+        ctrl2 = MySkyController(rt_real, cfg)
+        res_real = await asyncio.wait_for(
+            ctrl2.run_goal("Scroll down", gateway_url=f"ws://127.0.0.1:{port2}/ws/session"),
+            timeout=5.0,
+        )
+    finally:
+        srv2.should_exit = True
+        await task2
+
+    assert res_real.completed is True
+    assert res_real.reason == "scrolled_to_target"
+    assert res_real.steps == 7
+
+
+@pytest.mark.asyncio
+async def test_astra_p1_2_x11_same_coord_pointer_and_drag_skip_mousemove_keep_recheck_and_mouseup() -> (
+    None
+):
+    """Astra P1-2: X11 pointer/drag skip redundant mousemove --sync, keep recheck & drag mouseup."""
+    from types import SimpleNamespace
+
+    from mysky.runtime import desktop as desktop_mod
+    from mysky.runtime.base import WindowInfo
+
+    screen = VirtualDesktopRuntime()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+
+    # 1) MOVE(500,500) -> CLICK(500,500) -> DRAG(500,500 -> 800,500) -> DRAG(800,500 -> 800,500):
+    #    never runs mousemove --sync to a coordinate where the cursor already sits, and always
+    #    executes click/mousedown/mouseup cleanly.
+    cursor = [100, 100]
+    cmds: list[list[str]] = []
+    frame_idx = [0]
+
+    class _X11PtrDragRt(LocalDesktopRuntime):
+        def capture_image(self) -> Any:
+            frame_idx[0] += 1
+            img = screen.capture_image().copy()
+            img.putpixel((frame_idx[0] * 10, 10), (255, 0, 0))
+            return img
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1001, 1001)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(title="Canvas", app_name="Canvas", window_id="x11:77", readable=True)
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (cursor[0], cursor[1])
+
+    def _fake_run(argv: list[str], **_kw: Any) -> Any:
+        cmds.append(list(argv))
+        if argv[:2] == ["xdotool", "mousemove"]:
+            target_pt = (int(argv[-2]), int(argv[-1]))
+            if target_pt == (cursor[0], cursor[1]):
+                raise AssertionError(f"redundant xdotool mousemove --sync to {target_pt}")
+            cursor[0], cursor[1] = target_pt
+        return SimpleNamespace(returncode=0, stdout="")
+
+    rt = _X11PtrDragRt()
+    rt.system = "linux"
+    actions = [
+        DesktopAction(kind=ActionKind.MOVE, target=NormCoord(500, 500)),
+        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+        DesktopAction(
+            kind=ActionKind.DRAG,
+            target=NormCoord(500, 500),
+            end_target=NormCoord(800, 500),
+        ),
+        DesktopAction(
+            kind=ActionKind.DRAG,
+            target=NormCoord(800, 500),
+            end_target=NormCoord(800, 500),
+        ),
+        DesktopAction(kind=ActionKind.DONE, reason="x11_ptr_drag_ok"),
+    ]
+    srv, task, port = await _run_with_server(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        with patch.object(
+            desktop_mod, "subprocess", SimpleNamespace(run=_fake_run, PIPE=-1, DEVNULL=-3)
+        ):
+            ctrl = MySkyController(rt, cfg)
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("move click drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=10.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is True
+    assert summary.reason == "x11_ptr_drag_ok"
+    assert cmds == [
+        ["xdotool", "mousemove", "--sync", "500", "500"],
+        ["xdotool", "click", "1"],
+        ["xdotool", "mousedown", "1"],
+        ["xdotool", "mousemove", "--sync", "800", "500"],
+        ["xdotool", "mouseup", "1"],
+        ["xdotool", "mousedown", "1"],
+        ["xdotool", "mouseup", "1"],
+    ]
+
+    # 2) Same-coord CLICK and DRAG still invoke _recheck_before_input and abort before click/mousedown.
+    async def _check_same_coord_recheck(kind: ActionKind, mode: str) -> None:
+        mode_cmds: list[list[str]] = []
+        mode_cursor = [500, 500]
+        mode_protected = False
+        rechecked = [False]
+
+        class _SameCoordRecheckRt(LocalDesktopRuntime):
+            def capture_image(self) -> Any:
+                return screen.capture_image()
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1001, 1001)
+
+            def foreground_window(self) -> WindowInfo:
+                return WindowInfo(
+                    title="1Password" if mode_protected else "Canvas",
+                    app_name="1Password" if mode_protected else "Canvas",
+                    window_id="x11:77",
+                    readable=True,
+                )
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (mode_cursor[0], mode_cursor[1])
+
+            def _recheck_before_input(
+                self, expected_pointer: tuple[int, int] | None = None
+            ) -> None:
+                nonlocal mode_protected
+                assert expected_pointer == (500, 500)
+                rechecked[0] = True
+                if mode == "cancel":
+                    ctrl_m.cancel()
+                elif mode == "focus":
+                    mode_protected = True
+                elif mode == "manual":
+                    mode_cursor[:] = [20, 20]
+                super()._recheck_before_input(expected_pointer)
+
+        def _record_mode_run(argv: list[str], **_kw: Any) -> Any:
+            mode_cmds.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        rt_m = _SameCoordRecheckRt()
+        rt_m.system = "linux"
+        ctrl_m = MySkyController(rt_m, cfg)
+        act_m = (
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+            if kind is ActionKind.CLICK
+            else DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(500, 500),
+                end_target=NormCoord(800, 500),
+            )
+        )
+        srv_m, task_m, port_m = await _run_with_server(
+            create_gateway_app(
+                cfg, planner=ScriptedPlanner([act_m, DesktopAction(ActionKind.DONE)])
+            )
+        )
+        try:
+            with patch.object(
+                desktop_mod,
+                "subprocess",
+                SimpleNamespace(run=_record_mode_run, PIPE=-1, DEVNULL=-3),
+            ):
+                res_m = await asyncio.wait_for(
+                    ctrl_m.run_goal(
+                        f"same-{kind.value}-{mode}",
+                        gateway_url=f"ws://127.0.0.1:{port_m}/ws/session",
+                    ),
+                    timeout=6.0,
+                )
+        finally:
+            srv_m.should_exit = True
+            await task_m
+
+        assert rechecked[0] is True, (kind, mode)
+        assert res_m.completed is False, (kind, mode)
+        assert mode_cmds == [], (kind, mode, mode_cmds)
+
+    for kind in (ActionKind.CLICK, ActionKind.DRAG):
+        for mode in ("cancel", "focus", "manual"):
+            await _check_same_coord_recheck(kind, mode)
+
+    # 3) If mousemove --sync fails mid-drag after mousedown, finally MUST still release mouseup 1.
+    drag_err_cmds: list[list[str]] = []
+
+    def _fail_drag_move(argv: list[str], **_kw: Any) -> Any:
+        drag_err_cmds.append(list(argv))
+        if argv[:2] == ["xdotool", "mousemove"]:
+            raise RuntimeError("x11 drag move boom")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    rt_err = _X11PtrDragRt()
+    rt_err.system = "linux"
+    cursor[:] = [500, 500]
+    with patch.object(
+        desktop_mod, "subprocess", SimpleNamespace(run=_fail_drag_move, PIPE=-1, DEVNULL=-3)
+    ):
+        rec_err = rt_err.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(500, 500),
+                end_target=NormCoord(800, 500),
+            ),
+            "drag-err",
+        )
+    assert rec_err.ok is False and rec_err.detail == "dispatch_error:drag:RuntimeError"
+    assert drag_err_cmds == [
+        ["xdotool", "mousedown", "1"],
+        ["xdotool", "mousemove", "--sync", "800", "500"],
+        ["xdotool", "mouseup", "1"],
+    ]
