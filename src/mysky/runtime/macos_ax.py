@@ -75,6 +75,7 @@ _MACOS_WINDOW_ID_RE = re.compile(
     r"^(?:(?:cgwin|macos):([1-9]\d*):([1-9]\d*)|cgdesktop:([1-9]\d*))$"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_ASCII_ALNUM_RE = re.compile(r"[0-9a-z]")
 _TITLE_APP_SEPARATORS: tuple[str, ...] = (" - ", " \u2014 ", " \u2013 ")
 
 # Roles whose text/value/children must NEVER be read under any circumstance.
@@ -375,11 +376,19 @@ def _is_redundant_decorative_label(child_cf: str, parent_cf: str) -> bool:
     """Return True when a child text/image label is already represented by its parent control label."""
     if not child_cf or not parent_cf:
         return False
-    if child_cf == parent_cf:
+    if child_cf == parent_cf or child_cf in parent_cf.split():
         return True
-    if child_cf in parent_cf.split():
-        return True
-    return len(child_cf) >= 2 and child_cf in parent_cf
+    if len(child_cf) < 2 or child_cf not in parent_cf:
+        return False
+    if _ASCII_ALNUM_RE.search(child_cf):
+        return (
+            re.search(
+                rf"(?<![0-9a-z])(?<!\d\.){re.escape(child_cf)}(?![0-9a-z])(?!\.\d)",
+                parent_cf,
+            )
+            is not None
+        )
+    return True
 
 
 def _title_matches_expected(
@@ -427,7 +436,7 @@ class _AXTreeCollector:
         expected_window_id: int | None = None,
         expected_window_title: str = "",
         max_nodes: int = 120,
-        max_depth: int = 20,
+        max_depth: int = 26,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
@@ -935,7 +944,7 @@ def extract_ax_tree_from_provider(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 20,
+    max_depth: int = 26,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,
@@ -1387,7 +1396,7 @@ def extract_macos_ax_tree(
     expected_window_id: int | None = None,
     expected_window_title: str = "",
     max_nodes: int = 120,
-    max_depth: int = 20,
+    max_depth: int = 26,
     timeout_ms: int = 80,
     max_chars: int = 3200,
     is_protected_title: Callable[[str], bool] | None = None,

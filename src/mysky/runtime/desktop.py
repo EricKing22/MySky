@@ -965,22 +965,22 @@ class LocalDesktopRuntime(DesktopRuntime):
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 20,
+        max_depth: int = 26,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
     ) -> str:
         """Extract a bounded macOS AX tree aligned to the active monitor's `CGDisplayBounds`."""
         if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
             return ""
+        if self._is_frame_bundle_protected(
+            frame,
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+        ):
+            return ""
         if is_protected_title is not None:
-            bundle_checker = getattr(
-                getattr(is_protected_title, "__self__", None), "is_protected_bundle_id", None
-            )
-            if callable(bundle_checker):
-                for bid in (frame.pre_window_bundle_id, frame.window_bundle_id):
-                    if bid and bundle_checker(bid):
-                        return ""
             for cand in (
                 frame.pre_window_app,
                 frame.pre_window_owner,

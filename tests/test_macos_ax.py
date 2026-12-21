@@ -59,9 +59,11 @@ from mysky.runtime.macos_ax import (
     _K_AX_VALUE_CGPOINT,
     _K_AX_VALUE_CGRECT,
     _K_AX_VALUE_CGSIZE,
+    _AXTreeCollector,
     _CGPoint,
     _CGRect,
     _CGSize,
+    _is_redundant_decorative_label,
     _MacOSCTypesAXProvider,
     extract_ax_tree_from_provider,
 )
@@ -609,7 +611,7 @@ def test_same_pid_cross_window_binding_and_desktop_6_field_protection() -> None:
         assert kwargs["pid"] == 500
         assert kwargs["expected_window_id"] == 1001
         assert kwargs["expected_window_title"] == "Normal"
-        assert kwargs["max_depth"] == 20
+        assert kwargs["max_depth"] == 26
         return '[e1] button "OK" @(500,500) [450,480,550,520]'
 
     with (
@@ -1203,10 +1205,14 @@ def test_cross_platform_degrade_doctor_config_and_cli_switches(
         monkeypatch.delenv(key, raising=False)
     default_ax = AxTreeSettings.from_env()
     assert default_ax == AxTreeSettings(
-        enabled=True, max_nodes=120, max_depth=20, timeout_ms=80, max_chars=3200
+        enabled=True, max_nodes=120, max_depth=26, timeout_ms=80, max_chars=3200
     )
     for runtime_cls in (DesktopRuntime, LocalDesktopRuntime, VirtualDesktopRuntime):
-        assert inspect.signature(runtime_cls.capture_ax_tree).parameters["max_depth"].default == 20
+        params = inspect.signature(runtime_cls.capture_ax_tree).parameters
+        assert params["max_depth"].default == 26
+        assert params["is_protected_bundle_id"].default is None
+    for fn in (_AXTreeCollector.__init__, extract_ax_tree_from_provider, extract_macos_ax_tree):
+        assert inspect.signature(fn).parameters["max_depth"].default == 26
 
     monkeypatch.setenv("MYSKY_AX_TREE_MAX_DEPTH", "32")
     assert AxTreeSettings.from_env().max_depth == 32
@@ -1719,30 +1725,47 @@ def test_chrome_app_suffix_and_overlay_joined_title_binding_and_fail_closed() ->
     assert 'button "Submit Probe" @(500,430) [400,400,600,460]' in multi_tree
 
 
-def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
-    # Chrome shell places AXWebArea at depth 8; heavy SPA DOM controls sit at depths 18-20.
+def test_default_max_depth_26_extracts_deep_spa_webarea_dom() -> None:
+    # Chrome shell places AXWebArea at depth 8; deep SPA search controls sit at depths 23-26.
+    depth_26_branch = _FakeNode(
+        role="AXGroup",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=[
+            _FakeNode(
+                role="AXGroup",
+                frame=(0.0, 0.0, 1000.0, 1000.0),
+                children=[
+                    _FakeNode(
+                        role="AXGroup",
+                        frame=(0.0, 0.0, 1000.0, 1000.0),
+                        children=[
+                            _FakeNode(
+                                role="AXLink",
+                                title="Nested Depth 26",
+                                frame=(600.0, 200.0, 160.0, 40.0),
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
     web_controls = [
         _FakeNode(role="AXButton", title="Run Probe", frame=(100.0, 200.0, 160.0, 40.0)),
         _FakeNode(
             role="AXTextField",
-            placeholder="Query",
+            placeholder="AI Search",
             value_text="MustNeverReadValue",
             frame=(300.0, 200.0, 240.0, 40.0),
         ),
-        _FakeNode(
-            role="AXGroup",
-            frame=(0.0, 0.0, 1000.0, 1000.0),
-            children=[
-                _FakeNode(role="AXLink", title="Nested Depth 20", frame=(600.0, 200.0, 160.0, 40.0))
-            ],
-        ),
+        depth_26_branch,
     ]
-    # AXWindow (0) -> 7 chrome AXGroups (1..7) -> AXWebArea (8) -> 10 SPA AXGroups (9..18)
-    # -> controls at depth 19 + nested AXGroup (19) -> AXLink at depth 20.
+    # AXWindow (0) -> 7 chrome AXGroups (1..7) -> AXWebArea (8) -> 14 SPA AXGroups (9..22)
+    # -> controls at depth 23 + 3 nested AXGroups (23..25) -> AXLink at depth 26.
     inner: _FakeNode = _FakeNode(
         role="AXGroup", frame=(0.0, 80.0, 1000.0, 920.0), children=web_controls
     )
-    for _ in range(9):
+    for _ in range(13):
         inner = _FakeNode(role="AXGroup", frame=(0.0, 80.0, 1000.0, 920.0), children=[inner])
     web_area = _FakeNode(
         role="AXWebArea",
@@ -1760,7 +1783,7 @@ def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
         children=[cur],
     )
 
-    # Zero-config default max_depth=20 reaches depth 19/20 SPA DOM controls cleanly.
+    # Zero-config default max_depth=26 reaches depth 23-26 SPA DOM controls cleanly.
     prov_default = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
     tree_default = extract_ax_tree_from_provider(
         prov_default,
@@ -1771,11 +1794,11 @@ def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
     )
     assert prov_default.live_handles == {}
     assert 'button "Run Probe" @(180,220) [100,200,260,240]' in tree_default
-    assert 'text_field "Query" @(420,220) [300,200,540,240]' in tree_default
-    assert 'link "Nested Depth 20" @(680,220) [600,200,760,240]' in tree_default
+    assert 'text_field "AI Search" @(420,220) [300,200,540,240]' in tree_default
+    assert 'link "Nested Depth 26" @(680,220) [600,200,760,240]' in tree_default
     assert "MustNeverReadValue" not in tree_default
 
-    # Legacy max_depth=14 truncated the deep SPA subtree.
+    # Legacy max_depth=20 truncated the depth 23-26 SPA search box subtree.
     prov_shallow = _FakeAXProvider(root_win=chrome_win, supports_wid=True)
     assert (
         extract_ax_tree_from_provider(
@@ -1784,17 +1807,17 @@ def test_default_max_depth_20_extracts_deep_spa_webarea_dom() -> None:
             screen_bounds=(0, 0, 1000, 1000),
             expected_window_id=26299,
             expected_window_title="MySky Probe",
-            max_depth=14,
+            max_depth=20,
         )
         == ""
     )
     assert prov_shallow.live_handles == {}
 
-    # Chains strictly deeper than default max_depth=20 (leaf at depth 21) remain capped cleanly.
+    # Chains strictly deeper than default max_depth=26 (leaf at depth 27) remain capped cleanly.
     too_deep: _FakeNode = _FakeNode(
-        role="AXButton", title="Depth21Leaf", frame=(100.0, 100.0, 80.0, 30.0)
+        role="AXButton", title="Depth27Leaf", frame=(100.0, 100.0, 80.0, 30.0)
     )
-    for _ in range(20):
+    for _ in range(26):
         too_deep = _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep])
     deep_win = _FakeNode(
         role="AXWindow", title="TooDeep", frame=(0.0, 0.0, 1000.0, 1000.0), children=[too_deep]
@@ -2079,6 +2102,152 @@ def test_labeled_link_button_suppresses_decorative_text_preserving_nested_contro
         == ""
     )
     assert prov_prot.live_handles == {}
+
+
+def test_redundant_decorative_label_word_and_number_boundaries() -> None:
+    """Latin/numeric labels enforce word and decimal boundaries; CJK labels keep substring dedup."""
+    preserve_pairs = (
+        ("¥19", "原价 ¥199"),
+        ("¥19", "¥19.90"),
+        ("90", "¥19.90"),
+        ("28GB", "128GB"),
+        ("v2", "v2.1"),
+        ("99+", "199+"),
+    )
+    suppress_pairs = (
+        ("¥199", "原价 ¥199."),
+        ("¥19.90", "原价 ¥19.90"),
+        ("99+", "99+ 消息"),
+        ("消息", "99+ 消息"),
+        ("submit", "submit order"),
+        ("登录", "登录注册"),
+    )
+    for child, parent in preserve_pairs:
+        got = _is_redundant_decorative_label(child.casefold(), parent.casefold())
+        assert got is False, f"expected preserve: {child!r} in {parent!r}"
+    for child, parent in suppress_pairs:
+        got = _is_redundant_decorative_label(child.casefold(), parent.casefold())
+        assert got is True, f"expected suppress: {child!r} in {parent!r}"
+
+    # Full collector end-to-end verification across labeled AXLink/AXButton controls.
+    controls: list[_FakeNode] = [
+        _FakeNode(
+            role="AXLink",
+            title="原价 ¥199",
+            frame=(40.0, 40.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥19", frame=(60.0, 50.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="¥19.90",
+            frame=(40.0, 100.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥19", frame=(60.0, 110.0, 60.0, 20.0)),
+                _FakeNode(role="AXStaticText", value_text="90", frame=(130.0, 110.0, 40.0, 20.0)),
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="128GB",
+            frame=(40.0, 160.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="28GB", frame=(60.0, 170.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="v2.1",
+            frame=(40.0, 220.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="v2", frame=(60.0, 230.0, 40.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="199+",
+            frame=(40.0, 280.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="99+", frame=(60.0, 290.0, 50.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="原价 ¥199.",
+            frame=(400.0, 40.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="¥199", frame=(420.0, 50.0, 60.0, 20.0))
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="原价 ¥19.90",
+            frame=(400.0, 100.0, 220.0, 40.0),
+            children=[
+                _FakeNode(
+                    role="AXStaticText", value_text="¥19.90", frame=(420.0, 110.0, 80.0, 20.0)
+                )
+            ],
+        ),
+        _FakeNode(
+            role="AXLink",
+            title="99+ 消息",
+            frame=(400.0, 160.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="99+", frame=(420.0, 170.0, 50.0, 20.0)),
+                _FakeNode(role="AXStaticText", value_text="消息", frame=(480.0, 170.0, 60.0, 20.0)),
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="submit order",
+            frame=(400.0, 220.0, 220.0, 40.0),
+            children=[
+                _FakeNode(
+                    role="AXStaticText", value_text="submit", frame=(420.0, 230.0, 70.0, 20.0)
+                )
+            ],
+        ),
+        _FakeNode(
+            role="AXButton",
+            title="登录注册",
+            frame=(400.0, 280.0, 220.0, 40.0),
+            children=[
+                _FakeNode(role="AXStaticText", value_text="登录", frame=(420.0, 290.0, 60.0, 20.0))
+            ],
+        ),
+    ]
+    win = _FakeNode(
+        role="AXWindow",
+        title="Pricing Catalog",
+        frame=(0.0, 0.0, 1000.0, 1000.0),
+        children=controls,
+    )
+    prov = _FakeAXProvider(root_win=win)
+    tree = extract_ax_tree_from_provider(
+        prov,
+        pid=752,
+        screen_bounds=(0, 0, 1000, 1000),
+        expected_window_title="Pricing Catalog",
+    )
+    assert prov.live_handles == {}
+    # Preserved independent prices/versions/counts:
+    assert tree.count('text "¥19"') == 2
+    assert 'text "90"' in tree
+    assert 'text "28GB"' in tree
+    assert 'text "v2"' in tree
+    assert 'text "99+" @(85,300)' in tree
+    # Suppressed redundant decorative children:
+    for suppressed in (
+        'text "¥199"',
+        'text "¥19.90"',
+        'text "99+" @(445,180)',
+        'text "消息"',
+        'text "submit"',
+        'text "登录"',
+    ):
+        assert suppressed not in tree
 
 
 def test_ctypes_provider_text_area_cfnull_and_not_implemented_vs_ipc_fail_closed() -> None:
@@ -3169,7 +3338,7 @@ def test_ctypes_provider_placeholder_status_fail_closed_and_legacy_stub_fallback
 def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct capture_ax_tree calls with guard.is_protected_window enforce bundle_id protection."""
+    """Explicit is_protected_bundle_id and bound-method fallback both enforce bundle_id protection."""
     import mysky.runtime.desktop as desktop_mod
     from mysky.config import SafetySettings
     from mysky.protocol import FrameRecord
@@ -3214,17 +3383,65 @@ def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
             pre_window_bundle_id=pre_bid,
             window_bundle_id=post_bid,
         )
+        # 1. Bound-method fallback compatibility (only is_protected_title=guard.is_protected_window).
         assert rt.capture_ax_tree(frame, is_protected_title=guard.is_protected_window) == ""
+        # 2. Explicit is_protected_bundle_id works even with lambda is_protected_title or None.
+        assert (
+            rt.capture_ax_tree(
+                frame,
+                is_protected_title=lambda _: False,
+                is_protected_bundle_id=guard.is_protected_bundle_id,
+            )
+            == ""
+        )
+        assert rt.capture_ax_tree(frame, is_protected_bundle_id=guard.is_protected_bundle_id) == ""
+        # 3. VirtualDesktopRuntime also honors explicit is_protected_bundle_id.
+        vrt = VirtualDesktopRuntime()
+        assert (
+            vrt.capture_ax_tree(
+                frame,
+                is_protected_title=lambda _: False,
+                is_protected_bundle_id=guard.is_protected_bundle_id,
+            )
+            == ""
+        )
     assert extract_calls == []
 
-    # Non-protected Chrome bundle proceeds normally with default max_depth=20.
-    ok_frame = FrameRecord(
+    # Explicit is_protected_bundle_id takes priority over getattr(is_protected_title.__self__, ...).
+    custom_vault_frame = FrameRecord(
         frame_seq=2,
         captured_ms=1001,
         width=1440,
         height=900,
         jpeg_bytes=b"jpg",
         digest="d2",
+        window_title="Notes",
+        window_app="CustomVault",
+        window_owner="CustomVault",
+        window_id="cgwin:402:902",
+        window_readable=True,
+        window_stable=True,
+        pre_window_bundle_id="com.custom.vault",
+        window_bundle_id="com.custom.vault",
+    )
+    assert (
+        rt.capture_ax_tree(
+            custom_vault_frame,
+            is_protected_title=guard.is_protected_window,
+            is_protected_bundle_id=lambda bid: bid == "com.custom.vault",
+        )
+        == ""
+    )
+    assert extract_calls == []
+
+    # Non-protected Chrome bundle proceeds normally with default max_depth=26.
+    ok_frame = FrameRecord(
+        frame_seq=3,
+        captured_ms=1002,
+        width=1440,
+        height=900,
+        jpeg_bytes=b"jpg",
+        digest="d3",
         window_title="GitHub",
         window_app="Google Chrome",
         window_owner="Google Chrome",
@@ -3234,7 +3451,28 @@ def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
         pre_window_bundle_id="com.google.Chrome",
         window_bundle_id="com.google.Chrome",
     )
-    out = rt.capture_ax_tree(ok_frame, is_protected_title=guard.is_protected_window)
+    out = rt.capture_ax_tree(
+        ok_frame,
+        is_protected_title=lambda _: False,
+        is_protected_bundle_id=guard.is_protected_bundle_id,
+    )
     assert '[e1] button "OK"' in out
     assert len(extract_calls) == 1
-    assert extract_calls[0]["max_depth"] == 20
+    assert extract_calls[0]["max_depth"] == 26
+
+    # Controller._capture_ax_tree_safe explicitly wires guard.is_protected_bundle_id and max_depth=26.
+    ctrl_kwargs: list[dict[str, Any]] = []
+
+    class _SpyRuntime(VirtualDesktopRuntime):
+        def capture_ax_tree(self, frame: FrameRecord, **kwargs: Any) -> str:
+            ctrl_kwargs.append(kwargs)
+            return super().capture_ax_tree(frame, **kwargs)
+
+    spy_rt = _SpyRuntime()
+    ctrl = MySkyController(spy_rt, AppSettings())
+    safe_frame = spy_rt.capture_frame(1)
+    assert ctrl._capture_ax_tree_safe(ctrl.guard, safe_frame)
+    assert len(ctrl_kwargs) == 1
+    assert ctrl_kwargs[0]["max_depth"] == 26
+    assert ctrl_kwargs[0]["is_protected_title"] == ctrl.guard.is_protected_window
+    assert ctrl_kwargs[0]["is_protected_bundle_id"] == ctrl.guard.is_protected_bundle_id

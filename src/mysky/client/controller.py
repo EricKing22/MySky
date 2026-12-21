@@ -2621,6 +2621,7 @@ class MySkyController:
                 timeout_ms=ax_cfg.timeout_ms,
                 max_chars=ax_cfg.max_chars,
                 is_protected_title=guard.is_protected_window,
+                is_protected_bundle_id=guard.is_protected_bundle_id,
             )
         except Exception:
             return ""

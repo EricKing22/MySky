@@ -313,7 +313,7 @@ class SafetySettings:
 class AxTreeSettings:
     enabled: bool = True
     max_nodes: int = 120
-    max_depth: int = 20
+    max_depth: int = 26
     timeout_ms: int = 80
     max_chars: int = 3200
 
@@ -322,7 +322,7 @@ class AxTreeSettings:
         return cls(
             enabled=_env_bool("MYSKY_AX_TREE_ENABLED", True),
             max_nodes=min(500, max(1, _env_int("MYSKY_AX_TREE_MAX_NODES", 120))),
-            max_depth=min(32, max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", 20))),
+            max_depth=min(32, max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", 26))),
             timeout_ms=min(2000, max(10, _env_int("MYSKY_AX_TREE_TIMEOUT_MS", 80))),
             max_chars=min(16_000, max(256, _env_int("MYSKY_AX_TREE_MAX_CHARS", 3200))),
         )

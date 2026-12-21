@@ -75,14 +75,21 @@ class VirtualDesktopRuntime(DesktopRuntime):
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 20,
+        max_depth: int = 26,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
     ) -> str:
         """Generate a normalized `[0, 1000]` accessibility tree for virtual canvas elements."""
         _ = (max_depth, timeout_ms)
         if not frame.window_stable or not frame.window_readable or max_nodes <= 0 or max_chars <= 0:
+            return ""
+        if self._is_frame_bundle_protected(
+            frame,
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+        ):
             return ""
         if is_protected_title is not None:
             for cand in (

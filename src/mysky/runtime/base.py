@@ -251,18 +251,48 @@ class DesktopRuntime(ABC):
         """Execute one safety-approved `DesktopAction` and return an `ExecutionReceipt`."""
         raise NotImplementedError
 
+    @staticmethod
+    def _is_frame_bundle_protected(
+        frame: FrameRecord,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> bool:
+        bundle_checker: Callable[[str], bool] | None = is_protected_bundle_id
+        if bundle_checker is None and is_protected_title is not None:
+            inferred = getattr(
+                getattr(is_protected_title, "__self__", None), "is_protected_bundle_id", None
+            )
+            if callable(inferred):
+                bundle_checker = inferred
+        if bundle_checker is None:
+            return False
+        return any(
+            bool(bid and bundle_checker(bid))
+            for bid in (frame.pre_window_bundle_id, frame.window_bundle_id)
+        )
+
     def capture_ax_tree(
         self,
         frame: FrameRecord,
         *,
         max_nodes: int = 120,
-        max_depth: int = 20,
+        max_depth: int = 26,
         timeout_ms: int = 80,
         max_chars: int = 3200,
         is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
     ) -> str:
         """Extract a compact normalized `[0, 1000]` UI accessibility tree for a verified frame."""
-        _ = (frame, max_nodes, max_depth, timeout_ms, max_chars, is_protected_title)
+        _ = (
+            frame,
+            max_nodes,
+            max_depth,
+            timeout_ms,
+            max_chars,
+            is_protected_title,
+            is_protected_bundle_id,
+        )
         return ""
 
     def capture_frame(

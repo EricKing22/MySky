@@ -127,6 +127,7 @@ def _measure_ax_extraction(
             timeout_ms=settings.ax_tree.timeout_ms,
             max_chars=settings.ax_tree.max_chars,
             is_protected_title=guard.is_protected_window,
+            is_protected_bundle_id=guard.is_protected_bundle_id,
         )
         times_ms.append((time.perf_counter() - t0) * 1000.0)
     return ax_tree, round(statistics.median(times_ms), 2)
