@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from mysky.audio import AudioGatePipeline, is_stop_phrase, should_suppress_transcript
+from mysky.audio.pipeline import normalize_phrase
 from mysky.config import AudioSettings
 
 
@@ -52,6 +53,147 @@ def test_stop_phrase_and_single_char_suppression() -> None:
         assert not should_suppress_transcript(short_cmd, active=True)
     assert should_suppress_transcript("。。。", active=True)
     assert not should_suppress_transcript("打开浏览器", active=True)
+
+
+def test_unicode_normalize_multilingual_fillers_and_brand_symbols() -> None:
+    """EXP2-P1-2: NFKC normalization, brand symbol preservation, and strict filler whitelist."""
+    # NFKC + Unicode category stripping keeps letters, combining marks (Mn/Mc), and brand symbols.
+    assert normalize_phrase("เอ็น") == "เอ็น"
+    assert normalize_phrase("เอ็น。") == "เอ็น"
+    assert normalize_phrase("嗯…") == "嗯"
+    assert normalize_phrase("hmm...") == "hmm"
+    assert normalize_phrase("。。。") == ""
+    assert normalize_phrase("「嗯」") == "嗯"
+    assert normalize_phrase("🤔🎉") == ""
+    assert normalize_phrase("हम्म।") == "हम्म"
+    assert normalize_phrase("H&M") == "h&m"
+    assert normalize_phrase("Ｈ＆Ｍ") == "h&m"
+    assert normalize_phrase("H & M") == "h&m"
+    assert normalize_phrase("C++") == "c++"
+    assert normalize_phrase("¥99") == "¥99"
+
+    # Active suppression: strict whitelist of confirmed multilingual hesitation fillers + repeats.
+    for filler in (
+        "嗯。",
+        "嗯…",
+        "嗯嗯嗯",
+        "嗯嗯嗯！",
+        "hmm...",
+        "hmmmmm",
+        "uhhhh",
+        "ummmm",
+        "mmm...",
+        "erm",
+        "er",
+        "ん",
+        "うん",
+        "うーん",
+        "うーーーん",
+        "えー",
+        "あー",
+        "응",
+        "음",
+        "으음",
+        "เอ็น",
+        "เอ็น.",
+        "เอ่อ",
+        "อืม",
+        "อือ",
+        "อือออ",
+        "อ่า",
+        "эм",
+        "мм",
+        "ммм",
+        "хм",
+        "إم",
+        "هم",
+        "हम्म",
+        "हम्म।",
+    ):
+        assert should_suppress_transcript(filler, active=True), f"suppress: {filler!r}"
+
+    # Stop phrases ALWAYS take precedence over suppression (including fullwidth ASCII).
+    for stop_text in (
+        "停",
+        "停下！",
+        "停…",
+        "stop",
+        "STOP...",
+        "ＳＴＯＰ",
+        "cancel",
+        "哦，不对。",
+        "等等",
+    ):
+        assert is_stop_phrase(stop_text)
+        assert not should_suppress_transcript(stop_text, active=True)
+
+    # Idle mode (active=False) keeps prior behavior: only empty/punct-only is suppressed.
+    assert should_suppress_transcript("", active=False)
+    assert should_suppress_transcript("。。。", active=False)
+    for idle_text in (
+        "啊",
+        "嗯",
+        "嗯嗯嗯",
+        "hmm...",
+        "erm",
+        "ん",
+        "응",
+        "เอ็น",
+        "เอ่อ",
+        "อืม",
+        "อือออ",
+        "эм",
+        "إم",
+        "हम्म",
+    ):
+        assert not should_suppress_transcript(idle_text, active=False), f"idle: {idle_text!r}"
+
+    # Real foreign commands, affirmatives, brands, and short CN/EN commands MUST NEVER be suppressed.
+    for keep_cmd in (
+        "上",
+        "下",
+        "左",
+        "右",
+        "好",
+        "是",
+        "滚",
+        "回车",
+        "打开浏览器",
+        "up",
+        "down",
+        "go",
+        "ok",
+        "no",
+        "yes",
+        "tab",
+        "esc",
+        "m",
+        "5",
+        "ＯＫ",
+        "ＵＰ",
+        "１２３",
+        "H&M",
+        "Ｈ＆Ｍ",
+        "M&M",
+        "ครับ",
+        "ええ",
+        "어",
+        "ストップ",
+        "やめて",
+        "취소",
+        "멈춰",
+        "стоп",
+        "отмена",
+        "หยุด",
+        "スクロール",
+        "스크롤",
+        "вниз",
+        "下にスクロールしてください",
+        "아래로 스크롤해 주세요",
+        "아래로 스크롤",
+        "スクロールしてください",
+    ):
+        assert not should_suppress_transcript(keep_cmd, active=True), f"keep: {keep_cmd!r}"
 
 
 def test_soft_near_field_speech_and_tts_echo_multiplier() -> None:
