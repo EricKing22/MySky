@@ -1268,6 +1268,8 @@ class MySkyController:
 
     @staticmethod
     def _window_is_protected(guard: SafetyGuard, fg: WindowInfo) -> str | None:
+        if fg.bundle_id and guard.is_protected_bundle_id(fg.bundle_id):
+            return fg.title or fg.app_name or fg.owner_name or fg.bundle_id
         for candidate in (fg.app_name, fg.owner_name, fg.title):
             if candidate and guard.is_protected_window(candidate):
                 return fg.title or fg.app_name or fg.owner_name
@@ -1275,6 +1277,9 @@ class MySkyController:
 
     @classmethod
     def _frame_window_violation(cls, guard: SafetyGuard, frame: FrameRecord) -> str | None:
+        for bundle_id in (frame.pre_window_bundle_id, frame.window_bundle_id):
+            if bundle_id and guard.is_protected_bundle_id(bundle_id):
+                return cls._PROTECTED_FOREGROUND
         for candidate in (
             frame.pre_window_app,
             frame.pre_window_owner,
@@ -1303,6 +1308,7 @@ class MySkyController:
     def _matches_captured_window(cls, live_fg: WindowInfo, frame: FrameRecord) -> bool:
         return (
             cls._window_identity(live_fg) == cls._frame_window_identity(frame)
+            and live_fg.bundle_id == frame.window_bundle_id
             and live_fg.title == frame.window_title
         )
 
@@ -1311,6 +1317,7 @@ class MySkyController:
         return bool(
             frame.window_id
             and cls._window_identity(live_fg) == cls._frame_window_identity(frame)
+            and live_fg.bundle_id == frame.window_bundle_id
             and live_fg.title != frame.window_title
         )
 
@@ -1330,8 +1337,10 @@ class MySkyController:
         if require_window_id and not fg.window_id:
             return "blocked: foreground window identity unavailable"
         if expected_window is not None and fg != expected_window:
-            if expected_window.window_id and cls._window_identity(fg) == cls._window_identity(
-                expected_window
+            if (
+                expected_window.window_id
+                and cls._window_identity(fg) == cls._window_identity(expected_window)
+                and fg.bundle_id == expected_window.bundle_id
             ):
                 return cls._TITLE_CHANGED_PRE_DISPATCH
             return cls._FOREGROUND_CHANGED_PRE_DISPATCH

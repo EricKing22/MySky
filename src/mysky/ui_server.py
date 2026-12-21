@@ -47,7 +47,14 @@ from . import __version__
 from .audio import AudioGatePipeline
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
-from .config import AppSettings, AudioSettings, DuplexMode, gateway_origin_key, parse_gateway_url
+from .config import (
+    AppSettings,
+    AudioSettings,
+    DuplexMode,
+    SafetySettings,
+    gateway_origin_key,
+    parse_gateway_url,
+)
 from .protocol import ActionKind, DesktopAction, ExecutionReceipt
 from .runtime import (
     DesktopRuntime,
@@ -97,13 +104,7 @@ _CSP_POLICY = (
     "frame-ancestors 'none'"
 )
 
-_DEFAULT_PROTECTED_TITLES: tuple[str, ...] = (
-    "1password",
-    "bitwarden",
-    "keychain",
-    "password",
-    "system settings",
-)
+_DEFAULT_PROTECTED_TITLES: tuple[str, ...] = SafetySettings.protected_titles
 
 
 def _default_state_dir() -> pathlib.Path:

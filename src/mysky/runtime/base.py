@@ -64,6 +64,7 @@ class WindowInfo:
     owner_name: str = ""
     handoff_target_id: str = ""
     bounds: tuple[int, int, int, int] | None = field(default=None, compare=False)
+    bundle_id: str = ""
 
 
 def compute_frame_digest(image: Image.Image) -> str:
@@ -280,6 +281,8 @@ class DesktopRuntime(ABC):
             pre_window_id=win_before.window_id,
             pre_handoff_target_id=win_before.handoff_target_id,
             handoff_target_id=win_after.handoff_target_id,
+            pre_window_bundle_id=win_before.bundle_id,
+            window_bundle_id=win_after.bundle_id,
         )
 
     def capture_if_changed(
@@ -321,4 +324,6 @@ class DesktopRuntime(ABC):
             pre_window_id=win_before.window_id,
             pre_handoff_target_id=win_before.handoff_target_id,
             handoff_target_id=win_after.handoff_target_id,
+            pre_window_bundle_id=win_before.bundle_id,
+            window_bundle_id=win_after.bundle_id,
         )

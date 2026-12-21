@@ -78,6 +78,21 @@ class SafetyGuard:
             return False
         return any(pattern in low for pattern in self.settings.protected_titles)
 
+    def is_protected_bundle_id(self, bundle_id: str) -> bool:
+        bid = (bundle_id or "").strip().lower()
+        if not bid:
+            return False
+        for raw_pat in self.settings.protected_bundle_ids:
+            pat = (raw_pat or "").strip().lower()
+            if not pat:
+                continue
+            if pat.endswith("."):
+                if bid.startswith(pat):
+                    return True
+            elif bid == pat or bid.startswith(f"{pat}."):
+                return True
+        return False
+
     def detect_human_takeover(self, current_pointer_px: tuple[int, int] | None) -> bool:
         if self._last_pointer_px is None or current_pointer_px is None:
             return False

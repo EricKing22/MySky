@@ -409,10 +409,20 @@ def test_macos_frontmost_info_via_lsappinfo_parsing(
     def _fake_legacy_run(argv: list[str], **_kw: Any) -> Any:
         if argv[1:] == ["front"]:
             return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x12012:\n")
-        if argv[1:] == ["info", "-only", "pid", "ASN:0x0-0x12012:"]:
-            return SimpleNamespace(returncode=0, stdout='"pid"=659\n')
-        if argv[1:] == ["info", "-only", "name", "ASN:0x0-0x12012:"]:
-            return SimpleNamespace(returncode=0, stdout='"Finder" ASN:0x0-0x12012:\n')
+        if argv[1:] == [
+            "info",
+            "-only",
+            "pid",
+            "-only",
+            "name",
+            "-only",
+            "bundleid",
+            "ASN:0x0-0x12012:",
+        ]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"Finder" ASN:0x0-0x12012:\n    "pid"=659\n',
+            )
         return SimpleNamespace(returncode=1, stdout="")
 
     monkeypatch.setattr(desktop_mod.subprocess, "run", _fake_legacy_run)
@@ -476,6 +486,7 @@ def test_macos_26_foreground_inprocess_uses_lsappinfo_without_appkit_and_checks_
         assert win.app_name == "Google Chrome"
         assert win.title == "MySky Docs"
         assert win.window_id == "cgwin:300:7001"
+        assert win.bundle_id == "com.google.Chrome"
         assert appkit_touched == 0
 
         # 2) Localized Finder Desktop detected via bundle_id == "com.apple.finder".
@@ -485,6 +496,7 @@ def test_macos_26_foreground_inprocess_uses_lsappinfo_without_appkit_and_checks_
         assert win_desk.readable is True
         assert win_desk.window_id == "cgdesktop:659"
         assert win_desk.app_name == "访达"
+        assert win_desk.bundle_id == "com.apple.finder"
         assert appkit_touched == 0
 
         # 3) Mid-query window switch between pre- and post-CGWindowList fails closed.
@@ -506,6 +518,7 @@ def test_macos_26_foreground_inprocess_uses_lsappinfo_without_appkit_and_checks_
         assert win_race.readable is False
         assert win_race.window_id == ""
         assert win_race.app_name == "1Password"
+        assert win_race.bundle_id == "com.1password.1password"
         assert appkit_touched == 0
 
         # 4) lsappinfo failure fails closed without falling back to AppKit.
@@ -736,6 +749,7 @@ async def test_macos_lsappinfo_type_text_rechecks_every_char_zero_leak_on_protec
             owner_name="Google Chrome",
             window_id="cgwin:300:7001",
             readable=True,
+            bundle_id="com.google.Chrome",
         )
         act = DesktopAction(kind=ActionKind.TYPE_TEXT, text=text_50)
         with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
@@ -777,3 +791,458 @@ async def test_macos_lsappinfo_type_text_rechecks_every_char_zero_leak_on_protec
     assert out_ok is _DispatchOutcome.DISPATCHED
     assert "".join(posted_ok) == text_50
     assert rec_ok == 49
+
+
+@pytest.mark.asyncio
+async def test_macos_chrome_omnibox_dropdown_typing_and_zero_leak_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-P0-1 + R4-P1-1: Chrome Omnibox dropdown anchors safely; hostile popups fail closed."""
+    import asyncio
+
+    from mysky.client.controller import MySkyController, _DispatchOutcome, _RunToken
+    from mysky.config import AppSettings, SafetySettings
+    from mysky.protocol import ActionKind, DesktopAction
+    from mysky.runtime.base import WindowInfo
+
+    monkeypatch.delenv("MYSKY_MACOS_FRONTMOST_BACKEND", raising=False)
+    monkeypatch.setattr(desktop_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(desktop_mod.platform, "mac_ver", _make_mac_ver("26.6"))
+    monkeypatch.setattr(desktop_mod, "_lsappinfo_available", lambda: True)
+
+    main_bounds = (0, 25, 1440, 875)
+    # 1) Direct geometry & title boundary checks for _is_same_pid_transient_child.
+    # Typical Chrome Omnibox dropdown (~80% width, ~45% height, below titlebar).
+    assert desktop_mod._is_same_pid_transient_child(
+        "", (144, 105, 1152, 395), main_bounds, "New Tab - Google Chrome"
+    )
+    # Shadow slack up to 8px on left/right/bottom and cy == my + 20 still qualifies.
+    assert desktop_mod._is_same_pid_transient_child(
+        "", (-8, 45, 1430, 500), main_bounds, "New Tab - Google Chrome"
+    )
+    # Untitled main window (e.g. missing Screen Recording permission) MUST NEVER anchor dropdown.
+    assert not desktop_mod._is_same_pid_transient_child("", (144, 105, 1152, 395), main_bounds, "")
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (144, 105, 1152, 395), main_bounds, "   "
+    )
+    # Covering titlebar (cy < my + 20) or overflowing >8px outside main bounds is rejected.
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (144, 44, 1152, 395), main_bounds, "New Tab - Google Chrome"
+    )
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (-9, 105, 1152, 395), main_bounds, "New Tab - Google Chrome"
+    )
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (300, 105, 1152, 395), main_bounds, "New Tab - Google Chrome"
+    )
+    # Oversized untitled window (>65% area or full width/height) is rejected.
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (40, 60, 1300, 700), main_bounds, "New Tab - Google Chrome"
+    )
+    assert not desktop_mod._is_same_pid_transient_child(
+        "", (0, 105, 1440, 300), main_bounds, "New Tab - Google Chrome"
+    )
+
+    def _cg_win(
+        wid: int,
+        title: str,
+        bounds: tuple[int, int, int, int],
+        *,
+        pid: int = 300,
+        owner: str = "Google Chrome",
+    ) -> dict[str, Any]:
+        x, y, w, h = bounds
+        return {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowNumber": wid,
+            "kCGWindowBounds": {
+                "X": float(x),
+                "Y": float(y),
+                "Width": float(w),
+                "Height": float(h),
+            },
+        }
+
+    chrome_main = _cg_win(7001, "New Tab - Google Chrome", main_bounds)
+    omnibox_dropdown = _cg_win(7099, "", (144, 105, 1152, 395))
+    save_pwd_bubble = _cg_win(7100, "Save password?", (1060, 80, 330, 182))
+    untitled_full = _cg_win(7101, "", (0, 25, 1440, 875))
+    titled_secondary = _cg_win(7102, "Private Banking", (80, 80, 900, 560))
+
+    # 2) Untitled main window never anchors an untitled dropdown via foreground_window().
+    untitled_main = _cg_win(7002, "", main_bounds)
+    fake_quartz_untitled = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: [omnibox_dropdown, untitled_main],
+    )
+    monkeypatch.setattr(
+        desktop_mod,
+        "_macos_frontmost_info_via_lsappinfo",
+        lambda: (300, "Google Chrome", "com.google.Chrome"),
+    )
+    rt_check = LocalDesktopRuntime()
+    rt_check.system = "darwin"
+    with patch.dict(sys.modules, {"Quartz": fake_quartz_untitled, "AppKit": None}):
+        fg_u = rt_check.foreground_window()
+    assert fg_u.readable is True
+    assert fg_u.window_id == "cgwin:300:7099"
+    assert fg_u.bounds == (144, 105, 1152, 395)
+
+    # 3) Full 50-char lsappinfo typing with mid-stream events at char 4 ("http").
+    text_50 = "https://www.xiaohongshu.com/explore?item=123456789"
+    assert len(text_50) == 50
+
+    async def _run_typing_scenario(
+        *,
+        on_char_4: Any,
+    ) -> tuple[_DispatchOutcome, str, list[str], int]:
+        posted_downs: list[str] = []
+        recheck_count = [0]
+        front_state: dict[str, Any] = {
+            "app": (300, "Google Chrome", "com.google.Chrome"),
+            "windows": [chrome_main],
+        }
+
+        def _post(_tap: int, ev: dict[str, Any]) -> None:
+            if ev.get("down") and "text" in ev:
+                posted_downs.append(ev["text"])
+            elif not ev.get("down") and "text" in ev and len(posted_downs) == 4:
+                on_char_4(front_state)
+
+        fake_quartz = SimpleNamespace(
+            kCGHIDEventTap=0,
+            kCGEventFlagMaskCommand=0x100000,
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGWindowListExcludeDesktopElements=16,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda _o, _n: list(front_state["windows"]),
+            CGEventCreate=lambda _s: object(),
+            CGEventGetLocation=lambda _e: SimpleNamespace(x=200.0, y=200.0),
+            CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down, "flags": 0},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventKeyboardSetUnicodeString=lambda ev, n, s: ev.update({"text": s, "u16_len": n}),
+            CGEventPost=_post,
+        )
+
+        class _CountingMacRt(LocalDesktopRuntime):
+            def _recheck_before_input(
+                self, expected_pointer: tuple[int, int] | None = None
+            ) -> None:
+                recheck_count[0] += 1
+                super()._recheck_before_input(expected_pointer)
+
+        monkeypatch.setattr(
+            desktop_mod,
+            "_macos_frontmost_info_via_lsappinfo",
+            lambda: front_state["app"],
+        )
+
+        rt = _CountingMacRt()
+        rt.system = "darwin"
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        ctrl = MySkyController(rt, cfg)
+        tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+        ctrl._active_token = tok
+        ctrl.guard.record_dispatched_pointer((200, 200))
+        expected_win = WindowInfo(
+            title="New Tab - Google Chrome",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:300:7001",
+            readable=True,
+            bundle_id="com.google.Chrome",
+        )
+        act = DesktopAction(kind=ActionKind.TYPE_TEXT, text=text_50)
+        with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
+            outcome, _rec, detail = await asyncio.to_thread(
+                ctrl._safe_dispatch_sync,
+                act,
+                "act-omnibox-type",
+                "New Tab - Google Chrome",
+                tok,
+                expected_window=expected_win,
+            )
+        return outcome, detail, posted_downs, recheck_count[0]
+
+    # 3a) Omnibox dropdown pops after char 4 -> anchors to main cgwin, all 50 chars succeed.
+    out_omni, _det_omni, posted_omni, rec_omni = await _run_typing_scenario(
+        on_char_4=lambda st: st.__setitem__("windows", [omnibox_dropdown, chrome_main])
+    )
+    assert out_omni is _DispatchOutcome.DISPATCHED
+    assert "".join(posted_omni) == text_50
+    assert rec_omni == 49
+
+    # 3b) Hostile mid-typing switches MUST fail closed immediately with 0 leaked chars (stop at 4).
+    hostile_cases: list[tuple[str, Any, str]] = [
+        (
+            "1Password",
+            lambda st: st.update(
+                app=(999, "1Password", "com.1password.1password"),
+                windows=[
+                    _cg_win(9001, "1Password", (100, 80, 800, 600), pid=999, owner="1Password")
+                ],
+            ),
+            "protected",
+        ),
+        (
+            "bundle_id_systempreferences_localized",
+            lambda st: st.update(
+                app=(998, "システム設定", "com.apple.systempreferences"),
+                windows=[_cg_win(9002, "", (100, 80, 800, 600), pid=998, owner="システム設定")],
+            ),
+            "protected",
+        ),
+        (
+            "chinese_system_settings_title_only",
+            lambda st: st.update(
+                app=(997, "系统设置", ""),
+                windows=[_cg_win(9003, "", (100, 80, 800, 600), pid=997, owner="系统设置")],
+            ),
+            "protected",
+        ),
+        (
+            "save_password_bubble",
+            lambda st: st.__setitem__("windows", [save_pwd_bubble, chrome_main]),
+            "protected",
+        ),
+        (
+            "untitled_fullscreen_window",
+            lambda st: st.__setitem__("windows", [untitled_full, chrome_main]),
+            "foreground",
+        ),
+        (
+            "titled_secondary_window",
+            lambda st: st.__setitem__("windows", [titled_secondary, chrome_main]),
+            "foreground",
+        ),
+    ]
+    for label, mutate, expected_sub in hostile_cases:
+        out_h, det_h, posted_h, rec_h = await _run_typing_scenario(on_char_4=mutate)
+        assert out_h is _DispatchOutcome.BLOCKED, (label, out_h, det_h)
+        assert expected_sub in det_h.lower(), (label, det_h)
+        assert len(posted_h) == 4, (label, posted_h)
+        assert rec_h == 4, (label, rec_h)
+
+
+@pytest.mark.asyncio
+async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P1 + Neon P2: AppleScript fallback enforces bundle_id & fails closed when missing."""
+    import asyncio
+    import socket
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import AppSettings, SafetySettings
+    from mysky.gateway import create_gateway_app
+    from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt, NormCoord
+    from mysky.providers.mock import ScriptedPlanner
+    from mysky.safety import SafetyGuard
+
+    # 4) Neon P2: legacy 1Password 7 bundle_id is blocked.
+    guard = SafetyGuard(SafetySettings(mode="autonomous"))
+    assert guard.is_protected_bundle_id("com.agilebits.onepassword7") is True
+    assert guard.is_protected_bundle_id("com.agilebits.onepassword7.helper") is True
+
+    monkeypatch.delenv("MYSKY_MACOS_FRONTMOST_BACKEND", raising=False)
+    monkeypatch.setattr(desktop_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(desktop_mod.platform, "mac_ver", _make_mac_ver("26.6"))
+
+    # 1) Both Quartz-missing AND Quartz-CGWindowListCopyWindowInfo-error fall back to AppleScript,
+    #    preserving German Systemeinstellungen's bundle_id and blocking with 0 frames & 0 dispatch.
+    async def _run_e2e_fallback(quartz_mod: Any) -> None:
+        dispatched: list[DesktopAction] = []
+        osascript_scripts: list[str] = []
+
+        def _fake_osascript(argv: list[str], **_kw: Any) -> Any:
+            if argv and argv[0] == "osascript":
+                osascript_scripts.append(argv[-1])
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        "Systemeinstellungen\t512\t9001\tAllgemein\tcom.apple.systempreferences\n"
+                    ),
+                )
+            return SimpleNamespace(returncode=1, stdout="")
+
+        class _FallbackMacRt(LocalDesktopRuntime):
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (0, 0, 1280, 720)
+
+            def capture_image(self) -> Image.Image:
+                return Image.new("RGB", (64, 48), (10, 20, 30))
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return (100, 100)
+
+            def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+                dispatched.append(action)
+                return ExecutionReceipt(action_id=action_id, ok=True, detail="ok")
+
+        rt = _FallbackMacRt()
+        rt.system = "darwin"
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        planner = ScriptedPlanner(
+            [
+                DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                DesktopAction(kind=ActionKind.DONE),
+            ]
+        )
+        app = create_gateway_app(cfg, planner=planner)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        srv = uvicorn.Server(uv_cfg)
+        srv_task = asyncio.create_task(srv.serve())
+        while not srv.started:
+            await asyncio.sleep(0.02)
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": quartz_mod, "AppKit": None}),
+                patch.object(desktop_mod.subprocess, "run", _fake_osascript),
+                patch.object(desktop_mod, "_lsappinfo_available", lambda: True),
+                patch.object(
+                    desktop_mod,
+                    "_macos_frontmost_info_via_lsappinfo",
+                    lambda: (512, "Systemeinstellungen", "com.apple.systempreferences"),
+                ),
+            ):
+                fg = rt.foreground_window()
+                assert fg.readable is True
+                assert fg.app_name == "Systemeinstellungen"
+                assert fg.title == "Allgemein"
+                assert fg.window_id == "macos:512:9001"
+                assert fg.bundle_id == "com.apple.systempreferences"
+
+                ctrl = MySkyController(rt, cfg)
+                summary = await asyncio.wait_for(
+                    ctrl.run_goal(
+                        "check-fallback",
+                        gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    ),
+                    timeout=6.0,
+                )
+        finally:
+            srv.should_exit = True
+            await srv_task
+
+        assert osascript_scripts and "bundle identifier of p" in osascript_scripts[0]
+        assert summary.completed is False
+        assert "protected" in summary.reason.lower()
+        assert summary.steps == 0
+        assert len(planner.seen_turns) == 0
+        assert dispatched == []
+
+    def _boom_winlist(_opts: int, _wid: int) -> Any:
+        raise RuntimeError("WindowServer CGWindowListCopyWindowInfo failed")
+
+    broken_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=_boom_winlist,
+    )
+    await _run_e2e_fallback(None)
+    await _run_e2e_fallback(broken_quartz)
+
+    # 2) AppleScript missing bundle_id (empty or "missing value"):
+    #    - Same-PID lsappinfo fills bundle_id -> protected app blocked.
+    #    - Different-PID lsappinfo (foreground switched) -> fail-closed readable=False.
+    #    - Unverifiable bundle_id (lsappinfo unavailable or empty) -> fail-closed readable=False.
+    for missing_bid in ("", "missing value", "MISSING VALUE"):
+        as_out = f"Systemeinstellungen\t512\t9001\tAllgemein\t{missing_bid}\n"
+
+        with (
+            patch.object(
+                desktop_mod.subprocess,
+                "run",
+                lambda _argv, _out=as_out, **_kw: SimpleNamespace(returncode=0, stdout=_out),
+            ),
+            patch.object(desktop_mod, "_lsappinfo_available", lambda: True),
+            patch.object(
+                desktop_mod,
+                "_macos_frontmost_info_via_lsappinfo",
+                lambda: (512, "Systemeinstellungen", "com.apple.systempreferences"),
+            ),
+        ):
+            fg_filled = LocalDesktopRuntime._macos_foreground_applescript()
+        assert fg_filled.readable is True
+        assert fg_filled.window_id == "macos:512:9001"
+        assert fg_filled.bundle_id == "com.apple.systempreferences"
+        assert MySkyController._window_is_protected(guard, fg_filled) is not None
+
+        # Different PID reported by lsappinfo -> fail closed immediately.
+        with (
+            patch.object(
+                desktop_mod.subprocess,
+                "run",
+                lambda _argv, _out=as_out, **_kw: SimpleNamespace(returncode=0, stdout=_out),
+            ),
+            patch.object(desktop_mod, "_lsappinfo_available", lambda: True),
+            patch.object(
+                desktop_mod,
+                "_macos_frontmost_info_via_lsappinfo",
+                lambda: (999, "1Password", "com.1password.1password"),
+            ),
+        ):
+            fg_switched = LocalDesktopRuntime._macos_foreground_applescript()
+        assert fg_switched.readable is False
+        assert fg_switched.window_id == ""
+        assert fg_switched.app_name == "1Password"
+        assert fg_switched.owner_name == "Systemeinstellungen"
+        assert fg_switched.bundle_id == "com.1password.1password"
+
+        # Unverifiable bundle_id (lsappinfo empty or unavailable) -> fail closed.
+        for ls_avail, ls_ret in (
+            (True, (512, "Systemeinstellungen", "")),
+            (True, None),
+            (False, None),
+        ):
+            with (
+                patch.object(
+                    desktop_mod.subprocess,
+                    "run",
+                    lambda _argv, _out=as_out, **_kw: SimpleNamespace(returncode=0, stdout=_out),
+                ),
+                patch.object(desktop_mod, "_lsappinfo_available", lambda _a=ls_avail: _a),
+                patch.object(
+                    desktop_mod,
+                    "_macos_frontmost_info_via_lsappinfo",
+                    lambda _r=ls_ret: _r,
+                ),
+            ):
+                fg_unverified = LocalDesktopRuntime._macos_foreground_applescript()
+            assert fg_unverified.readable is False
+            assert fg_unverified.window_id == ""
+            assert fg_unverified.bundle_id == ""
+            assert fg_unverified.app_name == "Systemeinstellungen"
+            assert fg_unverified.owner_name == "Systemeinstellungen"
+
+    # 3) Benign app (Chrome) with 5 fields (including a tab inside window title) works cleanly.
+    with patch.object(
+        desktop_mod.subprocess,
+        "run",
+        lambda _argv, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout="Google Chrome\t300\t7001\tDocs\tGuide\tcom.google.Chrome\n",
+        ),
+    ):
+        fg_chrome = LocalDesktopRuntime._macos_foreground_applescript()
+    assert fg_chrome.readable is True
+    assert fg_chrome.app_name == "Google Chrome"
+    assert fg_chrome.owner_name == "Google Chrome"
+    assert fg_chrome.title == "Docs\tGuide"
+    assert fg_chrome.window_id == "macos:300:7001"
+    assert fg_chrome.bundle_id == "com.google.Chrome"
+    assert MySkyController._window_is_protected(guard, fg_chrome) is None
