@@ -36,6 +36,7 @@ from ..protocol import (
     parse_non_empty_str,
     parse_strict_int,
     summarize_action,
+    truncate_ax_tree,
 )
 from ..runtime import DesktopRuntime, register_macos_main_loop
 from ..runtime.base import DispatchAborted, WindowInfo
@@ -1139,26 +1140,50 @@ class MySkyController:
             return None, state.fail(
                 step - 1, "blocked: foreground window changed during screenshot capture"
             )
+        if self.settings.ax_tree.enabled:
+            ax_tree = await asyncio.to_thread(self._capture_ax_tree_safe, state.guard, frame)
+            if state.token.is_cancelled():
+                return None, await self._cancel_run(ws, state, step - 1)
+            frame.ax_tree = ax_tree
         return frame, None
+
+    def _capture_ax_tree_safe(self, guard: SafetyGuard, frame: FrameRecord) -> str:
+        """Collect a bounded accessibility tree ONLY after protected-window & stability checks pass."""
+        ax_cfg = self.settings.ax_tree
+        if not ax_cfg.enabled:
+            return ""
+        if not frame.window_stable or self._frame_window_violation(guard, frame) is not None:
+            return ""
+        try:
+            raw = self.runtime.capture_ax_tree(
+                frame,
+                max_nodes=ax_cfg.max_nodes,
+                max_depth=ax_cfg.max_depth,
+                timeout_ms=ax_cfg.timeout_ms,
+                max_chars=ax_cfg.max_chars,
+                is_protected_title=guard.is_protected_window,
+            )
+        except Exception:
+            return ""
+        return truncate_ax_tree(raw, max_chars=ax_cfg.max_chars)
 
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
     ) -> tuple[tuple[str, DesktopAction] | None, ControllerRunSummary | None]:
         """Push the captured frame and validate the gateway's proposed action."""
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "frame.push",
-                    "frame_seq": frame.frame_seq,
-                    "captured_ms": frame.captured_ms,
-                    "width": frame.width,
-                    "height": frame.height,
-                    "digest": frame.digest,
-                    "window_title": frame.window_title,
-                    "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
-                }
-            )
-        )
+        frame_payload: dict[str, Any] = {
+            "type": "frame.push",
+            "frame_seq": frame.frame_seq,
+            "captured_ms": frame.captured_ms,
+            "width": frame.width,
+            "height": frame.height,
+            "digest": frame.digest,
+            "window_title": frame.window_title,
+            "image_b64": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
+        }
+        if frame.ax_tree:
+            frame_payload["ax_tree"] = frame.ax_tree
+        await ws.send(json.dumps(frame_payload))
         frame_ack = await self._recv_or_cancel(ws, state.token)
         if frame_ack is None:
             return None, await self._cancel_run(ws, state, step - 1)

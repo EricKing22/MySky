@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -30,12 +31,14 @@ from ..protocol import (
     ActionKind,
     DesktopAction,
     ExecutionReceipt,
+    FrameRecord,
     NormCoord,
     clamp_scroll,
     normalize_key_name,
     parse_canonical_hotkey,
 )
 from .base import DesktopRuntime, DispatchAborted, WindowInfo
+from .macos_ax import extract_macos_ax_tree, macos_ax_is_trusted, parse_macos_window_pid
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -503,6 +506,7 @@ def doctor_checks() -> dict[str, Any]:
         checks["quartz_installed"] = _has_module("Quartz")
         checks["appkit_installed"] = _has_module("AppKit")
         checks["open_cli"] = bool(shutil.which("open"))
+        checks["ax_trusted"] = macos_ax_is_trusted()
         if not checks["quartz_installed"]:
             warnings.append(
                 "Quartz (pyobjc-framework-Quartz) missing; macOS window/pointer/Unicode text "
@@ -512,6 +516,11 @@ def doctor_checks() -> dict[str, Any]:
             warnings.append(
                 "AppKit (pyobjc-framework-Cocoa) missing; macOS foreground window verification "
                 "requires `pip install 'mysky[desktop]'`"
+            )
+        if not checks["ax_trusted"]:
+            warnings.append(
+                "macOS Accessibility permission (AXIsProcessTrusted) not granted; UI accessibility "
+                "tree extraction will gracefully degrade to screenshot-only mode"
             )
     checks["warnings"] = warnings
     return checks
@@ -756,6 +765,37 @@ class LocalDesktopRuntime(DesktopRuntime):
 
     def capture_image(self) -> Image.Image:
         return self._grab_mss()
+
+    def capture_ax_tree(
+        self,
+        frame: FrameRecord,
+        *,
+        max_nodes: int = 120,
+        max_depth: int = 8,
+        timeout_ms: int = 80,
+        max_chars: int = 3200,
+        is_protected_title: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Extract a bounded macOS AX tree aligned to the active monitor's `CGDisplayBounds`."""
+        if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
+            return ""
+        pid = parse_macos_window_pid(frame.window_id)
+        if pid is None or not macos_ax_is_trusted():
+            return ""
+        try:
+            bounds = self._effective_screen_bounds()
+        except Exception:
+            return ""
+        return extract_macos_ax_tree(
+            pid=pid,
+            screen_bounds=bounds,
+            expected_window_title=frame.window_title,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+            timeout_ms=timeout_ms,
+            max_chars=max_chars,
+            is_protected_title=is_protected_title,
+        )
 
     @staticmethod
     def _visible_layer0_windows(windows: Any) -> list[dict[str, Any]]:

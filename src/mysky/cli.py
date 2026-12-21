@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
     )
+    run.add_argument(
+        "--ax-tree",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable foreground UI accessibility tree context (overrides MYSKY_AX_TREE_ENABLED)",
+    )
 
     ui = sub.add_parser("ui", help="Start the local UI daemon for the MySky desktop capsule")
     ui.add_argument(
@@ -112,6 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--gateway-url", default=None, help="Target MySky gateway WebSocket URL")
     ui.add_argument(
         "--virtual", action="store_true", help="Use headless virtual desktop instead of OS display"
+    )
+    ui.add_argument(
+        "--ax-tree",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable foreground UI accessibility tree context (overrides MYSKY_AX_TREE_ENABLED)",
     )
 
     sub.add_parser("demo", help="Run a self-contained offline virtual desktop demo")
@@ -207,7 +219,12 @@ def main(argv: list[str] | None = None) -> int:
             and not same_gateway_origin(args.gateway_url, settings.gateway_url)
         ):
             gw_cfg = replace(gw_cfg, auth_token="")
-        cfg = replace(settings, gateway=gw_cfg, gateway_url=target_gw)
+        ax_cfg = (
+            replace(settings.ax_tree, enabled=bool(args.ax_tree))
+            if args.ax_tree is not None
+            else settings.ax_tree
+        )
+        cfg = replace(settings, gateway=gw_cfg, ax_tree=ax_cfg, gateway_url=target_gw)
         try:
             app = create_ui_app(cfg, virtual_runtime=bool(args.virtual))
         except ValueError as exc:
@@ -239,7 +256,12 @@ def main(argv: list[str] | None = None) -> int:
             and not same_gateway_origin(args.gateway_url, settings.gateway_url)
         ):
             gw_cfg = replace(gw_cfg, auth_token="")
-        cfg = replace(settings, gateway=gw_cfg, safety=safety)
+        ax_cfg = (
+            replace(settings.ax_tree, enabled=bool(args.ax_tree))
+            if args.ax_tree is not None
+            else settings.ax_tree
+        )
+        cfg = replace(settings, gateway=gw_cfg, safety=safety, ax_tree=ax_cfg)
         runtime = VirtualDesktopRuntime() if args.virtual else LocalDesktopRuntime()
         ctrl = MySkyController(runtime, cfg, confirm_callback=_cli_confirm)
         summary = asyncio.run(ctrl.run_goal(args.goal, gateway_url=args.gateway_url))

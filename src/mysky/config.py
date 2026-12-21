@@ -283,11 +283,31 @@ class SafetySettings:
 
 
 @dataclass(frozen=True)
+class AxTreeSettings:
+    enabled: bool = True
+    max_nodes: int = 120
+    max_depth: int = 8
+    timeout_ms: int = 80
+    max_chars: int = 3200
+
+    @classmethod
+    def from_env(cls) -> AxTreeSettings:
+        return cls(
+            enabled=_env_bool("MYSKY_AX_TREE_ENABLED", True),
+            max_nodes=min(500, max(1, _env_int("MYSKY_AX_TREE_MAX_NODES", 120))),
+            max_depth=min(16, max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", 8))),
+            timeout_ms=min(2000, max(10, _env_int("MYSKY_AX_TREE_TIMEOUT_MS", 80))),
+            max_chars=min(16_000, max(256, _env_int("MYSKY_AX_TREE_MAX_CHARS", 3200))),
+        )
+
+
+@dataclass(frozen=True)
 class AppSettings:
     gateway: GatewaySettings = field(default_factory=GatewaySettings)
     model: ModelSettings = field(default_factory=ModelSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
     safety: SafetySettings = field(default_factory=SafetySettings)
+    ax_tree: AxTreeSettings = field(default_factory=AxTreeSettings)
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
 
     @classmethod
@@ -299,5 +319,6 @@ class AppSettings:
             model=ModelSettings.from_env(),
             audio=AudioSettings.from_env(),
             safety=SafetySettings.from_env(),
+            ax_tree=AxTreeSettings.from_env(),
             gateway_url=_env_str("MYSKY_GATEWAY_URL", default_url),
         )

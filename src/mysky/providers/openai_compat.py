@@ -53,6 +53,12 @@ SYSTEM_PROMPT = (
     '- {"action":"done","reason":"verified completion summary"}\n'
 )
 
+AX_TREE_SYSTEM_ADDENDUM = (
+    "Accessibility tree guidance: when a Foreground UI accessibility tree is provided, "
+    "prefer its normalized [0, 1000] control centers for clicking or focusing matching UI elements, "
+    "and always cross-check them against the screenshot.\n"
+)
+
 
 class OpenAICompatPlanner(VisionPlanner):
     """Stateless vision-action planner targeting any OpenAI-compatible `/chat/completions` API."""
@@ -69,6 +75,8 @@ class OpenAICompatPlanner(VisionPlanner):
 
     def build_request_body(self, ctx: TurnContext) -> dict[str, Any]:
         b64_img = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
+        ax_tree = (ctx.frame.ax_tree or "").strip()
+        system_prompt = SYSTEM_PROMPT + AX_TREE_SYSTEM_ADDENDUM if ax_tree else SYSTEM_PROMPT
         user_lines = [
             f"Goal: {ctx.goal}",
             f"Step: {ctx.step}",
@@ -78,6 +86,10 @@ class OpenAICompatPlanner(VisionPlanner):
             user_lines.append(f"Target OS: {ctx.platform_os}")
         if ctx.extra_instructions:
             user_lines.append(f"Constraints: {ctx.extra_instructions}")
+        if ax_tree:
+            user_lines.append(
+                f"Foreground UI accessibility tree (normalized [0,1000] centers):\n{ax_tree}"
+            )
         if ctx.history:
             compact_hist = json.dumps(list(ctx.history[-6:]), ensure_ascii=False)
             user_lines.append(f"Recent actions & receipts: {compact_hist}")
@@ -88,7 +100,7 @@ class OpenAICompatPlanner(VisionPlanner):
             "temperature": self.settings.temperature,
             "max_tokens": self.settings.max_tokens,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": [

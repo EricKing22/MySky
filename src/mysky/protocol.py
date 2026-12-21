@@ -15,6 +15,7 @@ PROTOCOL_VERSION = "mysky.v1"
 COORD_MIN = 0
 COORD_MAX = 1000
 SCROLL_DELTA_LIMIT = 20
+MAX_AX_TREE_CHARS = 16_000
 MODIFIER_KEYS: frozenset[str] = frozenset({"cmd", "ctrl", "alt", "shift"})
 
 # Closed set of wire-safe client rejection codes accepted in gateway session history.
@@ -127,6 +128,38 @@ def parse_non_empty_str(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProtocolError(f"Wire field '{name}' must be a non-empty string, got {value!r}")
     return value.strip()
+
+
+def truncate_ax_tree(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Normalize line endings, strip NUL bytes, and truncate an AX tree cleanly within `max_chars`."""
+    if not raw or max_chars <= 0:
+        return ""
+    cap = min(max_chars, MAX_AX_TREE_CHARS)
+    cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
+    if len(cleaned) <= cap:
+        return cleaned
+    clipped = cleaned[:cap]
+    last_nl = clipped.rfind("\n")
+    if last_nl > 0 and (cap - last_nl) <= 120:
+        candidate = clipped[:last_nl].rstrip()
+        if candidate:
+            return candidate
+    return clipped.rstrip()
+
+
+def parse_wire_ax_tree(raw: Any, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Validate and bound an optional wire `ax_tree` field (rejects non-str, NUL, lone surrogates)."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise ProtocolError(f"Wire field 'ax_tree' must be a string, got {type(raw).__name__}")
+    if "\x00" in raw:
+        raise ProtocolError("Wire field 'ax_tree' must not contain NUL bytes")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProtocolError("Wire field 'ax_tree' contains invalid UTF-8 surrogate") from exc
+    return truncate_ax_tree(raw, max_chars=max_chars)
 
 
 def _parse_int_field(data: dict[str, Any], name: str, default: int = 0) -> int:
@@ -506,3 +539,4 @@ class FrameRecord:
     pre_window_id: str = ""
     pre_handoff_target_id: str = ""
     handoff_target_id: str = ""
+    ax_tree: str = ""

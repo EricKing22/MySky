@@ -35,6 +35,7 @@ from ..protocol import (
     ProtocolError,
     now_ms,
     parse_strict_int,
+    parse_wire_ax_tree,
 )
 from ..providers import (
     OpenAICompatPlanner,
@@ -52,6 +53,7 @@ class StatelessPlanRequest(BaseModel):
     height: int = Field(default=720, ge=1)
     window_title: str = ""
     platform_os: str = ""
+    ax_tree: str = Field(default="", max_length=65536)
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -242,6 +244,11 @@ async def _handle_stateless_plan(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
 
+    try:
+        ax_tree = parse_wire_ax_tree(req.ax_tree, max_chars=state.settings.ax_tree.max_chars)
+    except ProtocolError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     frame = FrameRecord(
         frame_seq=req.step,
         captured_ms=now_ms(),
@@ -250,6 +257,7 @@ async def _handle_stateless_plan(
         jpeg_bytes=jpeg_bytes,
         digest=f"http-{req.step}",
         window_title=req.window_title,
+        ax_tree=ax_tree,
     )
     ctx = TurnContext(
         session_id="stateless",
@@ -278,7 +286,9 @@ async def _handle_stateless_plan(
     return proposal.to_wire()
 
 
-async def _handle_frame_push(ws: WebSocket, session: SessionState, msg: dict[str, Any]) -> None:
+async def _handle_frame_push(
+    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
+) -> None:
     raw_b64 = msg.get("image_b64", "")
     if not isinstance(raw_b64, str) or not raw_b64:
         await ws.send_json({"type": "error", "detail": "frame.push missing image_b64"})
@@ -287,6 +297,7 @@ async def _handle_frame_push(ws: WebSocket, session: SessionState, msg: dict[str
     captured_ms = _opt_strict_int(msg, "captured_ms", now_ms(), min_value=0)
     width = _opt_strict_int(msg, "width", 1280, min_value=1)
     height = _opt_strict_int(msg, "height", 720, min_value=1)
+    ax_tree = parse_wire_ax_tree(msg.get("ax_tree"), max_chars=state.settings.ax_tree.max_chars)
     try:
         jpeg_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
@@ -300,6 +311,7 @@ async def _handle_frame_push(ws: WebSocket, session: SessionState, msg: dict[str
         jpeg_bytes=jpeg_bytes,
         digest=str(msg.get("digest") or ""),
         window_title=str(msg.get("window_title") or ""),
+        ax_tree=ax_tree,
     )
     await ws.send_json(
         {
@@ -437,7 +449,7 @@ async def _handle_session_message(
     if mtype == "ping":
         await ws.send_json({"type": "pong", "ts_ms": now_ms()})
     elif mtype == "frame.push":
-        await _handle_frame_push(ws, session, msg)
+        await _handle_frame_push(ws, session, state, msg)
     elif mtype == "goal.set":
         await _handle_goal_set(ws, session, state, msg)
     elif mtype == "goal.cancel":

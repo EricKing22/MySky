@@ -7,7 +7,7 @@ import hashlib
 import io
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -249,6 +249,20 @@ class DesktopRuntime(ABC):
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         """Execute one safety-approved `DesktopAction` and return an `ExecutionReceipt`."""
         raise NotImplementedError
+
+    def capture_ax_tree(
+        self,
+        frame: FrameRecord,
+        *,
+        max_nodes: int = 120,
+        max_depth: int = 8,
+        timeout_ms: int = 80,
+        max_chars: int = 3200,
+        is_protected_title: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Extract a compact normalized `[0, 1000]` UI accessibility tree for a verified frame."""
+        _ = (frame, max_nodes, max_depth, timeout_ms, max_chars, is_protected_title)
+        return ""
 
     def capture_frame(
         self,
