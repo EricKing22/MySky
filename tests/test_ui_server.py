@@ -2217,7 +2217,9 @@ async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
     # Both control and observer receive trace events, but observer NEVER gets goal/notice/gateway_url.
     hub._goal = "Private goal secret"
     await hub.broadcast({"type": "status", "status": hub.status_dict()})
-    await hub.broadcast({"type": "notice", "kind": "action", "text": "typed secret text", "ok": True})
+    await hub.broadcast(
+        {"type": "notice", "kind": "action", "text": "typed secret text", "ok": True}
+    )
     await hub.record_trace_async({"kind": "run.start", "run_id": 1, "goal": "Private goal secret"})
     assert any(m.get("type") == "trace.event" for m in obs_ws.sent)
     assert any(m.get("type") == "trace.event" for m in hud_ws.sent)
@@ -2229,8 +2231,12 @@ async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
 
     # Two verbose hubs sharing a state_dir: stale Hub A cannot overwrite Hub B's run or recreate cleared file.
     shared_dir = tmp_path / "shared_trace_owners"
-    app_a = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True)
-    app_b = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True)
+    app_a = create_ui_app(
+        AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True
+    )
+    app_b = create_ui_app(
+        AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True
+    )
     hub_a = app_a.state.mysky_ui_hub
     hub_b = app_b.state.mysky_ui_hub
     shared_file = shared_dir / "latest_trace.jsonl"
@@ -2276,9 +2282,7 @@ async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
     run_id_before = hub._run_id
     client = TestClient(app)
     token = app.state.mysky_ui_token
-    with client.websocket_connect(
-        "/ws/hud?role=observer", headers={UI_TOKEN_HEADER: token}
-    ) as ws:
+    with client.websocket_connect("/ws/hud?role=observer", headers={UI_TOKEN_HEADER: token}) as ws:
         snap = ws.receive_json()
         assert snap["type"] == "snapshot"
         ws.send_json({"type": "ping"})

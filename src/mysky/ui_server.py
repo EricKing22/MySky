@@ -760,7 +760,9 @@ def _sanitize_trace_action(raw_action: Any, *, verbose: bool) -> dict[str, Any] 
     if verbose:
         return dict(raw_action)
     clean: dict[str, Any] = {
-        k: raw_action[k] for k in _SAFE_TRACE_ACTION_KEYS if k in raw_action and raw_action[k] is not None
+        k: raw_action[k]
+        for k in _SAFE_TRACE_ACTION_KEYS
+        if k in raw_action and raw_action[k] is not None
     }
     raw_text = raw_action.get("text")
     if isinstance(raw_text, str) and raw_text:
@@ -831,7 +833,9 @@ class UiControlHub:
         self._store = store
         self._virtual_runtime = virtual_runtime
         self._runtime_factory = runtime_factory
-        self._trace_verbose = _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
+        self._trace_verbose = (
+            _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
+        )
         self._clients: set[Any] = set()
         self._observers: set[Any] = set()
         self._task: asyncio.Task[None] | None = None
