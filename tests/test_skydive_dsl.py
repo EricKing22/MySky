@@ -819,13 +819,13 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
             frame=frame,
             platform_os="darwin",
             duplex_mode="dual",
-            history=({"kind": "click", "x": 500, "y": 500, "ok": True},),
+            history=({"action": {"kind": "click", "x": 500, "y": 500}, "ok": True},),
         ),
         "打开chrome",
         mode="dual",
     )
     assert '{"action":"done"}' not in dual_turn
-    assert "<|silent|>" in dual_turn
+    assert "visibly complete on screen, output <|silent|>." in dual_turn
 
     # Session trace telemetry classifies wait_without_progress alongside noop_without_progress.
     from mysky.ui_server import _classify_end_reason_code
@@ -1081,3 +1081,299 @@ async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> No
     finally:
         srv_b.should_exit = True
         await srv_task
+
+
+@pytest.mark.asyncio
+async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_settled() -> None:
+    """Issue #22: focus discipline, unchanged-screen history warning, and no false wait_settled."""
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import AppSettings, DuplexSettings, SafetySettings
+    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.gateway.server import create_gateway_app
+    from mysky.protocol import WIRE_REJECTION_CODES
+    from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+    from mysky.skydive_dsl import (
+        UNCHANGED_ACTION_WARNING,
+        format_history_entry_skydive,
+        last_mutating_action_unchanged,
+    )
+
+    # 1. System prompt includes Window focus rule (visible != focused) and remains zero-brace.
+    assert "Window focus (CRITICAL — visible on screen != focused):" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "{" not in SKYDIVE_17_SYSTEM_PROMPT and "}" not in SKYDIVE_17_SYSTEM_PROMPT
+    assert "dropped:static_wait_settled" in WIRE_REJECTION_CODES
+
+    # 2. History formatter & unchanged-action detector handle unchanged mutating receipts cleanly.
+    misfire = {
+        "action_id": "a-1",
+        "ok": True,
+        "detail": "macos hotkey cmd+t",
+        "screen_changed": False,
+        "action": {"kind": "hotkey", "keys": ["cmd", "t"]},
+    }
+    wait_entry = {
+        "action_id": "a-2",
+        "ok": True,
+        "detail": "waited 500ms",
+        "action": {"kind": "wait"},
+    }
+    ok_open = {
+        "action_id": "a-3",
+        "ok": True,
+        "detail": "ok",
+        "action": {"kind": "open_app", "app": "Google Chrome"},
+    }
+    assert (
+        format_history_entry_skydive(misfire, platform_os="darwin")
+        == "hold cmd; press t; release [ok: screen & foreground unchanged]"
+    )
+    assert last_mutating_action_unchanged([misfire]) is True
+    assert last_mutating_action_unchanged([misfire, wait_entry]) is True
+    assert last_mutating_action_unchanged([misfire, ok_open]) is False
+    assert last_mutating_action_unchanged([wait_entry]) is False
+
+    # 3. Full & delta user prompts emit recovery warning (and suppress stop nudge) on unchanged action.
+    u_warn = build_skydive_user_prompt(
+        goal="chrome打开小红书",
+        step=2,
+        window_title="monoid",
+        platform_os="darwin",
+        history=(misfire,),
+        has_progress=False,
+    )
+    assert "[ok: screen & foreground unchanged]" in u_warn
+    assert UNCHANGED_ACTION_WARNING in u_warn
+    assert "IMMEDIATELY emit `stop`" not in u_warn
+    assert "{" not in u_warn and "}" not in u_warn
+
+    planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", mode="single", action_format="skydive_17")
+    )
+    frame = VirtualDesktopRuntime().capture_frame(2)
+    delta_warn = planner._format_delta_turn(
+        TurnContext(
+            session_id="s-22",
+            revision=1,
+            step=2,
+            goal="chrome打开小红书",
+            frame=frame,
+            platform_os="darwin",
+            history=(misfire,),
+        ),
+        "chrome打开小红书",
+        last_goal="chrome打开小红书",
+        has_speech=False,
+    )
+    assert UNCHANGED_ACTION_WARNING in delta_warn
+    assert "emit `stop` immediately" not in delta_warn
+
+    # 4. E2E gateway + controller: misfired hotkey (zero screen/window change) + 3 static WAITs
+    #    must annotate history with screen_changed=False AND settle as completed=False (NOT wait_settled).
+    seen_histories: list[tuple[dict[str, Any], ...]] = []
+
+    class _MisfirePlanner(VisionPlanner):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self._calls += 1
+            seen_histories.append(ctx.history)
+            if self._calls == 1:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "t")),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.WAIT, duration_ms=15),
+                model="mock",
+                latency_ms=1.0,
+            )
+
+    rt = VirtualDesktopRuntime(window_title="monoid")
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=12))
+    app = create_gateway_app(cfg, planner=_MisfirePlanner())
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    srv_task = asyncio.create_task(srv.serve())
+    while not srv.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = srv.servers[0].sockets[0].getsockname()[1]
+        res = await MySkyController(rt, cfg).run_goal(
+            "chrome打开小红书", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert res.completed is False
+        assert res.reason == "wait_without_progress"
+        assert res.steps == 4
+        # Step 2 and Step 3 planners both received screen_changed=False on the misfired hotkey receipt.
+        assert len(seen_histories) >= 3
+        assert seen_histories[1][-1].get("screen_changed") is False
+        assert last_mutating_action_unchanged(seen_histories[2]) is True
+    finally:
+        srv.should_exit = True
+        await srv_task
+
+    # 5. Slow-launch recovery: if a mutating action initially shows unchanged screen on step 2,
+    #    then screen updates on step 3, gateway clears screen_changed=False and controller marks progress.
+    seen_slow: list[tuple[dict[str, Any], ...]] = []
+    rt_slow = VirtualDesktopRuntime(window_title="monoid")
+
+    class _SlowLaunchPlanner(VisionPlanner):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self._calls += 1
+            seen_slow.append(ctx.history)
+            if self._calls == 1:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "t")),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            if self._calls == 2:
+                # App finishes coming to foreground after step 2 wait.
+                rt_slow.window_title = "New Tab - Google Chrome"
+                rt_slow.alert_banner = "Chrome active"
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.WAIT, duration_ms=15),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.WAIT, duration_ms=15),
+                model="mock",
+                latency_ms=1.0,
+            )
+
+    app_slow = create_gateway_app(cfg, planner=_SlowLaunchPlanner())
+    srv_s = uvicorn.Server(uvicorn.Config(app_slow, host="127.0.0.1", port=0, log_level="error"))
+    task_s = asyncio.create_task(srv_s.serve())
+    while not srv_s.started:
+        await asyncio.sleep(0.02)
+    try:
+        port_s = srv_s.servers[0].sockets[0].getsockname()[1]
+        res_s = await MySkyController(rt_slow, cfg).run_goal(
+            "chrome打开小红书", gateway_url=f"ws://127.0.0.1:{port_s}/ws/session"
+        )
+        assert res_s.completed is True
+        assert res_s.reason == "wait_settled"
+        assert seen_slow[1][0].get("screen_changed") is False
+        assert "screen_changed" not in seen_slow[2][0]
+    finally:
+        srv_s.should_exit = True
+        await task_s
+
+    # 6. Multi-step visual progress resets on each new mutating action, and NOOP shares visual progress.
+    class _ClickThenMisfirePlanner(VisionPlanner):
+        def __init__(self, settle_kind: ActionKind) -> None:
+            self._calls = 0
+            self._settle_kind = settle_kind
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            self._calls += 1
+            if self._calls == 1:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            if self._calls == 2:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "t")),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            if self._settle_kind is ActionKind.NOOP:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                    model="mock",
+                    latency_ms=1.0,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.WAIT, duration_ms=15),
+                model="mock",
+                latency_ms=1.0,
+            )
+
+    for settle_kind, expected_reason in (
+        (ActionKind.WAIT, "wait_without_progress"),
+        (ActionKind.NOOP, "duplex_silent_no_progress"),
+    ):
+        rt_m = VirtualDesktopRuntime(window_title="Editor")
+        app_m = create_gateway_app(cfg, planner=_ClickThenMisfirePlanner(settle_kind))
+        srv_m = uvicorn.Server(uvicorn.Config(app_m, host="127.0.0.1", port=0, log_level="error"))
+        task_m = asyncio.create_task(srv_m.serve())
+        while not srv_m.started:
+            await asyncio.sleep(0.02)
+        try:
+            port_m = srv_m.servers[0].sockets[0].getsockname()[1]
+            res_m = await MySkyController(rt_m, cfg).run_goal(
+                "Click then open new tab", gateway_url=f"ws://127.0.0.1:{port_m}/ws/session"
+            )
+            assert res_m.completed is False
+            assert res_m.reason == expected_reason
+        finally:
+            srv_m.should_exit = True
+            await task_m
+
+    # 7. Steer boundary isolates stale unchanged warnings while keeping pre-steer misfire non-progress,
+    #    and proposal_frames binds stream-only audio proposals for receipt effect checks.
+    from mysky.gateway.server import (
+        SessionState,
+        _reconcile_action_effect,
+        _record_action_receipt,
+        _remember_proposal_frame,
+        _should_suppress_unchanged_warning,
+    )
+
+    rt_g = VirtualDesktopRuntime(window_title="Editor")
+    f_ed = rt_g.capture_frame(1)
+    rt_g.window_title = "Browser"
+    rt_g.alert_banner = "Browser active"
+    f_br = rt_g.capture_frame(2)
+
+    sess = SessionState(session_id="s-r11-steer", goal="open tab")
+    sess.latest_frame = f_ed
+    _remember_proposal_frame(sess, "act-1", f_ed)
+    _record_action_receipt(
+        sess,
+        {"action_id": "act-1", "ok": True, "action": {"kind": "hotkey", "keys": ["cmd", "t"]}},
+    )
+    _reconcile_action_effect(sess, f_ed, is_stream=False)
+    assert sess.history[0]["screen_changed"] is False
+    assert _should_suppress_unchanged_warning(sess) is False
+    # Simulate steer boundary: pre-steer screen_changed=False stays immutable, warning suppressed.
+    sess.steer_history_floor = len(sess.history)
+    sess.pending_effect_check = None
+    sess.last_unchanged_effect = None
+    assert _should_suppress_unchanged_warning(sess) is True
+    assert sess.history[0]["screen_changed"] is False
+    steered_prompt = build_skydive_user_prompt(
+        goal="search page",
+        step=4,
+        window_title="Browser",
+        platform_os="darwin",
+        history=sess.history,
+        has_progress=False,
+        suppress_unchanged_warning=True,
+    )
+    assert UNCHANGED_ACTION_WARNING not in steered_prompt
+
+    # Stream-only proposal bound to f_br even when latest_frame is None.
+    sess_stream = SessionState(session_id="s-r11-stream", goal="voice tab")
+    sess_stream.latest_stream_frame = f_br
+    _remember_proposal_frame(sess_stream, "act-voice", f_br)
+    _record_action_receipt(
+        sess_stream,
+        {"action_id": "act-voice", "ok": True, "action": {"kind": "hotkey", "keys": ["cmd", "t"]}},
+    )
+    assert "act-voice" not in sess_stream.proposal_frames
+    _reconcile_action_effect(sess_stream, f_br, is_stream=False)
+    assert sess_stream.history[0]["screen_changed"] is False
+    assert _should_suppress_unchanged_warning(sess_stream) is False
