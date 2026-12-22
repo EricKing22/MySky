@@ -45,7 +45,7 @@ body,
   max-width: 100%;
 }
 
-/* Shadowless Smoked Liquid Glass Surface (crisp even over unblurred transparent windows) */
+/* Shadowless Smoked Liquid Glass Surface (crisp without redundant GPU blur passes) */
 .ms-pill,
 .ms-sheet {
   position: relative;
@@ -60,13 +60,10 @@ body,
     ),
     rgba(14, 16, 22, 0.96);
   border: 0.5px solid rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
   box-shadow:
     inset 0 1px 0.5px rgba(255, 255, 255, 0.36),
     inset 0 -0.75px 0.75px rgba(255, 255, 255, 0.13),
     inset 0 0 10px rgba(255, 255, 255, 0.04);
-  transition: background 180ms ease, border-color 180ms ease;
 }
 
 .ms-pill.expanded,
@@ -112,13 +109,35 @@ body,
   align-items: center;
   gap: 8px;
   border-radius: 999px;
+  overflow: hidden;
+  contain: layout style paint;
+  will-change: width, height;
+  transform-origin: right center;
+  transition:
+    width 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-pill.collapsed {
+  transition:
+    width 205ms cubic-bezier(0.32, 0.72, 0, 1),
+    height 190ms cubic-bezier(0.32, 0.72, 0, 1),
+    padding 190ms cubic-bezier(0.32, 0.72, 0, 1),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ms-pill.collapsed.compact {
+  width: 76px;
   height: 38px;
-  padding: 0 6px 0 14px;
-  gap: 9px;
-  cursor: grab;
+  padding: 0 5px 0 14px;
+  gap: 8px;
+  cursor: pointer;
 }
 
 .ms-pill.collapsed.compact:hover {
@@ -133,23 +152,69 @@ body,
     rgba(18, 20, 28, 0.98);
 }
 
+.ms-pill.collapsed:active:not(:has(button:active)) {
+  transform: scale(0.965);
+}
+
 .ms-pill.collapsed.active-bar {
+  width: 248px;
   height: 38px;
-  max-width: 268px;
   padding: 0 6px 0 13px;
   gap: 8px;
-  cursor: grab;
-  transform-origin: right center;
-  animation: msGlideIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  cursor: pointer;
 }
 
 .ms-pill.expanded {
   width: 376px;
   height: 44px;
-  padding: 0 7px 0 15px;
+  padding: 0 7px 0 14px;
   gap: 8px;
-  transform-origin: right center;
-  animation: msGlideIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-leading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 12px;
+  height: 24px;
+}
+
+.ms-leading.toggleable {
+  cursor: pointer;
+  border-radius: 999px;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-leading.toggleable:hover {
+  transform: scale(1.18);
+}
+
+.ms-leading.toggleable:active {
+  transform: scale(0.92);
+}
+
+.ms-expanded-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: msFadeSlideIn 190ms cubic-bezier(0.22, 1, 0.36, 1) 30ms both;
+}
+
+.ms-collapsed-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  animation: msFadeIn 150ms ease 40ms both;
+}
+
+.ms-collapsed-body.active {
+  justify-content: space-between;
 }
 
 .ms-pill.listening::before {
@@ -192,10 +257,17 @@ body,
   border-radius: 50%;
   background: var(--dim);
   flex-shrink: 0;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, background-color 180ms ease;
 }
 
 .ms-dot.idle {
   background: var(--green);
+}
+
+.ms-pill.collapsed.compact:hover .ms-dot.idle,
+.ms-leading.toggleable:hover .ms-dot.idle {
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+  transform: scale(1.12);
 }
 
 .ms-dot.listening {
@@ -399,7 +471,7 @@ body,
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--text);
-  animation: msPop 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: msPop 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .ms-sheet.whisper {
@@ -517,7 +589,7 @@ body,
 @keyframes msPop {
   from {
     opacity: 0;
-    transform: translateY(4px) scale(0.985);
+    transform: translateY(5px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -525,14 +597,23 @@ body,
   }
 }
 
-@keyframes msGlideIn {
+@keyframes msFadeSlideIn {
   from {
-    opacity: 0.85;
-    transform: scaleX(0.92);
+    opacity: 0;
+    transform: translateX(8px);
   }
   to {
     opacity: 1;
-    transform: scaleX(1);
+    transform: translateX(0);
+  }
+}
+
+@keyframes msFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -545,5 +626,20 @@ body,
   50% {
     opacity: 1;
     transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-pill,
+  .ms-pill.collapsed,
+  .ms-dot,
+  .ms-leading.toggleable {
+    transition-duration: 1ms;
+  }
+  .ms-expanded-body,
+  .ms-collapsed-body,
+  .ms-sheet {
+    animation-duration: 1ms;
+    animation-delay: 0ms;
   }
 }

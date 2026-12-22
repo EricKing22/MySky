@@ -53,6 +53,9 @@ export function HudApp() {
   const pendingStartRef = useRef<{ reqId: string; baseRunId: number } | null>(null);
   const lastStatusVersionRef = useRef<{ runId: number | null; seq: number | null } | null>(null);
   const releaseFocusTimerRef = useRef<number | null>(null);
+  const shrinkTimerRef = useRef<number | null>(null);
+  const pendingShrinkRef = useRef<boolean>(false);
+  const expandRafRef = useRef<number | null>(null);
   const domFocusTimerRef = useRef<number | null>(null);
   const focusEpochRef = useRef<number>(0);
   const repliedConfirmRef = useRef<string | null>(null);
@@ -66,6 +69,7 @@ export function HudApp() {
   const settingsRef = useRef(settings);
   const confirmReqRef = useRef(confirmReq);
   const expandedRef = useRef(expanded);
+  const hasCollapsedActiveRef = useRef(false);
   const ttsSpeakingRef = useRef(ttsSpeaking);
   const pendingRecChangeRef = useRef<boolean | null>(null);
   const pendingDuplexModeRef = useRef<DuplexMode | null>(null);
@@ -104,6 +108,21 @@ export function HudApp() {
     }
   }, []);
 
+  const clearShrinkTimer = useCallback(() => {
+    if (shrinkTimerRef.current !== null) {
+      window.clearTimeout(shrinkTimerRef.current);
+      shrinkTimerRef.current = null;
+    }
+    pendingShrinkRef.current = false;
+  }, []);
+
+  const clearExpandRaf = useCallback(() => {
+    if (expandRafRef.current !== null) {
+      window.cancelAnimationFrame(expandRafRef.current);
+      expandRafRef.current = null;
+    }
+  }, []);
+
   const clearDomFocusTimer = useCallback(() => {
     if (domFocusTimerRef.current !== null) {
       window.clearTimeout(domFocusTimerRef.current);
@@ -123,16 +142,72 @@ export function HudApp() {
   );
 
   const expandHud = useCallback(
-    (opts?: { focus?: boolean }) => {
+    (opts?: { focus?: boolean; immediate?: boolean; afterOpen?: () => void }) => {
       clearReleaseFocusTimer();
+      clearShrinkTimer();
+      clearExpandRaf();
       const epoch = ++focusEpochRef.current;
-      expandedRef.current = true;
-      setExpanded(true);
-      if (opts?.focus) {
-        window.myskyDesktop?.focusHud({ epoch });
+
+      const finishOpen = () => {
+        if (focusEpochRef.current !== epoch) return;
+        expandedRef.current = true;
+        setExpanded(true);
+        if (opts?.afterOpen) {
+          expandRafRef.current = window.requestAnimationFrame(() => {
+            expandRafRef.current = null;
+            if (focusEpochRef.current !== epoch) return;
+            opts.afterOpen?.();
+          });
+        }
+      };
+
+      const desktop = window.myskyDesktop;
+      const alreadyExpandedWindow = Boolean(lastLayoutRef.current?.expanded);
+      if (alreadyExpandedWindow || opts?.immediate || !desktop?.setHudLayoutAsync) {
+        expandedRef.current = true;
+        setExpanded(true);
+        if (opts?.focus) {
+          desktop?.focusHud({ epoch });
+        }
+        if (opts?.afterOpen) {
+          expandRafRef.current = window.requestAnimationFrame(() => {
+            expandRafRef.current = null;
+            if (focusEpochRef.current !== epoch) return;
+            opts.afterOpen?.();
+          });
+        }
+        return;
       }
+
+      // Pre-expand the transparent Electron window FIRST while the pill remains visually
+      // anchored at its exact collapsed bottom-right pixels, then morph smoothly at 60-120fps.
+      const hasCapabilityBadge =
+        Boolean(formatNativeAvCapability(statusRef.current)) && !confirmReqRef.current;
+      const preLayout = computeHudLayout({
+        isOpen: true,
+        isCollapsedActive: false,
+        measuredHeight: hasCapabilityBadge ? 78 : 44,
+        hasCapabilityBadge,
+      });
+      lastLayoutRef.current = preLayout;
+      void desktop
+        .setHudLayoutAsync({
+          ...preLayout,
+          focus: Boolean(opts?.focus),
+          epoch,
+        })
+        .then((applied) => {
+          if (!applied || focusEpochRef.current !== epoch) return;
+          expandRafRef.current = window.requestAnimationFrame(() => {
+            expandRafRef.current = null;
+            finishOpen();
+          });
+        })
+        .catch(() => {
+          finishOpen();
+        });
     },
-    [clearReleaseFocusTimer],
+    [clearExpandRaf, clearReleaseFocusTimer, clearShrinkTimer],
   );
 
   const clearPendingStart = useCallback(() => {
@@ -179,29 +254,55 @@ export function HudApp() {
   );
 
   const collapseHud = useCallback(
-    (releaseDelayMs = 30) => {
+    (releaseDelayMs = 220) => {
       clearReleaseFocusTimer();
       clearDomFocusTimer();
+      clearShrinkTimer();
+      clearExpandRaf();
       const epoch = ++focusEpochRef.current;
       expandedRef.current = false;
       setExpanded(false);
+      const desktop = window.myskyDesktop;
       if (releaseDelayMs <= 0) {
-        window.myskyDesktop?.releaseFocus({ epoch });
-      } else {
-        releaseFocusTimerRef.current = window.setTimeout(() => {
-          releaseFocusTimerRef.current = null;
-          if (
-            focusEpochRef.current !== epoch ||
-            expandedRef.current ||
-            confirmReqRef.current
-          ) {
-            return;
-          }
-          window.myskyDesktop?.releaseFocus({ ifCollapsed: true, epoch });
-        }, releaseDelayMs);
+        const target = computeHudLayout({
+          isOpen: false,
+          isCollapsedActive: hasCollapsedActiveRef.current,
+          measuredHeight: 38,
+        });
+        lastLayoutRef.current = target;
+        desktop?.setHudLayout({ ...target, releaseFocus: true, epoch });
+        desktop?.releaseFocus({ epoch });
+        return;
       }
+
+      // Keep the expanded transparent canvas open while the pill glides smoothly back to
+      // collapsed width, then shrink bounds and yield macOS focus once the transition settles.
+      pendingShrinkRef.current = true;
+      shrinkTimerRef.current = window.setTimeout(() => {
+        shrinkTimerRef.current = null;
+        pendingShrinkRef.current = false;
+        if (
+          focusEpochRef.current !== epoch ||
+          expandedRef.current ||
+          confirmReqRef.current
+        ) {
+          return;
+        }
+        const target = computeHudLayout({
+          isOpen: false,
+          isCollapsedActive: hasCollapsedActiveRef.current,
+          measuredHeight: 38,
+        });
+        lastLayoutRef.current = target;
+        if (desktop?.setHudLayoutAsync) {
+          void desktop.setHudLayoutAsync({ ...target, releaseFocus: true, epoch });
+        } else {
+          desktop?.setHudLayout({ ...target, releaseFocus: true, epoch });
+          desktop?.releaseFocus({ ifCollapsed: true, epoch });
+        }
+      }, releaseDelayMs);
     },
-    [clearDomFocusTimer, clearReleaseFocusTimer],
+    [clearDomFocusTimer, clearExpandRaf, clearReleaseFocusTimer, clearShrinkTimer],
   );
 
   const clearToast = useCallback(() => {
@@ -428,22 +529,36 @@ export function HudApp() {
   const isBargeIn = Boolean(status?.active && (status?.barge_in || bargeInActive));
   const canStopTask = Boolean(status?.active || hasPendingStart);
   const isOpen = expanded || Boolean(confirmReq);
-  const isCollapsedActive =
-    !isOpen &&
-    (voiceActive ||
-      canStopTask ||
-      isBargeIn ||
-      Boolean(toastText) ||
-      Boolean(livePartial) ||
-      Boolean(lastRecognized));
+  const hasCollapsedActive =
+    voiceActive ||
+    canStopTask ||
+    isBargeIn ||
+    Boolean(toastText) ||
+    Boolean(livePartial) ||
+    Boolean(lastRecognized);
+  hasCollapsedActiveRef.current = hasCollapsedActive;
+  const isCollapsedActive = !isOpen && hasCollapsedActive;
+  const nativeAvCapability = formatNativeAvCapability(status);
+  const hasCapabilityBadge = Boolean(nativeAvCapability) && !confirmReq;
 
   const syncLayout = useCallback(() => {
-    if (!window.myskyDesktop?.setHudLayout) return;
-    if (isOpen) clearReleaseFocusTimer();
+    const desktop = window.myskyDesktop;
+    if (!desktop?.setHudLayout && !desktop?.setHudLayoutAsync) return;
+    if (isOpen) {
+      clearReleaseFocusTimer();
+      clearShrinkTimer();
+    } else if (pendingShrinkRef.current) {
+      return;
+    }
     const measuredHeight = stackRef.current
       ? Math.ceil(stackRef.current.getBoundingClientRect().height)
       : 44;
-    const next = computeHudLayout({ isOpen, isCollapsedActive, measuredHeight });
+    const next = computeHudLayout({
+      isOpen,
+      isCollapsedActive,
+      measuredHeight,
+      hasCapabilityBadge,
+    });
     const prev = lastLayoutRef.current;
     if (
       prev &&
@@ -453,9 +568,49 @@ export function HudApp() {
     ) {
       return;
     }
+
+    // When shrinking from collapsed active-bar -> compact, wait for the 205ms CSS glide
+    // to finish before tightening the transparent window bounds.
+    if (!isOpen && prev && !prev.expanded && next.width < prev.width) {
+      const epoch = focusEpochRef.current;
+      pendingShrinkRef.current = true;
+      shrinkTimerRef.current = window.setTimeout(() => {
+        shrinkTimerRef.current = null;
+        pendingShrinkRef.current = false;
+        if (focusEpochRef.current !== epoch || expandedRef.current || confirmReqRef.current) {
+          return;
+        }
+        const settled = computeHudLayout({
+          isOpen: false,
+          isCollapsedActive: hasCollapsedActiveRef.current,
+          measuredHeight: 38,
+        });
+        lastLayoutRef.current = settled;
+        if (desktop.setHudLayoutAsync) {
+          void desktop.setHudLayoutAsync({ ...settled, releaseFocus: false, epoch });
+        } else {
+          desktop.setHudLayout({ ...settled, releaseFocus: false, epoch });
+        }
+      }, 220);
+      return;
+    }
+
     lastLayoutRef.current = next;
-    window.myskyDesktop.setHudLayout(next);
-  }, [clearReleaseFocusTimer, isOpen, isCollapsedActive]);
+    const epoch = focusEpochRef.current;
+    const payload = { ...next, releaseFocus: false, epoch };
+    if (desktop.setHudLayoutAsync && !(confirmReq && !prev?.expanded)) {
+      void desktop.setHudLayoutAsync(payload);
+    } else {
+      desktop.setHudLayout(payload);
+    }
+  }, [
+    clearReleaseFocusTimer,
+    clearShrinkTimer,
+    confirmReq,
+    hasCapabilityBadge,
+    isCollapsedActive,
+    isOpen,
+  ]);
 
   useLayoutEffect(() => {
     syncLayout();
@@ -592,7 +747,7 @@ export function HudApp() {
             confirmReqRef.current = req;
             setConfirmReq(req);
             if (req) {
-              expandHud({ focus: true });
+              expandHud({ focus: true, immediate: true });
               scheduleDomFocus(() => rejectRef.current?.focus(), 60);
             }
           },
@@ -667,6 +822,8 @@ export function HudApp() {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
       clearReleaseFocusTimer();
+      clearShrinkTimer();
+      clearExpandRaf();
       clearDomFocusTimer();
       clearPendingStart();
       clearPendingConfirmTimer();
@@ -679,9 +836,11 @@ export function HudApp() {
     applyHudStatus,
     cleanupVoice,
     clearDomFocusTimer,
+    clearExpandRaf,
     clearPendingConfirmTimer,
     clearPendingStart,
     clearReleaseFocusTimer,
+    clearShrinkTimer,
     expandHud,
     hasLiveCapture,
     scheduleDomFocus,
@@ -846,7 +1005,6 @@ export function HudApp() {
       (!showNoticeSheet || toastText !== noticeText),
   );
   const micDisabled = !connected || (!voiceActive && settings?.voice_channel === "off");
-  const nativeAvCapability = formatNativeAvCapability(status);
 
   return (
     <div className="ms-stage" onContextMenu={openMenu}>
@@ -936,8 +1094,15 @@ export function HudApp() {
             collapseHud();
           }}
           onExpandCollapsed={() => {
-            expandHud({ focus: true });
-            scheduleDomFocus(() => inputRef.current?.focus(), 60);
+            expandHud({
+              focus: true,
+              afterOpen: () => {
+                inputRef.current?.focus({ preventScroll: true });
+                if (document.activeElement !== inputRef.current) {
+                  scheduleDomFocus(() => inputRef.current?.focus({ preventScroll: true }), 24);
+                }
+              },
+            });
           }}
           onDragStart={onDragStart}
           onDragMove={onDragMove}

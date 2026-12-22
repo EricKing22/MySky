@@ -26,6 +26,7 @@ import {
 } from "../src/shared/client.ts";
 import {
   classifyHudKeyAction,
+  computeHudLayout,
   decideSpeechStartAction,
   decideTextSubmitRoute,
   decideVoiceFinalRoute,
@@ -1785,4 +1786,223 @@ test("barge-in holdReason blocks teardown/noise resume for draft & error and iso
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
   }
+});
+
+test("computeHudLayout pre-accounts for capability badge height and hud:set-layout-async resizes before focusing", async () => {
+  assert.deepEqual(
+    computeHudLayout({ isOpen: false, isCollapsedActive: false, measuredHeight: 38 }),
+    { expanded: false, width: 96, height: 50 },
+  );
+  assert.deepEqual(
+    computeHudLayout({ isOpen: false, isCollapsedActive: true, measuredHeight: 38 }),
+    { expanded: false, width: 284, height: 50 },
+  );
+  assert.deepEqual(
+    computeHudLayout({
+      isOpen: true,
+      isCollapsedActive: false,
+      measuredHeight: 44,
+      hasCapabilityBadge: true,
+    }),
+    { expanded: true, width: 392, height: 90 },
+  );
+
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  let boot;
+  let hudWin = null;
+  let bounds = { x: 1164, y: 650, width: 96, height: 50 };
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
+      getDisplayMatching: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: { buildFromTemplate: () => ({ popup() {} }) },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor() {
+        hudWin = this;
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push(["wc.focus"]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      getBounds() {
+        return { ...bounds };
+      }
+      setBounds(next) {
+        bounds = { ...next };
+        trace.push(["hud.setBounds", next.width, next.height]);
+      }
+      setFocusable(v) {
+        trace.push(["hud.setFocusable", v]);
+      }
+      show() {
+        trace.push(["hud.show"]);
+      }
+      showInactive() {
+        trace.push(["hud.showInactive"]);
+      }
+      focus() {
+        trace.push(["hud.focus"]);
+      }
+      blur() {
+        trace.push(["hud.blur"]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once() {}
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  trace.length = 0;
+
+  // Expanding resizes bounds FIRST, then steals focus atomically.
+  const okExpand = handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    focus: true,
+    epoch: 2,
+  });
+  assert.equal(okExpand, true);
+  const setBoundsIdx = trace.findIndex((t) => t[0] === "hud.setBounds");
+  const focusIdx = trace.findIndex((t) => t[0] === "app.focus");
+  assert.ok(setBoundsIdx >= 0 && focusIdx > setBoundsIdx);
+
+  // Identical bounds are deduplicated (zero redundant setBounds).
+  trace.length = 0;
+  handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    epoch: 2,
+  });
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+
+  // Stale epoch collapse is ignored.
+  trace.length = 0;
+  const stale = handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 1,
+  });
+  assert.equal(stale, false);
+  assert.deepEqual(trace, []);
+
+  // Current epoch collapse shrinks bounds and yields macOS focus.
+  trace.length = 0;
+  const okCollapse = handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 3,
+  });
+  assert.equal(okCollapse, true);
+  assert.deepEqual(trace, [
+    ["hud.setBounds", 96, 50],
+    ["hud.blur"],
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+  ]);
 });

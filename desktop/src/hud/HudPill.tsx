@@ -76,159 +76,182 @@ export function HudPill(props: HudPillProps) {
     onDragEnd,
   } = props;
 
-  if (isOpen) {
-    return (
-      <div
-        className={`ms-pill expanded ${mood}`}
-        onPointerDown={onDragStart}
-        onPointerMove={onDragMove}
-        onPointerUp={(e) => onDragEnd(e)}
-      >
-        <span className={`ms-dot ${mood}`} />
-        {duplexMode && onToggleDuplexMode && (
-          <button
-            type="button"
-            className={`ms-mode-chip ${duplexMode === "dual" ? "dual" : "single"}`}
-            onClick={onToggleDuplexMode}
-            disabled={!connected}
-            title={
-              duplexMode === "dual"
-                ? "当前：双脑协作模式（点击切换单模型 AURA）"
-                : "当前：单模型 AURA 默认（点击切换双脑模式）"
-            }
-          >
-            {duplexMode === "dual" ? "双脑" : "单模"}
-          </button>
-        )}
-        <form
-          className="ms-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            onSubmit();
-          }}
-        >
-          <input
-            ref={inputRef}
-            className="ms-input"
-            value={input}
-            onChange={(e) => onInputChange(e.target.value)}
-            placeholder={
-              engineState === "waiting_user"
-                ? "补充说明，回车继续…"
-                : statusActive
-                  ? "中途改指令…"
-                  : "输入指令，回车执行…"
-            }
-            disabled={!connected}
-          />
-          {canStopTask && (
-            <button type="button" className="ms-icon-btn danger" title="停止" onClick={onStop}>
-              <HaltGlyph />
-            </button>
-          )}
-          <button
-            type="button"
-            className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
-            onClick={onToggleVoice}
-            disabled={micDisabled}
-            title={voiceActive ? "关闭麦克风" : "语音输入"}
-          >
-            <VoiceGlyph size={14} />
-          </button>
-          {input.trim() ? (
-            <button type="submit" className="ms-send-btn" disabled={!connected} title="发送">
-              <SubmitGlyph size={13} />
-            </button>
-          ) : (
-            <>
-              {window.myskyDesktop && (
-                <button
-                  type="button"
-                  className="ms-icon-btn subtle"
-                  onClick={() => window.myskyDesktop?.openTrace()}
-                  title="模型返回日志"
-                >
-                  <TraceGlyph size={14} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="ms-icon-btn subtle"
-                onClick={onOpenMenu}
-                onContextMenu={onOpenMenu}
-                title="更多选项（日志 / 设置 / 置顶 / 录制 / 退出）"
-              >
-                <MenuGlyph size={14} />
-              </button>
-              {!confirmReq && (
-                <button
-                  type="button"
-                  className="ms-icon-btn subtle"
-                  onClick={onCollapse}
-                  title="收起 (Esc)"
-                >
-                  <DismissGlyph size={11} />
-                </button>
-              )}
-            </>
-          )}
-        </form>
-      </div>
-    );
-  }
+  const showCollapsedWave = !isOpen && voiceActive;
+  const showCollapsedSpinner =
+    !isOpen && !voiceActive && ((statusActive && engineState === "running") || hasPendingStart);
+  const pillModeClass = isOpen
+    ? "expanded"
+    : isCollapsedActive
+      ? "collapsed active-bar"
+      : "collapsed compact";
 
   return (
     <div
-      className={`ms-pill collapsed ${isCollapsedActive ? "active-bar" : "compact"} ${mood}`}
+      className={`ms-pill ${pillModeClass} ${mood}`}
       onPointerDown={onDragStart}
       onPointerMove={onDragMove}
-      onPointerUp={(e) => onDragEnd(e, onExpandCollapsed)}
-      title="点击输入 · 拖动移动 · 右键菜单"
+      onPointerUp={(e) => {
+        const clickedToggleDot = Boolean(
+          isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
+        );
+        onDragEnd(e, isOpen ? (clickedToggleDot ? onCollapse : undefined) : onExpandCollapsed);
+      }}
+      title={isOpen ? "拖动移动 · 点击圆点收起 · 右键菜单" : "点击输入 · 拖动移动 · 右键菜单"}
     >
-      {voiceActive ? (
-        <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
-      ) : (statusActive && engineState === "running") || hasPendingStart ? (
-        <span className="ms-spinner" aria-hidden="true" />
-      ) : (
-        <span className={`ms-dot ${mood}`} />
-      )}
+      <span
+        className={`ms-leading${isOpen && !confirmReq ? " toggleable" : ""}`}
+        title={isOpen && !confirmReq ? "收起胶囊 (Esc)" : undefined}
+      >
+        {showCollapsedWave ? (
+          <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+        ) : showCollapsedSpinner ? (
+          <span className="ms-spinner" aria-hidden="true" />
+        ) : (
+          <span className={`ms-dot ${mood}`} />
+        )}
+      </span>
 
-      {isCollapsedActive ? (
-        <>
-          <span className="ms-live-text">{briefText}</span>
-          {canStopTask ? (
-            <button type="button" className="ms-mini-act danger" onClick={onStop} title="停止">
-              <HaltGlyph />
-            </button>
-          ) : voiceActive ? (
-            <button type="button" className="ms-mini-act" onClick={onToggleVoice} title="闭麦">
-              <DismissGlyph size={11} />
-            </button>
-          ) : (
+      {isOpen ? (
+        <div className="ms-expanded-body">
+          {duplexMode && onToggleDuplexMode && (
             <button
               type="button"
-              className="ms-mic-trigger"
+              className={`ms-mode-chip ${duplexMode === "dual" ? "dual" : "single"}`}
+              onClick={onToggleDuplexMode}
+              disabled={!connected}
+              title={
+                duplexMode === "dual"
+                  ? "当前：双脑协作模式（点击切换单模型 AURA）"
+                  : "当前：单模型 AURA 默认（点击切换双脑模式）"
+              }
+            >
+              {duplexMode === "dual" ? "双脑" : "单模"}
+            </button>
+          )}
+          <form
+            className="ms-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSubmit();
+            }}
+          >
+            <input
+              ref={inputRef}
+              className="ms-input"
+              value={input}
+              onChange={(e) => onInputChange(e.target.value)}
+              placeholder={
+                engineState === "waiting_user"
+                  ? "补充说明，回车继续…"
+                  : statusActive
+                    ? "中途改指令…"
+                    : "输入指令，回车执行…"
+              }
+              disabled={!connected}
+            />
+            {canStopTask && (
+              <button type="button" className="ms-icon-btn danger" title="停止" onClick={onStop}>
+                <HaltGlyph />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
               onClick={onToggleVoice}
               disabled={micDisabled}
-              title="语音输入"
+              title={voiceActive ? "关闭麦克风" : "语音输入"}
             >
               <VoiceGlyph size={14} />
             </button>
-          )}
-        </>
+            {input.trim() ? (
+              <button type="submit" className="ms-send-btn" disabled={!connected} title="发送">
+                <SubmitGlyph size={13} />
+              </button>
+            ) : (
+              <>
+                {window.myskyDesktop && (
+                  <button
+                    type="button"
+                    className="ms-icon-btn subtle"
+                    onClick={() => window.myskyDesktop?.openTrace()}
+                    title="模型返回日志"
+                  >
+                    <TraceGlyph size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ms-icon-btn subtle"
+                  onClick={onOpenMenu}
+                  onContextMenu={onOpenMenu}
+                  title="更多选项（日志 / 设置 / 置顶 / 录制 / 退出）"
+                >
+                  <MenuGlyph size={14} />
+                </button>
+                {!confirmReq && (
+                  <button
+                    type="button"
+                    className="ms-icon-btn subtle"
+                    onClick={onCollapse}
+                    title="收起 (Esc)"
+                  >
+                    <DismissGlyph size={11} />
+                  </button>
+                )}
+              </>
+            )}
+          </form>
+        </div>
       ) : (
-        <>
-          <span className="ms-divider" />
-          <button
-            type="button"
-            className="ms-mic-trigger"
-            onClick={onToggleVoice}
-            disabled={micDisabled}
-            title="语音输入"
-          >
-            <VoiceGlyph size={14} />
-          </button>
-        </>
+        <div className={`ms-collapsed-body ${isCollapsedActive ? "active" : "compact"}`}>
+          {isCollapsedActive ? (
+            <>
+              <span className="ms-live-text">{briefText}</span>
+              {canStopTask ? (
+                <button
+                  type="button"
+                  className="ms-mini-act danger"
+                  onClick={onStop}
+                  title="停止"
+                >
+                  <HaltGlyph />
+                </button>
+              ) : voiceActive ? (
+                <button
+                  type="button"
+                  className="ms-mini-act"
+                  onClick={onToggleVoice}
+                  title="闭麦"
+                >
+                  <DismissGlyph size={11} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ms-mic-trigger"
+                  onClick={onToggleVoice}
+                  disabled={micDisabled}
+                  title="语音输入"
+                >
+                  <VoiceGlyph size={14} />
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="ms-divider" />
+              <button
+                type="button"
+                className="ms-mic-trigger"
+                onClick={onToggleVoice}
+                disabled={micDisabled}
+                title="语音输入"
+              >
+                <VoiceGlyph size={14} />
+              </button>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

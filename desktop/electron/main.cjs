@@ -23,8 +23,8 @@ const DATA_DIR = ENV_DATA_DIR
   : path.join(PROJECT_ROOT, ".electron-data");
 
 const MARGIN_EDGE = 20;
-const CAPSULE_W = 148;
-const CAPSULE_H = 52;
+const CAPSULE_W = 96;
+const CAPSULE_H = 50;
 const UI_TOKEN_HEADER = "x-mysky-ui-token";
 
 try {
@@ -310,7 +310,21 @@ function placeHudAnchored(width, height) {
     area.y + 8,
     area.y + area.height - targetH - 8,
   );
-  shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+  if (typeof shell.hud.getBounds === "function") {
+    const cur = shell.hud.getBounds();
+    if (
+      cur &&
+      cur.x === left &&
+      cur.y === top &&
+      cur.width === targetW &&
+      cur.height === targetH
+    ) {
+      return;
+    }
+  }
+  if (typeof shell.hud.setBounds === "function") {
+    shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+  }
 }
 
 function applyPinState(nextPinned) {
@@ -583,6 +597,49 @@ function releaseHudFocus() {
   }
 }
 
+function focusHudWindow(opts) {
+  if (!shell.hud || shell.hud.isDestroyed()) return;
+  if (opts && typeof opts === "object" && typeof opts.epoch === "number") {
+    shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, opts.epoch);
+  }
+  shell.expanded = true;
+  if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(true);
+  if (process.platform === "darwin" && typeof app.focus === "function") {
+    app.focus({ steal: true });
+    shell.stoleAppFocus = true;
+  }
+  if (typeof shell.hud.show === "function") shell.hud.show();
+  if (typeof shell.hud.focus === "function") shell.hud.focus();
+  if (shell.hud.webContents && typeof shell.hud.webContents.focus === "function") {
+    shell.hud.webContents.focus();
+  }
+}
+
+function applyHudLayout(layout) {
+  if (!shell.hud || shell.hud.isDestroyed() || !layout || typeof layout !== "object") {
+    return false;
+  }
+  const hasEpoch = typeof layout.epoch === "number";
+  if (hasEpoch && layout.epoch < (shell.clientFocusEpoch || 0)) {
+    return false;
+  }
+  if (hasEpoch) {
+    shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, layout.epoch);
+  }
+  const nextExpanded = Boolean(layout.expanded);
+  shell.expanded = nextExpanded;
+  if (nextExpanded && typeof shell.hud.setFocusable === "function") {
+    shell.hud.setFocusable(true);
+  }
+  placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
+  if (nextExpanded && layout.focus) {
+    focusHudWindow({ epoch: layout.epoch });
+  } else if (!nextExpanded && layout.releaseFocus !== false) {
+    releaseHudFocus();
+  }
+  return true;
+}
+
 function registerIpcEndpoints() {
   ipcMain.handle("shell:get-config", (event) => {
     if (!isAnyShellWindow(event)) {
@@ -613,15 +670,14 @@ function registerIpcEndpoints() {
       event.returnValue = false;
       return;
     }
-    shell.expanded = Boolean(layout.expanded);
-    if (shell.expanded) {
-      shell.hud.setFocusable(true);
+    event.returnValue = applyHudLayout(layout);
+  });
+
+  ipcMain.handle("hud:set-layout-async", (event, layout) => {
+    if (!isAuthorizedIpc(event, shell.hud) || !layout || typeof layout !== "object") {
+      return false;
     }
-    placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
-    if (!shell.expanded) {
-      releaseHudFocus();
-    }
-    event.returnValue = true;
+    return applyHudLayout(layout);
   });
 
   ipcMain.on("hud:move-by", (event, delta) => {
@@ -647,20 +703,7 @@ function registerIpcEndpoints() {
 
   ipcMain.on("hud:focus", (event, opts) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
-    if (opts && typeof opts === "object" && typeof opts.epoch === "number") {
-      shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, opts.epoch);
-    }
-    shell.expanded = true;
-    shell.hud.setFocusable(true);
-    if (process.platform === "darwin" && typeof app.focus === "function") {
-      app.focus({ steal: true });
-      shell.stoleAppFocus = true;
-    }
-    shell.hud.show();
-    shell.hud.focus();
-    if (shell.hud.webContents && typeof shell.hud.webContents.focus === "function") {
-      shell.hud.webContents.focus();
-    }
+    focusHudWindow(opts);
   });
 
   ipcMain.on("hud:release-focus", (event, opts) => {

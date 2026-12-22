@@ -421,16 +421,18 @@ export function computeHudLayout(params: {
   isOpen: boolean;
   isCollapsedActive: boolean;
   measuredHeight: number;
+  hasCapabilityBadge?: boolean;
 }): HudLayout {
   if (params.isOpen) {
+    const minExpandedH = params.hasCapabilityBadge ? 90 : 58;
     return {
       expanded: true,
       width: 392,
-      height: Math.min(460, Math.max(56, params.measuredHeight + 12)),
+      height: Math.min(460, Math.max(minExpandedH, params.measuredHeight + 12)),
     };
   }
   if (params.isCollapsedActive) {
     return { expanded: false, width: 284, height: 50 };
   }
-  return { expanded: false, width: 92, height: 50 };
+  return { expanded: false, width: 96, height: 50 };
 }

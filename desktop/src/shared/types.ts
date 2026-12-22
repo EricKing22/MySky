@@ -149,6 +149,9 @@ export interface HudLayout {
   expanded: boolean;
   width: number;
   height: number;
+  focus?: boolean;
+  releaseFocus?: boolean;
+  epoch?: number;
 }
 
 export interface HudMenuState {
@@ -161,6 +164,7 @@ export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
   copyText?: (text: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
+  setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
