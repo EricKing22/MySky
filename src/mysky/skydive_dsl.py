@@ -222,14 +222,22 @@ SKYDIVE_17_SYSTEM_PROMPT = (
     "DOWN toward the BOTTOM of the page.\n"
     "Apps vs websites (CRITICAL):\n"
     "- Native desktop app (Calculator/计算器, TextEdit/文本编辑, Notes/备忘录, Terminal/终端, "
-    "Safari, Finder, Calendar, Settings): launch via `hotkey spotlight` -> `sleep 300` -> "
-    "`text <app>` -> `press enter` (do NOT open a browser tab for a desktop app).\n"
+    "Safari, Finder, Calendar, Settings): launch or activate/focus via `hotkey spotlight` -> "
+    "`sleep 300` -> `text <app>` -> `press enter` (do NOT open a browser tab for a desktop app).\n"
     "- Website or web service (Xiaohongshu/小红书, Bilibili/B站, Zhihu/知乎, GitHub, Taobao, "
-    "Google, Baidu, any URL): if a browser (Chrome/Safari/Edge/Firefox) is ALREADY in the "
-    "foreground, NEVER use Spotlight — open a new tab (`hold cmd` -> `press t` -> `release` "
-    "on macOS; `hold ctrl` -> `press t` -> `release` on Linux) or focus the address bar "
-    "(`cmd+l` / `ctrl+l`), then type the `https://...` URL and `press enter`. If no browser "
-    "is visible, open Chrome/Safari first or launch the `https://...` URL directly via Spotlight.\n"
+    "Google, Baidu, any URL): if a browser (Chrome/Safari/Edge/Firefox) is ALREADY the "
+    "`Foreground window`, NEVER use Spotlight — open a new tab (`hold cmd` -> `press t` -> "
+    "`release` on macOS; `hold ctrl` -> `press t` -> `release` on Linux) or focus the address "
+    "bar (`cmd+l` / `ctrl+l`), then type the `https://...` URL and `press enter`. If the "
+    "browser is NOT the `Foreground window` (even if visible behind/beside another app), NEVER "
+    "send browser shortcuts directly — first focus it by clicking a safe area of its visible "
+    "window (title/tab/address bar) or activating it via Spotlight (`Google Chrome`/`Safari`).\n"
+    "Window focus (CRITICAL — visible on screen != focused): Before ANY keyboard shortcut "
+    "(`cmd+t`, `cmd+l`, `cmd+w`, etc.) or `text`, ALWAYS verify `Foreground window:`. If the "
+    "target app is not the current `Foreground window`, focus/activate it first (click its "
+    "visible window or use Spotlight `open_app`), then send shortcuts on the next turn. If the "
+    "previous action left the screen and foreground unchanged, do NOT loop `sleep`/`wait` — "
+    "re-check `Foreground window` and recover with focus/click/open_app.\n"
     "Shortcuts by OS (CRITICAL): on macOS (darwin), ALWAYS use `cmd` (NEVER `ctrl`) for "
     "browser/app shortcuts (`cmd+t` new tab, `cmd+l` address bar, `cmd+a` select all, "
     "`cmd+c`/`cmd+v` copy/paste, `cmd+w` close tab); on Linux/Windows, use `ctrl`.\n"
@@ -1370,6 +1378,31 @@ def desktop_action_to_skydive_program(
     return SkydiveProgram(commands=tuple(cmds))
 
 
+_NON_MUTATING_HISTORY_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
+
+UNCHANGED_ACTION_WARNING = (
+    "Warning: the last action produced NO screen or foreground window change. "
+    "Check Foreground window and focus/activate the target app (click its visible window "
+    "or open it via Spotlight) instead of repeating sleep/wait."
+)
+
+
+def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
+    """Return True when the most recent mutating receipt succeeded with zero screen/window change."""
+    for item in reversed(history):
+        if not isinstance(item, dict):
+            continue
+        act_obj = item.get("action")
+        act = act_obj if isinstance(act_obj, dict) else item
+        kind = str(act.get("kind") or "").strip().lower()
+        if not kind and isinstance(act_obj, str):
+            kind = act_obj.strip().split(" ", 1)[0].lower()
+        if not kind or kind in _NON_MUTATING_HISTORY_KINDS:
+            continue
+        return item.get("ok") is True and item.get("screen_changed") is False
+    return False
+
+
 def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = "") -> str:
     """Format a receipt or `summarize_action` history entry as compact zero-JSON Skydive text."""
     act_obj = entry.get("action")
@@ -1418,6 +1451,8 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
 
     if "ok" in entry:
         ok_label = "ok" if entry.get("ok") is True else "failed"
+        if ok_label == "ok" and entry.get("screen_changed") is False:
+            return f"{cmd_str} [ok: screen & foreground unchanged]"
         detail = str(entry.get("detail") or "").strip()
         if detail and detail != ok_label:
             return f"{cmd_str} [{ok_label}: {detail}]"
@@ -1436,6 +1471,7 @@ def build_skydive_user_prompt(
     history: Sequence[dict[str, Any]] = (),
     passive_frame: bool = False,
     has_progress: bool = False,
+    suppress_unchanged_warning: bool = False,
 ) -> str:
     """Build a compact zero-JSON user prompt for Skydive-17 single-brain execution."""
     steering = steering_text.strip()
@@ -1458,20 +1494,24 @@ def build_skydive_user_prompt(
         for idx, item in enumerate(list(history[-6:]), start=1):
             lines.append(f"{idx}. {format_history_entry_skydive(item, platform_os=platform_os)}")
     is_passive_only = passive_frame and not steering
+    unchanged_last = not suppress_unchanged_warning and last_mutating_action_unchanged(history)
     if not is_passive_only and (steering or (step >= 1 and goal.strip())):
         if steering:
             lines.append(
                 "Action required: follow the [Live user steering] instruction immediately. "
                 "Do NOT output <|silent|>."
             )
+        elif unchanged_last:
+            lines.append(UNCHANGED_ACTION_WARNING)
         elif not has_progress:
             lines.append(
                 "Action required: no mutating action has succeeded yet for this explicit user "
-                "goal. Do NOT output <|silent|>. Emit Skydive-17 command(s) now (choose the "
-                "right launch method: use `hotkey spotlight` + `sleep 300` + `text <app>` + "
-                "`press enter` ONLY for a native desktop app; for a website/web service when a "
-                "browser is in the foreground, use the browser address bar or new tab — NEVER "
-                "search a website in Spotlight)."
+                "goal. Do NOT output <|silent|>. Emit Skydive-17 command(s) now (check "
+                "Foreground window first — visible on screen != focused; use `hotkey spotlight` "
+                "+ `sleep 300` + `text <app>` + `press enter` ONLY for a native desktop app "
+                "(including launching or activating/focusing an unfocused browser like Google "
+                "Chrome); when a browser is ALREADY the Foreground window, use the browser "
+                "address bar or new tab — NEVER search a website in Spotlight)."
             )
         else:
             lines.append(
