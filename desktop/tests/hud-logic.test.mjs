@@ -503,10 +503,10 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   handlers["hud:release-focus"](ev, { epoch: 1 });
   handlers["hud:release-focus"](ev, { ifCollapsed: true, epoch: 2 });
   assert.deepEqual(trace, []);
-  // Immediate release with current/newer epoch yields macOS app focus cleanly.
+  // Immediate release with current/newer epoch yields macOS app focus cleanly
+  // without calling hud.blur() (which triggers macOS AppKit shrink/fade twitch).
   handlers["hud:release-focus"](ev, { epoch: 3 });
   assert.deepEqual(trace, [
-    ["hud.blur"],
     ["hud.setFocusable", false],
     ["app.hide"],
     ["hud.showInactive"],
@@ -1993,7 +1993,7 @@ test("computeHudLayout pre-accounts for capability badge height and hud:set-layo
   assert.equal(stale, false);
   assert.deepEqual(trace, []);
 
-  // Current epoch collapse shrinks bounds and yields macOS focus.
+  // Current epoch collapse shrinks bounds and yields macOS focus without hud.blur() twitch.
   trace.length = 0;
   const okCollapse = handlers["hud:set-layout-async"](ev, {
     expanded: false,
@@ -2005,7 +2005,6 @@ test("computeHudLayout pre-accounts for capability badge height and hud:set-layo
   assert.equal(okCollapse, true);
   assert.deepEqual(trace, [
     ["hud.setBounds", 96, 50],
-    ["hud.blur"],
     ["hud.setFocusable", false],
     ["app.hide"],
     ["hud.showInactive"],
@@ -2499,7 +2498,7 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
   assert.ok(trace.some((t) => t[0] === "app.focus"));
 
-  // Collapsing back to compact makes ZERO setBounds calls and re-applies click-through after showInactive.
+  // Collapsing back to compact makes ZERO setBounds/blur calls and re-applies click-through after showInactive.
   handlers["hud:set-ignore-mouse"](ev, true);
   trace.length = 0;
   assert.equal(
@@ -2514,12 +2513,16 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   );
   assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
   assert.deepEqual(trace, [
-    ["hud.blur"],
     ["hud.setFocusable", false],
     ["app.hide"],
     ["hud.showInactive"],
     ["hud.setIgnoreMouseEvents", true, true],
   ]);
+
+  // Redundant release while unfocused on darwin also avoids hud.blur() shrink/fade twitch.
+  trace.length = 0;
+  handlers["hud:release-focus"](ev, { epoch: 2 });
+  assert.deepEqual(trace, [["hud.setFocusable", false]]);
 
   // Native context menu dismissal restores click-through if cursor moved outside HUD bounds
   // AND notifies renderer with live cursor coordinates (covering transparent-area dismissal too).

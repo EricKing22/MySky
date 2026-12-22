@@ -712,18 +712,41 @@ function releaseHudFocus() {
         typeof shell.trace.isFocused === "function" &&
         shell.trace.isFocused()),
   );
-  if (typeof shell.hud.blur === "function") shell.hud.blur();
+  const settingsVisible = Boolean(
+    shell.settings &&
+      !shell.settings.isDestroyed() &&
+      typeof shell.settings.isVisible === "function" &&
+      shell.settings.isVisible(),
+  );
+  const willHideDarwinApp = Boolean(
+    !shell.expanded &&
+      process.platform === "darwin" &&
+      wasFocused &&
+      !settingsVisible &&
+      typeof app.hide === "function",
+  );
+  // On macOS, BrowserWindow.blur() on a transparent always-on-top HUD triggers AppKit's
+  // order-out shrink/fade animation (visible ~20ms twitch right after collapse). Skip
+  // hud.blur() on darwin whenever setFocusable(false) + app.hide() or focusing Settings
+  // already yields focus cleanly without ordering out the floating HUD window.
+  const canYieldWithoutDarwinBlur = Boolean(
+    process.platform === "darwin" &&
+      !shell.expanded &&
+      (!wasFocused ||
+        willHideDarwinApp ||
+        (settingsVisible &&
+          shell.settings &&
+          !shell.settings.isDestroyed() &&
+          typeof shell.settings.focus === "function")),
+  );
+  if (!canYieldWithoutDarwinBlur && typeof shell.hud.blur === "function") {
+    shell.hud.blur();
+  }
   if (!shell.expanded) {
     if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(false);
     if (process.platform === "darwin" && wasFocused) {
       shell.stoleAppFocus = false;
-      const settingsVisible = Boolean(
-        shell.settings &&
-          !shell.settings.isDestroyed() &&
-          typeof shell.settings.isVisible === "function" &&
-          shell.settings.isVisible(),
-      );
-      if (!settingsVisible && typeof app.hide === "function") {
+      if (willHideDarwinApp) {
         const traceVisible = Boolean(
           shell.trace &&
             !shell.trace.isDestroyed() &&
@@ -746,6 +769,13 @@ function releaseHudFocus() {
         ) {
           shell.trace.showInactive();
         }
+      } else if (
+        settingsVisible &&
+        shell.settings &&
+        !shell.settings.isDestroyed() &&
+        typeof shell.settings.focus === "function"
+      ) {
+        shell.settings.focus();
       }
     }
   }

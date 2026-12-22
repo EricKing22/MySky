@@ -286,6 +286,7 @@ export function HudApp() {
       clearShrinkTimer();
       clearExpandRaf();
       const epoch = ++focusEpochRef.current;
+      inputRef.current?.blur();
       expandedRef.current = false;
       setExpanded(false);
       const desktop = window.myskyDesktop;
