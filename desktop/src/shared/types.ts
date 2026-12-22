@@ -151,6 +151,7 @@ export interface HudLayout {
   height: number;
   focus?: boolean;
   releaseFocus?: boolean;
+  yieldToExternal?: boolean;
   epoch?: number;
 }
 
@@ -169,7 +170,11 @@ export interface MySkyDesktopBridge {
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
-  releaseFocus: (opts?: { ifCollapsed?: boolean; epoch?: number }) => void;
+  releaseFocus: (opts?: {
+    ifCollapsed?: boolean;
+    yieldToExternal?: boolean;
+    epoch?: number;
+  }) => void;
   openTrace: () => void;
   closeSettings: () => void;
   minimizeSettings: () => void;

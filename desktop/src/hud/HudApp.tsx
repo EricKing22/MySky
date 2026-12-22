@@ -297,8 +297,8 @@ export function HudApp() {
           measuredHeight: 38,
         });
         lastLayoutRef.current = target;
-        desktop?.setHudLayout({ ...target, releaseFocus: true, epoch });
-        desktop?.releaseFocus({ epoch });
+        desktop?.setHudLayout({ ...target, releaseFocus: true, yieldToExternal: true, epoch });
+        desktop?.releaseFocus({ yieldToExternal: true, epoch });
         syncMousePassthrough();
         return;
       }

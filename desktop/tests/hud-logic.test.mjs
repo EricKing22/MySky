@@ -2599,3 +2599,217 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   assert.ok(visLeft >= 1470 + 8 && visRight <= 3390 - 8, `expected x inside Display 2, got [${visLeft}..${visRight}]`);
   assert.ok(visTop >= 25 + 8 && visBottom <= 1080 - 8, `expected y inside Display 2, got [${visTop}..${visBottom}]`);
 });
+
+test("macOS HUD release with Settings visible focuses Settings on ordinary collapse but yields to external target on task handoff", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  let boot;
+  let hudWin = null;
+  let settingsWin = null;
+  let lastMenuItems = [];
+
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getDisplayMatching: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getAllDisplays: () => [{ workArea: { width: 1470, height: 855, x: 0, y: 25 } }],
+      getDisplayNearestPoint: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        this._kind = !hudWin ? "hud" : "settings";
+        if (this._kind === "hud") hudWin = this;
+        else settingsWin = this;
+        this._visible = true;
+        this._bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width, height: opts.height };
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push([`${this._kind}.wc.focus`]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      isVisible() {
+        return this._visible;
+      }
+      isMinimized() {
+        return false;
+      }
+      getBounds() {
+        return { ...this._bounds };
+      }
+      setBounds(next) {
+        this._bounds = { ...next };
+      }
+      setIgnoreMouseEvents(ignore, opts) {
+        trace.push([`${this._kind}.setIgnoreMouseEvents`, ignore, Boolean(opts?.forward)]);
+      }
+      setFocusable(v) {
+        trace.push([`${this._kind}.setFocusable`, v]);
+      }
+      show() {
+        this._visible = true;
+        trace.push([`${this._kind}.show`]);
+      }
+      showInactive() {
+        this._visible = true;
+        trace.push([`${this._kind}.showInactive`]);
+      }
+      focus() {
+        trace.push([`${this._kind}.focus`]);
+      }
+      blur() {
+        trace.push([`${this._kind}.blur`]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once() {}
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  // Open Preferences window via HUD menu so settingsVisible === true.
+  handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
+  const prefItem = lastMenuItems.find((i) => i.label && i.label.includes("偏好设置"));
+  assert.ok(prefItem, "expected Preferences menu item");
+  prefItem.click();
+  assert.ok(settingsWin && settingsWin.isVisible());
+
+  // 1) Ordinary collapse (yieldToExternal omitted/false): keeps Settings open, focuses Settings, no app.hide(), no hud.blur().
+  handlers["hud:focus"](ev, { epoch: 1 });
+  trace.length = 0;
+  handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 2,
+  });
+  assert.deepEqual(trace, [
+    ["hud.setFocusable", false],
+    ["settings.focus"],
+  ]);
+
+  // 2) Task handoff (yieldToExternal: true, e.g. startGoal / steerGoal / confirm approval):
+  // MUST NOT focus Settings; MUST hide app and restore external target focus cleanly without hud.blur().
+  handlers["hud:focus"](ev, { epoch: 3 });
+  trace.length = 0;
+  const syncEv = { ...ev, returnValue: undefined };
+  handlers["hud:set-layout"](syncEv, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    yieldToExternal: true,
+    epoch: 4,
+  });
+  assert.equal(syncEv.returnValue, true);
+  assert.equal(trace.some((t) => t[0] === "settings.focus"), false);
+  assert.equal(trace.some((t) => t[0] === "hud.blur"), false);
+  assert.deepEqual(trace, [
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
+});

@@ -702,8 +702,9 @@ function registerEmergencyShortcut() {
   }
 }
 
-function releaseHudFocus() {
+function releaseHudFocus(opts) {
   if (!shell.hud || shell.hud.isDestroyed()) return;
+  const yieldToExternal = Boolean(opts && typeof opts === "object" && opts.yieldToExternal);
   const wasFocused = Boolean(
     shell.stoleAppFocus ||
       (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()) ||
@@ -722,8 +723,18 @@ function releaseHudFocus() {
     !shell.expanded &&
       process.platform === "darwin" &&
       wasFocused &&
-      !settingsVisible &&
+      (yieldToExternal || !settingsVisible) &&
       typeof app.hide === "function",
+  );
+  const willFocusSettings = Boolean(
+    !shell.expanded &&
+      process.platform === "darwin" &&
+      wasFocused &&
+      !yieldToExternal &&
+      settingsVisible &&
+      shell.settings &&
+      !shell.settings.isDestroyed() &&
+      typeof shell.settings.focus === "function",
   );
   // On macOS, BrowserWindow.blur() on a transparent always-on-top HUD triggers AppKit's
   // order-out shrink/fade animation (visible ~20ms twitch right after collapse). Skip
@@ -732,12 +743,7 @@ function releaseHudFocus() {
   const canYieldWithoutDarwinBlur = Boolean(
     process.platform === "darwin" &&
       !shell.expanded &&
-      (!wasFocused ||
-        willHideDarwinApp ||
-        (settingsVisible &&
-          shell.settings &&
-          !shell.settings.isDestroyed() &&
-          typeof shell.settings.focus === "function")),
+      (!wasFocused || willHideDarwinApp || willFocusSettings),
   );
   if (!canYieldWithoutDarwinBlur && typeof shell.hud.blur === "function") {
     shell.hud.blur();
@@ -769,12 +775,7 @@ function releaseHudFocus() {
         ) {
           shell.trace.showInactive();
         }
-      } else if (
-        settingsVisible &&
-        shell.settings &&
-        !shell.settings.isDestroyed() &&
-        typeof shell.settings.focus === "function"
-      ) {
+      } else if (willFocusSettings) {
         shell.settings.focus();
       }
     }
@@ -819,7 +820,7 @@ function applyHudLayout(layout) {
   if (nextExpanded && layout.focus) {
     focusHudWindow({ epoch: layout.epoch });
   } else if (!nextExpanded && layout.releaseFocus !== false) {
-    releaseHudFocus();
+    releaseHudFocus({ yieldToExternal: Boolean(layout.yieldToExternal) });
   }
   return true;
 }
@@ -913,7 +914,9 @@ function registerIpcEndpoints() {
       return;
     }
     shell.expanded = false;
-    releaseHudFocus();
+    releaseHudFocus({
+      yieldToExternal: Boolean(opts && typeof opts === "object" && opts.yieldToExternal),
+    });
   });
 
   ipcMain.on("hud:show-menu", (event, state) => {
