@@ -13,10 +13,7 @@ const ZH_IMMEDIATE_STOP_UNITS = [
   "停止任务",
   "全部停止",
   "停下来",
-  "停一下",
-  "停下",
   "停手",
-  "停住",
   "停停停",
   "停停",
   "不要操作了",
@@ -34,6 +31,11 @@ const ZH_IMMEDIATE_STOP_SET = new Set(ZH_IMMEDIATE_STOP_UNITS);
 
 const ZH_FINAL_STOP_UNITS = [
   ...ZH_IMMEDIATE_STOP_UNITS,
+  // Common Chinese steering openers ("停一下，别往下滚了…"): barge-in already pauses
+  // execution at speech onset, so wait for final transcript before aborting the session.
+  "停一下",
+  "停下",
+  "停住",
   "停止",
   "停",
   "暂停执行",

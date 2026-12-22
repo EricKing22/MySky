@@ -5104,3 +5104,65 @@ def test_rev5_atomic_action_trace_wire_and_privacy_redaction() -> None:
 
     verb_ev = _sanitize_trace_event(raw_ev, verbose=True)
     assert "text SecretPass1234" in verb_ev["atomic_action"]
+
+
+def test_api_capture_exclusions_auth_validation_and_dead_pid_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MYSKY_CAPTURE_EXCLUDE_PID", raising=False)
+    app = create_ui_app(state_dir=tmp_path, virtual_runtime=True, ui_token="cap-secret")
+    headers = {"X-MySky-UI-Token": "cap-secret"}
+    with TestClient(app) as client:
+        # 1. Requires UI token.
+        unauth = client.post("/api/capture-exclusions", json={"window_ids": [101], "owner_pid": 1})
+        assert unauth.status_code == 401
+
+        # 2. Strict schema validation rejects extra fields, booleans, non-positive IDs, and >32 entries.
+        for bad_payload in (
+            {"window_ids": [True]},
+            {"window_ids": [0]},
+            {"window_ids": list(range(1, 34))},
+            {"owner_pid": True},
+            {"owner_pid": 0},
+            {"window_ids": [101], "unexpected": 1},
+        ):
+            bad_resp = client.post("/api/capture-exclusions", headers=headers, json=bad_payload)
+            assert bad_resp.status_code == 422
+
+        # 3. Valid registration stores deduplicated sorted window_ids and live owner_pid.
+        live_pid = os.getpid()
+        ok_resp = client.post(
+            "/api/capture-exclusions",
+            headers=headers,
+            json={"window_ids": [303, 101, 303], "owner_pid": live_pid},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {"ok": True, "window_ids": [101, 303], "owner_pid": live_pid}
+        hub = app.state.mysky_ui_hub
+        assert hub.capture_exclusions() == (frozenset({101, 303}), frozenset({live_pid}))
+
+        # 4. Dead owner_pid automatically clears stale exclusions on query.
+        def _fake_dead_kill(pid: int, sig: int) -> None:
+            if pid == live_pid and sig == 0:
+                raise ProcessLookupError
+            raise AssertionError(f"unexpected kill({pid}, {sig})")
+
+        monkeypatch.setattr("mysky.ui_server.os.kill", _fake_dead_kill)
+        assert hub.capture_exclusions() == (frozenset(), frozenset())
+
+        # 5. Explicit clear resets both fields cleanly.
+        monkeypatch.undo()
+        client.post(
+            "/api/capture-exclusions",
+            headers=headers,
+            json={"window_ids": [202], "owner_pid": live_pid},
+        )
+        clear_resp = client.post(
+            "/api/capture-exclusions",
+            headers=headers,
+            json={"window_ids": [], "owner_pid": None},
+        )
+        assert clear_resp.status_code == 200
+        assert clear_resp.json() == {"ok": True, "window_ids": [], "owner_pid": None}
+        assert hub.capture_exclusions() == (frozenset(), frozenset())

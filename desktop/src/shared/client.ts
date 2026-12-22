@@ -116,6 +116,7 @@ export interface AudioFinalPayload {
   isStop: boolean;
   suppressed?: boolean;
   bytes?: number;
+  voicedMs?: number;
   chunkTruncated?: boolean;
   chunkReason?: string;
   chunkIndex?: number;
@@ -138,7 +139,12 @@ export type AudioErrorSource = "audio.error" | "transcript.error";
 export interface AudioStreamCallbacks {
   onReady: () => void;
   onSpeechStart: (isBargeIn: boolean, utteranceId?: string) => void;
-  onPartial: (text: string, utteranceId?: string, audioIncomplete?: boolean) => void;
+  onPartial: (
+    text: string,
+    utteranceId?: string,
+    audioIncomplete?: boolean,
+    voicedMs?: number,
+  ) => void;
   onFinal: (payload: AudioFinalPayload) => void;
   onHandover?: (utteranceIds: string[]) => void;
   onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
@@ -267,7 +273,11 @@ export class AudioStreamHandle {
       } else if (mtype === "transcript.partial") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
         const text = String(msg.text || "").trim();
-        if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete));
+        const voicedMs =
+          typeof msg.voiced_ms === "number" && Number.isFinite(msg.voiced_ms) && msg.voiced_ms >= 0
+            ? msg.voiced_ms
+            : undefined;
+        if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete), voicedMs);
       } else if (mtype === "transcript.final") {
         const finalMsg = msg as Partial<AudioTranscriptEvent>;
         const chunkTruncated = Boolean(finalMsg.chunk_truncated);
@@ -286,6 +296,12 @@ export class AudioStreamHandle {
             suppressed:
               typeof finalMsg.suppressed === "boolean" ? finalMsg.suppressed : undefined,
             bytes: typeof finalMsg.bytes === "number" ? finalMsg.bytes : undefined,
+            voicedMs:
+              typeof finalMsg.voiced_ms === "number" &&
+              Number.isFinite(finalMsg.voiced_ms) &&
+              finalMsg.voiced_ms >= 0
+                ? finalMsg.voiced_ms
+                : undefined,
             chunkTruncated,
             chunkReason: typeof finalMsg.reason === "string" ? finalMsg.reason : undefined,
             chunkIndex:

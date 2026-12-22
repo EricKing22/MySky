@@ -29,10 +29,11 @@ import math
 import os
 import pathlib
 import secrets
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -456,6 +457,40 @@ class GatewayProbeRequest(BaseModel):
 
 class WsTicketRequest(BaseModel):
     scope: WsScope
+
+
+class CaptureExclusionsRequest(BaseModel):
+    """Register local overlay windows to exclude from macOS model captures during screen recording."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    window_ids: list[int] = Field(default_factory=list, max_length=32)
+    owner_pid: int | None = None
+
+    @field_validator("window_ids", mode="before")
+    @classmethod
+    def _validate_window_ids(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("window_ids must be a list of positive integers")
+        if len(value) > 32:
+            raise ValueError("window_ids may contain at most 32 entries")
+        out: list[int] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 0xFFFFFFFF):
+                raise ValueError("window_ids entries must be positive 32-bit integers")
+            out.append(item)
+        return out
+
+    @field_validator("owner_pid", mode="before")
+    @classmethod
+    def _validate_owner_pid(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 0x7FFFFFFF):
+            raise ValueError("owner_pid must be a positive 32-bit integer")
+        return value
 
 
 class UiSettingsStore:
@@ -957,6 +992,17 @@ class UiControlHub:
         self._latest_trace_lines: list[str] = []
         self._latest_trace_path = self._store.state_dir / "latest_trace.jsonl"
         self._latest_trace_lock_path = self._store.state_dir / ".latest_trace.lock"
+        self._capture_exclusions_lock = threading.Lock()
+        self._excluded_capture_window_ids: frozenset[int] = frozenset()
+        raw_env_pid = os.environ.get("MYSKY_CAPTURE_EXCLUDE_PID", "").strip()
+        parsed_env_pid = (
+            int(raw_env_pid)
+            if raw_env_pid and raw_env_pid.isascii() and raw_env_pid.isdigit()
+            else 0
+        )
+        self._excluded_capture_owner_pid: int | None = (
+            parsed_env_pid if 1 <= parsed_env_pid <= 0x7FFFFFFF else None
+        )
 
     @property
     def latest_trace_path(self) -> pathlib.Path:
@@ -1289,10 +1335,56 @@ class UiControlHub:
         self._status_seq += 1
         return self._status_seq
 
+    def set_capture_exclusions(
+        self,
+        *,
+        window_ids: Iterable[int] = (),
+        owner_pid: int | None = None,
+    ) -> tuple[list[int], int | None]:
+        clean_wids = frozenset(
+            int(wid)
+            for wid in window_ids
+            if not isinstance(wid, bool) and 1 <= int(wid) <= 0xFFFFFFFF
+        )
+        clean_pid = (
+            int(owner_pid)
+            if owner_pid is not None
+            and not isinstance(owner_pid, bool)
+            and 1 <= int(owner_pid) <= 0x7FFFFFFF
+            else None
+        )
+        with self._capture_exclusions_lock:
+            self._excluded_capture_window_ids = clean_wids
+            self._excluded_capture_owner_pid = clean_pid
+            return sorted(clean_wids), clean_pid
+
+    def capture_exclusions(self) -> tuple[frozenset[int], frozenset[int]]:
+        with self._capture_exclusions_lock:
+            wids = self._excluded_capture_window_ids
+            pid = self._excluded_capture_owner_pid
+        if pid is not None and sys.platform != "win32":
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                with self._capture_exclusions_lock:
+                    if self._excluded_capture_owner_pid == pid:
+                        self._excluded_capture_owner_pid = None
+                        self._excluded_capture_window_ids = frozenset()
+                return frozenset(), frozenset()
+            except PermissionError:
+                pass
+            except OSError:
+                return frozenset(), frozenset()
+        return wids, (frozenset({pid}) if pid is not None else frozenset())
+
     def _make_runtime(self) -> DesktopRuntime:
         if self._runtime_factory is not None:
             return self._runtime_factory()
-        return VirtualDesktopRuntime() if self._virtual_runtime else LocalDesktopRuntime()
+        return (
+            VirtualDesktopRuntime()
+            if self._virtual_runtime
+            else LocalDesktopRuntime(capture_exclusions_provider=self.capture_exclusions)
+        )
 
     def status_dict(self) -> dict[str, Any]:
         ui_cfg = self._store.get()
@@ -2338,6 +2430,14 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     async def api_stop() -> dict[str, Any]:
         stopped = await ctx.hub.stop_goal("emergency_stop")
         return {"ok": True, "stopped": stopped, "status": ctx.hub.status_dict()}
+
+    @app.post("/api/capture-exclusions")
+    async def api_set_capture_exclusions(req: CaptureExclusionsRequest) -> dict[str, Any]:
+        wids, pid = ctx.hub.set_capture_exclusions(
+            window_ids=req.window_ids,
+            owner_pid=req.owner_pid,
+        )
+        return {"ok": True, "window_ids": wids, "owner_pid": pid}
 
     @app.get("/api/settings")
     async def api_get_settings() -> dict[str, Any]:

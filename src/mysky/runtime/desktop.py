@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import platform
@@ -51,12 +52,22 @@ from .macos_ax import (
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
 _MAIN_THREAD_LOOP_LOCK = threading.Lock()
 _MAIN_THREAD_LOOP_REF: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+_LOGGER = logging.getLogger(__name__)
 _MAX_RUNLOOP_DRAIN_ITERATIONS = 16
 _LSAPPINFO_PATH = "/usr/bin/lsappinfo"
 _SCREENCAPTURE_PATH = "/usr/sbin/screencapture"
 _MACOS_MODERN_MAJOR_VERSION = 15
 _MACOS_MSS_SLOW_FALLBACK_S = 2.0
 _MACOS_SCREENCAPTURE_TIMEOUT_S = 5
+_MACOS_FLOATING_OVERLAY_MIN_LAYER = 1000
+_CG_BITMAP_BYTE_ORDER_MASK = 0x7000
+_CG_BITMAP_BYTE_ORDER_DEFAULT = 0x0000
+_CG_BITMAP_BYTE_ORDER_32_LITTLE = 0x2000
+_CG_BITMAP_BYTE_ORDER_32_BIG = 0x4000
+_CG_BITMAP_FLOAT_COMPONENTS = 0x0100
+_CG_BITMAP_ALPHA_INFO_MASK = 0x1F
+_CG_ALPHA_FIRST_MODES = frozenset({2, 4, 6})
+_CG_ALPHA_LAST_MODES = frozenset({1, 3, 5})
 _LSAPPINFO_PID_RE = re.compile(r'(?:"pid"|\bpid)\s*=\s*(\d+)')
 _LSAPPINFO_NAME_RE = re.compile(
     r'(?:"(?:LSDisplayName|CFBundleName|name)"|\b(?:LSDisplayName|CFBundleName|name))\s*=\s*"((?:[^"\\]|\\.)*)"'
@@ -212,6 +223,48 @@ def _macos_capture_backend_choice(*, prefer_screencapture: bool = False) -> str:
     if major is not None and major >= _MACOS_MODERN_MAJOR_VERSION and _screencapture_path():
         return "screencapture"
     return "mss"
+
+
+def _parse_positive_int_env(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    val = int(raw)
+    return val if 1 <= val <= 0x7FFFFFFF else None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0 or sys.platform == "win32":
+        return pid > 0
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _macos_cgimage_raw_rgb_mode(bitmap_info: int, bpc: int, bpp: int) -> str | None:
+    """Map CoreGraphics 32bpp/8bpc `bitmapInfo` to a Pillow raw RGB unpack mode."""
+    if bpc != 8 or bpp != 32 or (bitmap_info & _CG_BITMAP_FLOAT_COMPONENTS):
+        return None
+    byte_order = bitmap_info & _CG_BITMAP_BYTE_ORDER_MASK
+    alpha = bitmap_info & _CG_BITMAP_ALPHA_INFO_MASK
+    if byte_order == _CG_BITMAP_BYTE_ORDER_32_LITTLE:
+        if alpha in _CG_ALPHA_FIRST_MODES:
+            return "BGRX"
+        if alpha in _CG_ALPHA_LAST_MODES:
+            return "XBGR"
+        return None
+    if byte_order in (_CG_BITMAP_BYTE_ORDER_DEFAULT, _CG_BITMAP_BYTE_ORDER_32_BIG):
+        if alpha in _CG_ALPHA_FIRST_MODES:
+            return "XRGB"
+        if alpha in _CG_ALPHA_LAST_MODES:
+            return "RGBX"
+    return None
 
 
 def _should_avoid_macos_appkit() -> bool:
@@ -707,10 +760,22 @@ class LocalDesktopRuntime(DesktopRuntime):
     _MACOS_VK_ANSI_A = 0
     _MACOS_VK_DELETE = 51
 
-    def __init__(self, monitor_index: int = 1) -> None:
+    def __init__(
+        self,
+        monitor_index: int = 1,
+        *,
+        capture_exclusions_provider: (
+            Callable[[], tuple[frozenset[int], frozenset[int]]] | None
+        ) = None,
+    ) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
         self._macos_prefer_screencapture = False
+        self._macos_quartz_exclude_disabled = False
+        self._macos_quartz_exclude_fallback_reason: str | None = None
+        self._macos_quartz_exclude_warned = False
+        self._capture_exclusions_provider = capture_exclusions_provider
+        self._env_exclude_pid = _parse_positive_int_env("MYSKY_CAPTURE_EXCLUDE_PID")
         register_macos_main_loop()
 
     def requires_stable_window_id(self) -> bool:
@@ -956,15 +1021,162 @@ class LocalDesktopRuntime(DesktopRuntime):
         _, _, width, height = self.screen_bounds()
         return (width, height)
 
+    def _active_macos_capture_exclusions(self) -> tuple[frozenset[int], frozenset[int]]:
+        if self._capture_exclusions_provider is not None:
+            raw_wids, raw_pids = self._capture_exclusions_provider()
+            return frozenset(raw_wids), frozenset(raw_pids)
+        pid = self._env_exclude_pid
+        if pid is not None:
+            if not _pid_is_alive(pid):
+                self._env_exclude_pid = None
+                return frozenset(), frozenset()
+            return frozenset(), frozenset({pid})
+        return frozenset(), frozenset()
+
+    def _grab_macos_quartz_excluding_windows(
+        self,
+        excluded_wids: frozenset[int],
+        excluded_pids: frozenset[int],
+    ) -> tuple[Image.Image | None, str]:
+        """Composite the target macOS display while omitting MySky's own visible overlays.
+
+        Returns `(image, status)` where `status` distinguishes `"ok"`, `"no_overlay"`
+        (no registered overlay window is currently on screen), and `"unavailable"`
+        (Quartz composite failed or returned an unusable image).
+        """
+        if not excluded_wids and not excluded_pids:
+            return None, "no_overlay"
+        with _objc_autorelease_pool():
+            import Quartz
+
+            req_callables = (
+                "CGWindowListCopyWindowInfo",
+                "CGWindowListCreateImageFromArray",
+                "CGDisplayBounds",
+                "CGImageGetWidth",
+                "CGImageGetHeight",
+                "CGImageGetBytesPerRow",
+                "CGImageGetBitsPerPixel",
+                "CGImageGetBitsPerComponent",
+                "CGImageGetBitmapInfo",
+                "CGImageGetDataProvider",
+                "CGDataProviderCopyData",
+            )
+            if not all(callable(getattr(Quartz, name, None)) for name in req_callables):
+                return None, "unavailable"
+            opt_on_screen = getattr(Quartz, "kCGWindowListOptionOnScreenOnly", None)
+            null_wid = getattr(Quartz, "kCGNullWindowID", None)
+            img_default = getattr(Quartz, "kCGWindowImageDefault", None)
+            if opt_on_screen is None or null_wid is None or img_default is None:
+                return None, "unavailable"
+
+            raw_windows = Quartz.CGWindowListCopyWindowInfo(opt_on_screen, null_wid)
+            if not raw_windows:
+                return None, "unavailable"
+
+            keep_wids: list[int] = []
+            excluded_count = 0
+            for entry in raw_windows:
+                if not hasattr(entry, "get"):
+                    continue
+                wid = entry.get("kCGWindowNumber")
+                if isinstance(wid, bool) or not isinstance(wid, int) or wid <= 0:
+                    continue
+                pid = entry.get("kCGWindowOwnerPID")
+                pid_int = pid if (not isinstance(pid, bool) and isinstance(pid, int)) else None
+                layer = entry.get("kCGWindowLayer", 0)
+                layer_int = layer if (not isinstance(layer, bool) and isinstance(layer, int)) else 0
+                if wid in excluded_wids or (
+                    pid_int is not None
+                    and pid_int in excluded_pids
+                    and layer_int >= _MACOS_FLOATING_OVERLAY_MIN_LAYER
+                ):
+                    excluded_count += 1
+                    continue
+                keep_wids.append(wid)
+
+            if excluded_count == 0:
+                return None, "no_overlay"
+            if not keep_wids:
+                return None, "unavailable"
+
+            display_id = self._select_macos_display(Quartz)
+            display_bounds = Quartz.CGDisplayBounds(display_id)
+            cg_img = Quartz.CGWindowListCreateImageFromArray(display_bounds, keep_wids, img_default)
+            if cg_img is None:
+                return None, "unavailable"
+
+            width = int(Quartz.CGImageGetWidth(cg_img))
+            height = int(Quartz.CGImageGetHeight(cg_img))
+            bpc = int(Quartz.CGImageGetBitsPerComponent(cg_img))
+            bpp = int(Quartz.CGImageGetBitsPerPixel(cg_img))
+            bpr = int(Quartz.CGImageGetBytesPerRow(cg_img))
+            bitmap_info = int(Quartz.CGImageGetBitmapInfo(cg_img))
+            raw_mode = _macos_cgimage_raw_rgb_mode(bitmap_info, bpc, bpp)
+            if raw_mode is None or width <= 0 or height <= 0 or bpr < width * 4:
+                return None, "unavailable"
+
+            provider = Quartz.CGImageGetDataProvider(cg_img)
+            if provider is None:
+                return None, "unavailable"
+            raw_data = Quartz.CGDataProviderCopyData(provider)
+            if raw_data is None:
+                return None, "unavailable"
+            try:
+                buf: Any = memoryview(raw_data)
+            except TypeError:
+                buf = bytes(raw_data)
+            if len(buf) < bpr * height:
+                return None, "unavailable"
+            img = Image.frombuffer("RGB", (width, height), buf, "raw", raw_mode, bpr, 1)
+            owned = img.convert("RGB") if img.mode != "RGB" else img.copy()
+            return owned, "ok"
+
     def capture_image(self) -> Image.Image:
         if self.system != "darwin":
             return self._grab_mss()
+        raw_mode = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
+        if raw_mode not in {"screencapture", "mss"} and not self._macos_quartz_exclude_disabled:
+            excluded_wids, excluded_pids = self._active_macos_capture_exclusions()
+            if excluded_wids or excluded_pids:
+                t0 = time.monotonic()
+                excluded_img: Image.Image | None = None
+                exclude_status = "unavailable"
+                try:
+                    excluded_img, exclude_status = self._grab_macos_quartz_excluding_windows(
+                        excluded_wids, excluded_pids
+                    )
+                except Exception as exc:
+                    excluded_img = None
+                    exclude_status = f"error:{type(exc).__name__}"
+                elapsed_s = time.monotonic() - t0
+                if elapsed_s > _MACOS_MSS_SLOW_FALLBACK_S:
+                    self._macos_quartz_exclude_disabled = True
+                    self._macos_quartz_exclude_fallback_reason = "slow_capture"
+                    if not self._macos_quartz_exclude_warned:
+                        self._macos_quartz_exclude_warned = True
+                        _LOGGER.warning(
+                            "macOS Quartz overlay exclusion exceeded %.1fs (%.2fs); "
+                            "falling back to standard capture for subsequent frames",
+                            _MACOS_MSS_SLOW_FALLBACK_S,
+                            elapsed_s,
+                        )
+                elif excluded_img is None and exclude_status != "no_overlay":
+                    self._macos_quartz_exclude_fallback_reason = exclude_status
+                    if not self._macos_quartz_exclude_warned:
+                        self._macos_quartz_exclude_warned = True
+                        _LOGGER.warning(
+                            "macOS Quartz overlay exclusion unavailable (%s); "
+                            "falling back to standard capture",
+                            exclude_status,
+                        )
+                if excluded_img is not None:
+                    return excluded_img
         backend = _macos_capture_backend_choice(
             prefer_screencapture=self._macos_prefer_screencapture
         )
         if backend == "screencapture":
             return self._grab_macos_screencapture()
-        raw_mode = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
         if raw_mode == "mss":
             return self._grab_mss()
         t0 = time.monotonic()

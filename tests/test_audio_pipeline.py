@@ -1424,3 +1424,80 @@ def test_issue30_asr_hallucination_suppression_and_verbose_json_guard(
         assert finals[0]["is_stop"] is False
 
     asyncio.run(_exercise_http_and_session())
+
+
+def test_audio_gate_voiced_ms_ignores_trailing_silence_and_forwards_in_session() -> None:
+    import asyncio
+
+    from mysky.audio.pipeline import AudioEvent
+    from mysky.audio.session import AudioStreamSession
+
+    cfg = AudioSettings(
+        sample_rate=16000,
+        frame_ms=32,
+        onset_frames_idle=3,
+        silence_release_frames=18,
+        partial_interval_ms=250,
+    )
+    gate = AudioGatePipeline(settings=cfg)
+
+    t_speech = np.arange(512 * 16, dtype=np.float32) / 16000.0
+    speech_f32 = np.clip(0.25 * np.sin(2.0 * np.pi * 500.0 * t_speech), -1.0, 1.0)
+    speech_pcm = (speech_f32 * 32767.0).astype(np.int16).tobytes()
+    silence_pcm = b"\x00\x00" * (512 * 24)
+
+    # 1. Utterance with 512ms speech followed by pure trailing silence:
+    #    voiced_ms stops growing once silence begins (delta == 0ms to final).
+    events = gate.push_pcm16(speech_pcm)
+    speech_partials = [ev for ev in events if ev.kind == "utterance_partial"]
+    assert speech_partials
+    end_events = gate.push_pcm16(silence_pcm)
+    silence_partials = [ev for ev in end_events if ev.kind == "utterance_partial"]
+    finals = [ev for ev in end_events if ev.kind == "utterance_end"]
+    assert silence_partials
+    assert len(finals) == 1
+    assert finals[0].voiced_ms == 512
+    for sp in silence_partials:
+        assert sp.voiced_ms == finals[0].voiced_ms
+
+    # 2. Second utterance with continued speech after a brief mid-sentence pause:
+    #    voiced_ms increases by the additional voiced frames (reset cleanly between utterances).
+    pause_pcm = b"\x00\x00" * (512 * 4)
+    ev2_a = gate.push_pcm16(speech_pcm)
+    early_partials = [ev for ev in ev2_a if ev.kind == "utterance_partial"]
+    assert early_partials
+    ev2_b = gate.push_pcm16(pause_pcm + speech_pcm + silence_pcm)
+    finals2 = [ev for ev in ev2_b if ev.kind == "utterance_end"]
+    assert len(finals2) == 1
+    assert finals2[0].voiced_ms == 1024
+    assert finals2[0].voiced_ms - early_partials[-1].voiced_ms >= 400
+
+    # 3. AudioStreamSession forwards voiced_ms on both transcript.partial and transcript.final.
+    class _StubAsr:
+        async def transcribe(self, _pcm: bytes, *, sample_rate: int = 16000) -> str:
+            _ = sample_rate
+            return "停下"
+
+    sent: list[dict[str, object]] = []
+
+    async def _send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    async def _run_session() -> None:
+        session = AudioStreamSession(send_json=_send, asr=_StubAsr(), sample_rate=16000)
+        await session.emit(
+            AudioEvent(kind="utterance_partial", pcm16=speech_pcm, utterance_id=1, voiced_ms=512),
+            active=True,
+        )
+        await session.emit(
+            AudioEvent(kind="utterance_end", pcm16=speech_pcm, utterance_id=1, voiced_ms=512),
+            active=True,
+        )
+        await session.emit_flushed()
+        await session.close()
+
+    asyncio.run(_run_session())
+    partial_msgs = [m for m in sent if m.get("type") == "transcript.partial"]
+    final_msgs = [m for m in sent if m.get("type") == "transcript.final"]
+    assert partial_msgs and partial_msgs[0]["voiced_ms"] == 512
+    assert final_msgs and final_msgs[0]["voiced_ms"] == 512

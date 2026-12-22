@@ -46,6 +46,7 @@ import {
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
   HUD_MOTION_TIMINGS,
+  isConflictingStopPreviewFinal,
   isPointInHudRegions,
   joinUtteranceParts,
   mergeUtteranceChunk,
@@ -55,6 +56,7 @@ import {
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
   smoothAudioLevel,
+  updateUtteranceStopPreview,
 } from "../src/hud/hudHelpers.ts";
 import {
   deriveOverlayCaption,
@@ -73,11 +75,22 @@ test("isEmergencyStopUtterance distinguishes standalone stops from normal comman
   assert.equal(isEmergencyStopUtterance("STOP now!"), true);
   assert.equal(isEmergencyStopUtterance("取消"), true);
 
-  // Mid-speech partial mode must not false-trigger on ambiguous words like "取消" or "暂停"
+  // Mid-speech partial mode must not false-trigger on ambiguous words or Chinese steering openers
   assert.equal(isEmergencyStopUtterance("取消", { partial: true }), false);
   assert.equal(isEmergencyStopUtterance("暂停", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("停一下", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("停一下。", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("停下", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("停住", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("先停一下", { partial: true }), false);
   assert.equal(isEmergencyStopUtterance("停下来", { partial: true }), true);
   assert.equal(isEmergencyStopUtterance("stop now", { partial: true }), true);
+
+  // Standalone final steering openers still stop cleanly, while full steering sentences steer
+  assert.equal(isEmergencyStopUtterance("停一下。"), true);
+  assert.equal(isEmergencyStopUtterance("停住！"), true);
+  assert.equal(isEmergencyStopUtterance("停一下，别往下滚了，点击打开第一个视频。"), false);
+  assert.equal(isEmergencyStopUtterance("停下，帮我换成另一个关键词"), false);
 
   // Normal desktop commands containing stop words must not be hijacked
   assert.equal(isEmergencyStopUtterance("帮我取消这个订单"), false);
@@ -5157,4 +5170,365 @@ test("macOS releaseHudFocus tracks appActive when Electron is frontmost without 
   appOps.length = 0;
   handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 4 });
   assert.deepEqual(JSON.parse(JSON.stringify(appOps)), []);
+});
+
+test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clears on quit", async () => {
+  const source = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/main.cjs"),
+    "utf8",
+  );
+  const handlers = {};
+  const appEvents = {};
+  const windows = [];
+  const postedExclusions = [];
+  let nextWid = 4100;
+  let bootDone;
+  const boot = new Promise((r) => {
+    bootDone = r;
+  });
+
+  class FakeBrowserWindow {
+    constructor(opts) {
+      this._opts = opts;
+      this._wid = nextWid++;
+      this._winEvents = {};
+      this._destroyed = false;
+      this.contentProtection = null;
+      this.webContents = {
+        mainFrame: { url: "http://127.0.0.1:8000/hud.html" },
+        send() {},
+        setWindowOpenHandler() {},
+        on() {},
+        once() {},
+        focus() {},
+      };
+      windows.push(this);
+    }
+    getMediaSourceId() {
+      return `window:${this._wid}:0`;
+    }
+    setContentProtection(v) {
+      this.contentProtection = v;
+    }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setFullScreenable() {}
+    setIgnoreMouseEvents() {}
+    setBounds() {}
+    setFocusable() {}
+    showInactive() {}
+    show() {}
+    focus() {}
+    hide() {}
+    isDestroyed() {
+      return this._destroyed;
+    }
+    destroy() {
+      this._destroyed = true;
+      this._winEvents.closed?.();
+    }
+    once(k, fn) {
+      this._winEvents[k] = fn;
+    }
+    on(k, fn) {
+      this._winEvents[k] = fn;
+    }
+    loadURL() {}
+  }
+
+  let lastMenuItems = [];
+  const modules = {
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef") },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:net": { createServer() {} },
+    "node:path": path,
+    "node:child_process": { spawn() {} },
+    electron: {
+      app: {
+        setPath() {},
+        dock: { hide() {} },
+        focus() {},
+        hide() {},
+        on(k, fn) {
+          appEvents[k] = fn;
+        },
+        whenReady: () => ({
+          then(fn) {
+            Promise.resolve()
+              .then(fn)
+              .then(() => bootDone());
+            return { catch() {} };
+          },
+        }),
+        quit() {},
+      },
+      BrowserWindow: FakeBrowserWindow,
+      Menu: {
+        buildFromTemplate(items) {
+          lastMenuItems = items;
+          return { popup() {} };
+        },
+      },
+      clipboard: { writeText() {} },
+      ipcMain: {
+        handle(ch, fn) {
+          handlers[ch] = fn;
+        },
+        on(ch, fn) {
+          handlers[ch] = fn;
+        },
+      },
+      screen: {
+        getPrimaryDisplay: () => ({
+          workArea: { x: 0, y: 0, width: 1440, height: 900 },
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        }),
+        getAllDisplays: () => [],
+        on() {},
+      },
+      dialog: { showErrorBox() {} },
+      globalShortcut: { register() {}, unregisterAll() {} },
+      session: {
+        defaultSession: { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} },
+      },
+    },
+    "node:http": {
+      request(opts, cb) {
+        return {
+          on() {},
+          destroy() {},
+          end(body) {
+            if (opts.path === "/api/capture-exclusions") {
+              assert.equal(opts.headers["x-mysky-ui-token"], "tok");
+              postedExclusions.push(JSON.parse(String(body || "{}")));
+            }
+            cb?.({ statusCode: 200, resume() {} });
+          },
+        };
+      },
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      pid: 24680,
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ALLOW_SCREEN_CAPTURE: "1",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-capture-excl-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+  await new Promise((r) => setTimeout(r, 0));
+
+  const hudWin = windows[0];
+  assert.equal(hudWin.contentProtection, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
+    window_ids: [4100],
+    owner_pid: 24680,
+  });
+
+  // Opening Trace and Overlay appends their exact window_ids; Preferences window is NOT excluded.
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  handlers["hud:open-trace"](ev);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(windows[1].contentProtection, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
+    window_ids: [4100, 4101],
+    owner_pid: 24680,
+  });
+
+  handlers["hud:overlay-event"](ev, { type: "pointer.show", x: 0.5, y: 0.5 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(windows[2].contentProtection, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
+    window_ids: [4100, 4101, 4102],
+    owner_pid: 24680,
+  });
+
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
+    window_ids: [4100, 4101, 4102],
+    owner_pid: 24680,
+  });
+
+  // Quitting clears capture exclusions on an attached external daemon.
+  appEvents["before-quit"]?.();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
+    window_ids: [],
+    owner_pid: null,
+  });
+});
+
+test("stop-preview guard blocks drifted standalone stop finals while preserving real steering", () => {
+  // 1. Standalone "停一下。" drifting on trailing silence to "留一下。" -> conflict!
+  let preview = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance);
+  assert.deepEqual(preview, { stopTextLen: 3, sawNonStopContinuation: false });
+  assert.equal(isConflictingStopPreviewFinal(preview, "留一下。", isEmergencyStopUtterance), true);
+  // Idle must NOT start a task; active must NOT steer or auto-resume.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "留一下。",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      stopPreviewConflict: true,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "留一下。",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      stopPreviewConflict: true,
+    }),
+    "ignore",
+  );
+
+  // 2. Active standalone "停下。" x2 -> "请下。" and "请停一下。" -> "请调一下。" -> conflict!
+  let p2 = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance);
+  p2 = updateUtteranceStopPreview(p2, "停下。", isEmergencyStopUtterance);
+  assert.equal(isConflictingStopPreviewFinal(p2, "请下。", isEmergencyStopUtterance), true);
+
+  let p3 = updateUtteranceStopPreview(undefined, "请停一下。", isEmergencyStopUtterance);
+  p3 = updateUtteranceStopPreview(p3, "请调一下。", isEmergencyStopUtterance); // same-len jitter
+  assert.equal(p3?.sawNonStopContinuation, false);
+  assert.equal(isConflictingStopPreviewFinal(p3, "请调一下。", isEmergencyStopUtterance), true);
+  assert.equal(isConflictingStopPreviewFinal(p3, "", isEmergencyStopUtterance), true);
+
+  // 3. Accurate standalone final ("停一下。") is NOT a conflict (routed straight to stop).
+  assert.equal(isConflictingStopPreviewFinal(preview, "停一下。", isEmergencyStopUtterance), false);
+
+  // 4. Real mid-task steering ("停一下。" -> "停一下，别往。" -> full sentence) marks continuation.
+  let pSteer = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance);
+  pSteer = updateUtteranceStopPreview(pSteer, "停一下，别往。", isEmergencyStopUtterance);
+  assert.equal(pSteer?.sawNonStopContinuation, true);
+  assert.equal(
+    isConflictingStopPreviewFinal(
+      pSteer,
+      "停一下，别往下滚了，点击打开第一个视频。",
+      isEmergencyStopUtterance,
+    ),
+    false,
+  );
+  // Even if the opener word in a long final had typos, continuation evidence preserves steering.
+  assert.equal(
+    isConflictingStopPreviewFinal(
+      pSteer,
+      "留一下，别往下滚了，点击打开第一个视频。",
+      isEmergencyStopUtterance,
+    ),
+    false,
+  );
+
+  // 5. Fast steering with zero intermediate partials still passes via stop+clause or length growth.
+  const pFast = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance);
+  assert.equal(isConflictingStopPreviewFinal(pFast, "停下，点左边", isEmergencyStopUtterance), false);
+  assert.equal(
+    isConflictingStopPreviewFinal(preview, "停一下，打开设置", isEmergencyStopUtterance),
+    false,
+  );
+
+  // 6. Voiced-activity gate blocks trailing-silence pinyin drift even when char length expands:
+  //    - just12: "停下。" (512ms voiced) + 256ms silence -> final "平ing夏。" (512ms voiced, 5 chars)
+  //    - stay1:  "停住。" (480ms voiced) + 448ms silence -> partial "平ingzhu。" (480ms) -> final "Tingzhu." (480ms)
+  let pJust12 = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance, {
+    voicedMs: 512,
+  });
+  pJust12 = updateUtteranceStopPreview(pJust12, "停下。", isEmergencyStopUtterance, {
+    voicedMs: 512,
+  });
+  assert.equal(
+    isConflictingStopPreviewFinal(pJust12, "平ing夏。", isEmergencyStopUtterance, {
+      voicedMs: 512,
+    }),
+    true,
+  );
+
+  let pStay1 = updateUtteranceStopPreview(undefined, "停住。", isEmergencyStopUtterance, {
+    voicedMs: 480,
+  });
+  pStay1 = updateUtteranceStopPreview(pStay1, "平ingzhu。", isEmergencyStopUtterance, {
+    voicedMs: 480,
+  });
+  assert.equal(pStay1?.sawNonStopContinuation, false);
+  assert.equal(
+    isConflictingStopPreviewFinal(pStay1, "Tingzhu.", isEmergencyStopUtterance, {
+      voicedMs: 480,
+    }),
+    true,
+  );
+
+  // Real continued speech adds voiced_ms >= 160ms and passes both partial and final gates.
+  let pRealSteer = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance, {
+    voicedMs: 320,
+  });
+  pRealSteer = updateUtteranceStopPreview(pRealSteer, "停一下，别往。", isEmergencyStopUtterance, {
+    voicedMs: 768,
+  });
+  assert.equal(pRealSteer?.sawNonStopContinuation, true);
+  assert.equal(
+    isConflictingStopPreviewFinal(
+      pRealSteer,
+      "停一下，别往下滚了，点击打开第一个视频。",
+      isEmergencyStopUtterance,
+      { voicedMs: 2240 },
+    ),
+    false,
+  );
+  const pFastVoiced = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance, {
+    voicedMs: 320,
+  });
+  assert.equal(
+    isConflictingStopPreviewFinal(pFastVoiced, "停下，点左边", isEmergencyStopUtterance, {
+      voicedMs: 704,
+    }),
+    false,
+  );
+
+  // 7. Verify `useHudVoice.ts` tracks per-utterance stop preview with voicedMs and guards both idle and active.
+  const hookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(hookSrc, /utteranceStopPreviewRef/);
+  assert.match(hookSrc, /updateUtteranceStopPreview\(/);
+  assert.match(hookSrc, /isConflictingStopPreviewFinal\(/);
+  assert.match(hookSrc, /holdOnStopPreviewConflict\(/);
+  assert.match(hookSrc, /voicedMs:\s*payload\.voicedMs/);
+
+  // 8. Verify `main.cjs` strips stale `MYSKY_CAPTURE_EXCLUDE_PID` when screen capture is disabled.
+  const mainSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/main.cjs"),
+    "utf8",
+  );
+  assert.match(mainSrc, /delete childEnv\.MYSKY_CAPTURE_EXCLUDE_PID/);
 });

@@ -86,6 +86,7 @@ export interface AudioTranscriptEvent {
   is_stop?: boolean;
   suppressed?: boolean;
   bytes?: number;
+  voiced_ms?: number;
   reason?: string;
   chunk_index?: number;
   chunk_truncated?: boolean;

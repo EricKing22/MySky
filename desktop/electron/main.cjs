@@ -68,6 +68,9 @@ const shell = {
   clientFocusEpoch: 0,
   anchorRight: 0,
   anchorBottom: 0,
+  captureExclusionsDesiredJson: "",
+  captureExclusionsSentJson: "",
+  captureExclusionsInFlight: false,
   shuttingDown: false,
 };
 
@@ -165,6 +168,105 @@ function postDaemonStop(origin, token) {
   });
 }
 
+function extractNativeWindowId(win) {
+  if (!win || win.isDestroyed() || typeof win.getMediaSourceId !== "function") {
+    return null;
+  }
+  try {
+    const raw = String(win.getMediaSourceId() || "");
+    const match = /^window:(\d+):/.exec(raw);
+    if (!match) return null;
+    const id = Number.parseInt(match[1], 10);
+    return Number.isSafeInteger(id) && id > 0 && id <= 0xffffffff ? id : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function postCaptureExclusions(origin, token, bodyJson) {
+  return new Promise((resolve) => {
+    if (!origin || !token) {
+      resolve(false);
+      return;
+    }
+    const parsed = new URL(`${origin}/api/capture-exclusions`);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: parsed.pathname,
+        method: "POST",
+        timeout: 1500,
+        headers: {
+          [UI_TOKEN_HEADER]: token,
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(bodyJson, "utf8")),
+        },
+      },
+      (res) => {
+        if (typeof res.resume === "function") res.resume();
+        resolve(res.statusCode === 200);
+      },
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      if (typeof req.destroy === "function") req.destroy();
+      resolve(false);
+    });
+    req.end(bodyJson);
+  });
+}
+
+function buildCaptureExclusionsPayload({ clear = false } = {}) {
+  if (clear) {
+    return JSON.stringify({ window_ids: [], owner_pid: null });
+  }
+  const seen = new Set();
+  for (const win of [shell.hud, shell.trace, shell.overlay]) {
+    const wid = extractNativeWindowId(win);
+    if (wid !== null) seen.add(wid);
+  }
+  const ownerPid =
+    Number.isSafeInteger(process.pid) && process.pid > 0 && process.pid <= 0x7fffffff
+      ? process.pid
+      : null;
+  return JSON.stringify({
+    window_ids: Array.from(seen).sort((a, b) => a - b),
+    owner_pid: ownerPid,
+  });
+}
+
+function flushCaptureExclusions() {
+  if (shell.captureExclusionsInFlight) return;
+  const targetJson = shell.captureExclusionsDesiredJson;
+  if (!targetJson || targetJson === shell.captureExclusionsSentJson) return;
+  if (!shell.daemonOrigin || !shell.uiToken) return;
+  shell.captureExclusionsInFlight = true;
+  void postCaptureExclusions(shell.daemonOrigin, shell.uiToken, targetJson)
+    .then((ok) => {
+      if (ok) {
+        shell.captureExclusionsSentJson = targetJson;
+      }
+    })
+    .finally(() => {
+      shell.captureExclusionsInFlight = false;
+      if (
+        shell.captureExclusionsDesiredJson &&
+        shell.captureExclusionsDesiredJson !== targetJson
+      ) {
+        flushCaptureExclusions();
+      }
+    });
+}
+
+function syncCaptureExclusions(opts) {
+  if (!ALLOW_SCREEN_CAPTURE || process.platform !== "darwin") return;
+  if (!shell.daemonOrigin || !shell.uiToken) return;
+  const clear = Boolean((opts && opts.clear) || shell.shuttingDown);
+  shell.captureExclusionsDesiredJson = buildCaptureExclusionsPayload({ clear });
+  flushCaptureExclusions();
+}
+
 async function waitForDaemonReady(origin, token, expectedRuntime, childRef, timeoutMs) {
   let exitInfo = null;
   let spawnErr = null;
@@ -255,6 +357,17 @@ async function bootstrapDaemon() {
     MYSKY_UI_TOKEN: token,
     MYSKY_UI_DIST: RENDERER_DIST,
   };
+  if (
+    ALLOW_SCREEN_CAPTURE &&
+    process.platform === "darwin" &&
+    Number.isSafeInteger(process.pid) &&
+    process.pid > 0 &&
+    process.pid <= 0x7fffffff
+  ) {
+    childEnv.MYSKY_CAPTURE_EXCLUDE_PID = String(process.pid);
+  } else {
+    delete childEnv.MYSKY_CAPTURE_EXCLUDE_PID;
+  }
   const proc = spawn(pyBin, spawnArgs, {
     cwd: PROJECT_ROOT,
     env: childEnv,
@@ -562,6 +675,7 @@ function createHudWindow() {
       if (shell.hudFixedCanvas) {
         applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
       }
+      syncCaptureExclusions();
     }
   });
   win.on("closed", () => {
@@ -569,6 +683,7 @@ function createHudWindow() {
     shell.hudFixedCanvas = false;
     shell.hudIgnoreMouse = false;
     applyTraceClickThrough(false);
+    syncCaptureExclusions();
   });
 
   shell.hud = win;
@@ -580,6 +695,7 @@ function createHudWindow() {
     }
     applyHudIgnoreMouse(true, { force: true });
   }
+  syncCaptureExclusions();
   win.loadURL(`${shell.daemonOrigin}/hud.html`);
 }
 
@@ -744,6 +860,7 @@ function openTraceWindow() {
   lockWindowNavigation(win);
   win.once("ready-to-show", () => {
     showTraceWindow(win);
+    syncCaptureExclusions();
   });
   if (win.webContents && typeof win.webContents.once === "function") {
     win.webContents.once("did-finish-load", () => {
@@ -760,9 +877,11 @@ function openTraceWindow() {
   });
   win.on("closed", () => {
     shell.trace = null;
+    syncCaptureExclusions();
   });
 
   shell.trace = win;
+  syncCaptureExclusions();
   win.loadURL(`${shell.daemonOrigin}/trace.html`);
 }
 
@@ -858,6 +977,7 @@ function ensureOverlayWindow() {
       win.show();
     }
     shell.overlayVisible = true;
+    syncCaptureExclusions();
   });
 
   if (win.webContents && typeof win.webContents.once === "function") {
@@ -881,9 +1001,11 @@ function ensureOverlayWindow() {
       shell.overlayReady = false;
       shell.overlayVisible = false;
       shell.overlayPendingEvents = [];
+      syncCaptureExclusions();
     }
   });
 
+  syncCaptureExclusions();
   win.loadURL(`${shell.daemonOrigin}/overlay.html`);
   return win;
 }
@@ -1409,6 +1531,7 @@ app.on("activate", () => {
 
 app.on("before-quit", () => {
   shell.shuttingDown = true;
+  syncCaptureExclusions({ clear: true });
   if (globalShortcut && typeof globalShortcut.unregisterAll === "function") {
     try {
       globalShortcut.unregisterAll();
@@ -1441,6 +1564,7 @@ app.whenReady()
       app.dock.hide();
     }
     await bootstrapDaemon();
+    syncCaptureExclusions();
     configurePermissions();
     registerIpcEndpoints();
     registerOverlayDisplaySync();

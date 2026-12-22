@@ -1261,3 +1261,182 @@ async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
     assert fg_chrome.window_id == "macos:300:7001"
     assert fg_chrome.bundle_id == "com.google.Chrome"
     assert MySkyController._window_is_protected(guard, fg_chrome) is None
+
+
+def test_macos_cgimage_raw_rgb_mode_decoding_matrix() -> None:
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2002, 8, 32) == "BGRX"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2004, 8, 32) == "BGRX"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2006, 8, 32) == "BGRX"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2001, 8, 32) == "XBGR"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2005, 8, 32) == "XBGR"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x4002, 8, 32) == "XRGB"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x0002, 8, 32) == "XRGB"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x4001, 8, 32) == "RGBX"
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x0005, 8, 32) == "RGBX"
+    # Reject float components, unsupported bit depths, and unknown byte orders.
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2102, 8, 32) is None
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2002, 16, 64) is None
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x2002, 8, 24) is None
+    assert desktop_mod._macos_cgimage_raw_rgb_mode(0x3002, 8, 32) is None
+
+
+def test_macos_capture_excludes_mysky_overlays_via_quartz_and_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("MYSKY_MACOS_CAPTURE_BACKEND", raising=False)
+    monkeypatch.delenv("MYSKY_CAPTURE_EXCLUDE_PID", raising=False)
+    monkeypatch.setattr(desktop_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(desktop_mod.platform, "mac_ver", _make_mac_ver("26.6"))
+    monkeypatch.setattr(desktop_mod, "_screencapture_path", lambda: "/usr/sbin/screencapture")
+
+    seen_wids_calls: list[tuple[Any, list[int], int]] = []
+    display_rect = SimpleNamespace(
+        origin=SimpleNamespace(x=0.0, y=0.0),
+        size=SimpleNamespace(width=4.0, height=2.0),
+    )
+    # 4x2 BGRX image with 4 bytes of row padding (bpr = 20 instead of 16): RGB=(10, 20, 30)
+    row = (bytes([30, 20, 10, 255]) * 4) + b"\x00\x00\x00\x00"
+    raw_buf = bytearray(row * 2)
+    bitmap_info_box = [0x2002]
+    fake_cg_img = object()
+    fake_provider = object()
+
+    window_list: list[dict[str, Any]] = [
+        {
+            "kCGWindowNumber": 1001,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowLayer": 1001,
+        },  # HUD (pid+layer)
+        {"kCGWindowNumber": 1002, "kCGWindowOwnerPID": 777, "kCGWindowLayer": 1000},  # Overlay
+        {
+            "kCGWindowNumber": 1003,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowLayer": 0,
+        },  # Unpinned Trace (wid)
+        {
+            "kCGWindowNumber": 1004,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowLayer": 0,
+        },  # Settings (keep!)
+        {
+            "kCGWindowNumber": 2001,
+            "kCGWindowOwnerPID": 888,
+            "kCGWindowLayer": 1000,
+        },  # Other app (keep!)
+        {"kCGWindowNumber": 3001, "kCGWindowOwnerPID": 500, "kCGWindowLayer": 0},  # Chrome (keep!)
+        {
+            "kCGWindowNumber": 4001,
+            "kCGWindowOwnerPID": 100,
+            "kCGWindowLayer": -2147483626,
+        },  # Desktop
+    ]
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGWindowImageDefault=0,
+        CGGetActiveDisplayList=lambda _n, _d, _c: (0, [42], 1),
+        CGMainDisplayID=lambda: 42,
+        CGDisplayBounds=lambda did: display_rect if did == 42 else None,
+        CGWindowListCopyWindowInfo=lambda opt, wid: list(window_list),
+        CGWindowListCreateImageFromArray=lambda rect, wids, opt: (
+            seen_wids_calls.append((rect, list(wids), opt)) or fake_cg_img
+        ),
+        CGImageGetWidth=lambda _im: 4,
+        CGImageGetHeight=lambda _im: 2,
+        CGImageGetBitsPerComponent=lambda _im: 8,
+        CGImageGetBitsPerPixel=lambda _im: 32,
+        CGImageGetBytesPerRow=lambda _im: 20,
+        CGImageGetBitmapInfo=lambda _im: bitmap_info_box[0],
+        CGImageGetDataProvider=lambda _im: fake_provider,
+        CGDataProviderCopyData=lambda _p: raw_buf,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
+
+    sc_calls = 0
+
+    def _fake_sc(_self: Any) -> Image.Image:
+        nonlocal sc_calls
+        sc_calls += 1
+        return Image.new("RGB", (8, 8), (1, 2, 3))
+
+    monkeypatch.setattr(LocalDesktopRuntime, "_grab_macos_screencapture", _fake_sc)
+
+    exclusions: tuple[frozenset[int], frozenset[int]] = (frozenset({1003}), frozenset({777}))
+    rt = LocalDesktopRuntime(capture_exclusions_provider=lambda: exclusions)
+    img = rt.capture_image()
+
+    assert sc_calls == 0
+    assert len(seen_wids_calls) == 1
+    rect_arg, kept_wids, opt_arg = seen_wids_calls[0]
+    assert rect_arg is display_rect
+    assert opt_arg == 0
+    # Excluded: 1001 (pid+layer>=1000), 1002 (pid+layer>=1000), 1003 (explicit wid).
+    # Preserved: 1004 (same pid layer 0 Settings), 2001 (other app), 3001 (Chrome), 4001 (Wallpaper).
+    assert kept_wids == [1004, 2001, 3001, 4001]
+    assert img.mode == "RGB"
+    assert img.size == (4, 2)
+    assert img.getpixel((0, 0)) == (10, 20, 30)
+    # Mutating raw_buf after capture must NOT affect returned PIL.Image (owned copy).
+    raw_buf[:] = b"\x00" * len(raw_buf)
+    assert img.getpixel((3, 1)) == (10, 20, 30)
+
+    # RGBX layout (32Big + AlphaLast) must also return 3-channel "RGB", never 4-channel "RGBX".
+    rgbx_row = (bytes([10, 20, 30, 255]) * 4) + b"\x00\x00\x00\x00"
+    raw_buf[:] = rgbx_row * 2
+    bitmap_info_box[0] = 0x4001
+    img_rgbx = rt.capture_image()
+    assert img_rgbx.mode == "RGB"
+    assert img_rgbx.getpixel((0, 0)) == (10, 20, 30)
+    bitmap_info_box[0] = 0x2002
+
+    # When no matching overlay window is currently on screen, fall back quietly (no warning).
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=desktop_mod.__name__):
+        exclusions = (frozenset({9999}), frozenset({9999}))
+        fb_img = rt.capture_image()
+    assert sc_calls == 1
+    assert fb_img.size == (8, 8)
+    assert rt._macos_quartz_exclude_fallback_reason is None
+    assert caplog.records == []
+
+    # When exclusions are empty, Quartz is bypassed completely.
+    exclusions = (frozenset(), frozenset())
+    rt.capture_image()
+    assert sc_calls == 2
+    assert len(seen_wids_calls) == 2
+
+    # Explicit backend override `screencapture` bypasses Quartz exclusions.
+    exclusions = (frozenset({1003}), frozenset({777}))
+    monkeypatch.setenv("MYSKY_MACOS_CAPTURE_BACKEND", "screencapture")
+    rt.capture_image()
+    assert sc_calls == 3
+    assert len(seen_wids_calls) == 2
+    monkeypatch.delenv("MYSKY_MACOS_CAPTURE_BACKEND", raising=False)
+
+    # Slow Quartz capture (>2s) logs a one-time warning and latches `_macos_quartz_exclude_disabled`.
+    ticks = iter([100.0, 102.5])
+    monkeypatch.setattr(desktop_mod.time, "monotonic", lambda: next(ticks))
+    raw_buf[:] = row * 2
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=desktop_mod.__name__):
+        img_slow = rt.capture_image()
+    assert img_slow.size == (4, 2)
+    assert rt._macos_quartz_exclude_disabled is True
+    assert rt._macos_quartz_exclude_fallback_reason == "slow_capture"
+    assert len(caplog.records) == 1
+    assert "falling back to standard capture" in caplog.records[0].message
+    rt.capture_image()
+    assert sc_calls == 4
+
+
+def test_macos_capture_env_exclude_pid_prunes_dead_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYSKY_CAPTURE_EXCLUDE_PID", str(os.getpid()))
+    rt = LocalDesktopRuntime()
+    assert rt._active_macos_capture_exclusions() == (frozenset(), frozenset({os.getpid()}))
+
+    monkeypatch.setattr(desktop_mod, "_pid_is_alive", lambda _pid: False)
+    assert rt._active_macos_capture_exclusions() == (frozenset(), frozenset())
+    assert rt._env_exclude_pid is None

@@ -447,6 +447,7 @@ class AudioEvent:
     truncated: bool = False
     utterance_id: int = 0
     damaged: bool = False
+    voiced_ms: int = 0
 
 
 @dataclass
@@ -474,6 +475,7 @@ class AudioGatePipeline:
         self._utterance_id: int = 0
         self._chunk_index: int = 0
         self._bytes_since_partial: int = 0
+        self._utterance_voiced_frames: int = 0
         self._tail_damaged: bool = False
         self._post_reset_silence: int = 0
         self._utterance_damaged: bool = False
@@ -495,6 +497,7 @@ class AudioGatePipeline:
         self._in_speech = False
         self._chunk_index = 0
         self._bytes_since_partial = 0
+        self._utterance_voiced_frames = 0
         self._utterance_damaged = False
         self._tail_damaged = (
             bool(self._tail_damaged or force_damaged or was_speaking)
@@ -551,6 +554,16 @@ class AudioGatePipeline:
             events.extend(self._process_frame(chunk))
         return events
 
+    def _current_voiced_ms(self) -> int:
+        if self._utterance_voiced_frames <= 0 or self.settings.sample_rate <= 0:
+            return 0
+        return round(
+            self._utterance_voiced_frames
+            * self.settings.frame_samples
+            * 1000
+            / self.settings.sample_rate
+        )
+
     def _utterance_end_event(
         self,
         pcm16: bytes,
@@ -574,6 +587,7 @@ class AudioGatePipeline:
             truncated=truncated,
             utterance_id=self._utterance_id,
             damaged=self._utterance_damaged,
+            voiced_ms=self._current_voiced_ms(),
         )
 
     def _partial_interval_bytes(self) -> int:
@@ -648,6 +662,7 @@ class AudioGatePipeline:
                     truncated=False,
                     utterance_id=self._utterance_id,
                     damaged=self._utterance_damaged,
+                    voiced_ms=self._current_voiced_ms(),
                 )
             )
         return events
@@ -680,6 +695,7 @@ class AudioGatePipeline:
         self._silence_streak = 0
         self._chunk_index = 0
         self._bytes_since_partial = 0
+        self._utterance_voiced_frames = 0
         self._utterance_damaged = False
         self._tail_damaged = False
         self._post_reset_silence = 0
@@ -703,6 +719,7 @@ class AudioGatePipeline:
         self._onset_frames.clear()
         self._raw_buffer.clear()
         if not payload and chunk_idx == 0:
+            self._utterance_voiced_frames = 0
             self._utterance_damaged = False
             return []
         ev = self._utterance_end_event(
@@ -714,6 +731,7 @@ class AudioGatePipeline:
             chunk_index=chunk_idx,
             truncated=False,
         )
+        self._utterance_voiced_frames = 0
         self._utterance_damaged = False
         return [ev]
 
@@ -766,6 +784,7 @@ class AudioGatePipeline:
                     self._utterance_id += 1
                     self._chunk_index = 0
                     self._bytes_since_partial = 0
+                    self._utterance_voiced_frames = len(self._onset_frames)
                     self._utterance_damaged = self._tail_damaged
                     self._tail_damaged = False
                     events.append(
@@ -777,6 +796,7 @@ class AudioGatePipeline:
                             frame_index=self._frame_index,
                             utterance_id=self._utterance_id,
                             damaged=self._utterance_damaged,
+                            voiced_ms=self._current_voiced_ms(),
                         )
                     )
                     preroll = b"".join(self._pre_roll) + b"".join(self._onset_frames)
@@ -788,6 +808,7 @@ class AudioGatePipeline:
                         )
                     )
             else:
+                self._utterance_voiced_frames += 1
                 events.extend(
                     self._append_bounded_pcm(
                         hpf_pcm, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio

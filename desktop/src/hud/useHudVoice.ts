@@ -22,17 +22,20 @@ import {
   decideVoiceSettingsChangeAction,
   deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
+  isConflictingStopPreviewFinal,
   MAX_TRACKED_UTTERANCE_IDS,
   mergeUtteranceChunk,
   quantizeAudioLevel,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
+  updateUtteranceStopPreview,
   UTTERANCE_CHUNK_TTL_MS,
   VOICE_SPEECH_HOLD_MS,
   VOICE_SPEECH_RMS_THRESHOLD,
   type BargeInHoldReason,
   type PendingUtterance,
+  type UtteranceStopPreview,
 } from "./hudHelpers";
 
 export interface UseHudVoiceOptions {
@@ -117,6 +120,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const settledUtteranceIdsRef = useRef<Set<string>>(new Set());
   const openUtteranceIdsRef = useRef<Set<string>>(new Set());
   const utteranceOriginRunIdRef = useRef<Map<string, number>>(new Map());
+  const utteranceStopPreviewRef = useRef<Map<string, UtteranceStopPreview>>(new Map());
   const unnamedSpeechOriginRunIdRef = useRef<number | null>(null);
   const deferredVoiceTextRef = useRef<string>("");
   const activeSpeechUtteranceIdRef = useRef<string | null>(null);
@@ -184,6 +188,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     settledUtteranceIdsRef.current.clear();
     openUtteranceIdsRef.current.clear();
     utteranceOriginRunIdRef.current.clear();
+    utteranceStopPreviewRef.current.clear();
     unnamedSpeechOriginRunIdRef.current = null;
     activeSpeechUtteranceIdRef.current = null;
     poisonedUnidentifiedRef.current = false;
@@ -453,8 +458,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       setLivePartial("");
       if (stopOpts.utteranceId) {
         openUtteranceIdsRef.current.delete(stopOpts.utteranceId);
+        utteranceStopPreviewRef.current.delete(stopOpts.utteranceId);
         markUtteranceSettled(stopOpts.utteranceId);
       } else if (stopOpts.fromPartial || stopOpts.chunkTruncated) {
+        utteranceStopPreviewRef.current.delete("__unnamed__");
         poisonedUnidentifiedRef.current = true;
       }
       if (!stopOpts.fromPartial) {
@@ -578,7 +585,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         ? utteranceOriginRunIdRef.current.get(payload.utteranceId)
         : (unnamedSpeechOriginRunIdRef.current ?? undefined);
       const originRunId = payload.originRunId ?? trackedOriginRunId;
+      const stopPreviewKey = payload.utteranceId ?? "__unnamed__";
+      const stopPreview = utteranceStopPreviewRef.current.get(stopPreviewKey);
       if (!payload.chunkTruncated) {
+        utteranceStopPreviewRef.current.delete(stopPreviewKey);
         if (payload.utteranceId) {
           openUtteranceIdsRef.current.delete(payload.utteranceId);
           utteranceOriginRunIdRef.current.delete(payload.utteranceId);
@@ -702,6 +712,34 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         return;
       }
 
+      const holdOnStopPreviewConflict = (): void => {
+        if (
+          !payload.utteranceId ||
+          pendingUtteranceRef.current?.key === (payload.utteranceId ?? "__default__")
+        ) {
+          clearPendingUtterance();
+        }
+        clearDeferredVoiceAction();
+        setLivePartial("");
+        markUtteranceSettled(payload.utteranceId);
+        const statusNowActive = Boolean(statusRef.current?.active);
+        if (statusNowActive) {
+          if (!bargeInActiveRef.current && clientRef.current?.bargeIn()) {
+            const runId =
+              typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
+            bargeInActiveRef.current = true;
+            bargeInRunIdRef.current = runId;
+            setBargeInActive(true);
+          }
+          preserveBargeInHoldOnError();
+          showToast("识别到疑似停止词，任务已保持暂停，请确认停止或重说指令", 3400, {
+            tone: "warn",
+          });
+        } else {
+          showToast("识别到疑似停止词，已忽略本次启动，请重说", 2800, { tone: "warn" });
+        }
+      };
+
       // Gateway-suppressed noise/echo finals must never trigger steer/start or ack_applied;
       // route directly through `decideVoiceFinalRoute` so active barge-in resumes cleanly.
       // Never settle or resume on a mid-utterance `chunkTruncated` chunk: flow through
@@ -719,6 +757,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
               pendingUtteranceRef.current.parts.length > 0,
           );
         if (!hasBufferedSameUtterance) {
+          if (stopPreview && !stopPreview.sawNonStopContinuation) {
+            holdOnStopPreviewConflict();
+            return;
+          }
           if (!payload.utteranceId || pendingUtteranceRef.current?.key === uttKey) {
             clearPendingUtterance();
           }
@@ -840,6 +882,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (payload.chunkTruncated) {
         const timer = window.setTimeout(() => {
           pendingUtteranceRef.current = null;
+          utteranceStopPreviewRef.current.delete(stopPreviewKey);
           clearDeferredVoiceAction();
           markUtteranceSettled(payload.utteranceId);
           if (payload.utteranceId) {
@@ -886,21 +929,41 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       }
 
       const finalText = merged.joined;
+      const isMultiChunk = merged.parts.length > 1 || (payload.chunkIndex ?? 0) > 0;
+      const finalIsStop = Boolean(finalText && isEmergencyStopUtterance(finalText));
+      const finalIsNoise = isIdleVoiceNoise(finalText);
+      const stopPreviewConflict = Boolean(
+        !finalIsStop &&
+          !payload.appliedSteer &&
+          stopPreview &&
+          !stopPreview.sawNonStopContinuation &&
+          !isMultiChunk &&
+          (finalIsNoise ||
+            isConflictingStopPreviewFinal(stopPreview, finalText, isEmergencyStopUtterance, {
+              multiChunk: isMultiChunk,
+              voicedMs: payload.voicedMs,
+            })),
+      );
+      if (stopPreviewConflict) {
+        holdOnStopPreviewConflict();
+        return;
+      }
       const route = decideVoiceFinalRoute({
         text: finalText,
         statusActive: Boolean(statusRef.current?.active),
         bargeInActive: bargeInActiveRef.current,
         voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-        isStop: Boolean(finalText && isEmergencyStopUtterance(finalText)),
+        isStop: finalIsStop,
         suppressed: Boolean(payload.suppressed && !finalText),
         appliedSteer: payload.appliedSteer,
-        isNoise: isIdleVoiceNoise(finalText),
+        isNoise: finalIsNoise,
         holdReason: bargeInHoldReasonRef.current,
         hasNewerActiveSpeech,
         bargeInRunId: bargeInRunIdRef.current,
         currentRunId: statusRef.current?.run_id,
         originRunId,
         staleAfterStop: payload.staleAfterStop,
+        stopPreviewConflict,
       });
 
       if (route === "stop") {
@@ -946,6 +1009,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       clearDeferredVoiceAction,
       clearPendingUtterance,
       clearToast,
+      clientRef,
       dispatchResolvedVoiceText,
       markUtteranceSettled,
       onVoiceError,
@@ -1217,6 +1281,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           openUtteranceIdsRef.current.delete(`native:${id}`);
           utteranceOriginRunIdRef.current.delete(id);
           utteranceOriginRunIdRef.current.delete(`native:${id}`);
+          utteranceStopPreviewRef.current.delete(id);
+          utteranceStopPreviewRef.current.delete(`native:${id}`);
           if (
             activeSpeechUtteranceIdRef.current === id ||
             activeSpeechUtteranceIdRef.current === `native:${id}`
@@ -1239,10 +1305,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (activeUid) {
           openUtteranceIdsRef.current.delete(activeUid);
           utteranceOriginRunIdRef.current.delete(activeUid);
+          utteranceStopPreviewRef.current.delete(activeUid);
           markUtteranceSettled(activeUid);
           activeSpeechUtteranceIdRef.current = null;
           droppedAudioInFlightRef.current = false;
         } else {
+          utteranceStopPreviewRef.current.delete("__unnamed__");
           droppedAudioInFlightRef.current = true;
         }
         clearPendingUtterance();
@@ -1258,7 +1326,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         unnamedSpeechOriginRunIdRef.current = null;
         activeSpeechUtteranceIdRef.current = null;
       },
-      onPartial: (text, utteranceId, audioIncomplete) => {
+      onPartial: (text, utteranceId, audioIncomplete, voicedMs) => {
         if (signal.aborted) return;
         stopSpeech();
         // Always detect explicit emergency-stop previews FIRST (even while idle or if status lags)
@@ -1270,6 +1338,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (audioIncomplete) {
           if (utteranceId) {
             openUtteranceIdsRef.current.delete(utteranceId);
+            utteranceStopPreviewRef.current.delete(utteranceId);
+          } else {
+            utteranceStopPreviewRef.current.delete("__unnamed__");
           }
           markUtteranceSettled(utteranceId);
           if (utteranceId && activeSpeechUtteranceIdRef.current === utteranceId) {
@@ -1282,6 +1353,21 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           droppedAudioInFlightRef.current
         ) {
           return;
+        }
+        const previewKey = utteranceId ?? "__unnamed__";
+        const nextPreview = updateUtteranceStopPreview(
+          utteranceStopPreviewRef.current.get(previewKey),
+          text,
+          isEmergencyStopUtterance,
+          { voicedMs },
+        );
+        if (nextPreview) {
+          utteranceStopPreviewRef.current.set(previewKey, nextPreview);
+          while (utteranceStopPreviewRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
+            const oldestKey = utteranceStopPreviewRef.current.keys().next().value;
+            if (oldestKey === undefined) break;
+            utteranceStopPreviewRef.current.delete(oldestKey);
+          }
         }
         if (utteranceId) {
           openUtteranceIdsRef.current.add(utteranceId);

@@ -19,6 +19,100 @@ export interface PendingUtterance {
   timer: number | null;
 }
 
+export const MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS = 160;
+
+export interface UtteranceStopPreview {
+  stopTextLen: number;
+  stopVoicedMs?: number;
+  sawNonStopContinuation: boolean;
+}
+
+const STOP_PREVIEW_PUNCT_RE = /[，,。.！!？?、；;：:\s"'“”‘’()（）[\]【】]+/g;
+const STOP_PREVIEW_CLAUSE_SPLIT_RE = /[，,。.！!？?、；;\s]+/;
+
+function normalizeStopPreviewText(raw: string): string {
+  return (raw || "").trim().replace(STOP_PREVIEW_PUNCT_RE, "");
+}
+
+function normalizeVoicedMs(raw: number | undefined): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+}
+
+/**
+ * Track whether an utterance previously produced a standalone stop-phrase partial
+ * (such as "停一下" / "停下" / "停住") and whether a later partial showed genuine
+ * continued speech rather than trailing-silence ASR/pinyin drift.
+ */
+export function updateUtteranceStopPreview(
+  prev: UtteranceStopPreview | undefined,
+  partialText: string,
+  isStopFn: (raw: string) => boolean,
+  opts?: { voicedMs?: number },
+): UtteranceStopPreview | undefined {
+  const cleaned = normalizeStopPreviewText(partialText);
+  if (!cleaned) return prev;
+  const voicedMs = normalizeVoicedMs(opts?.voicedMs);
+  if (isStopFn(partialText)) {
+    const nextVoicedMs =
+      voicedMs !== undefined
+        ? Math.max(prev?.stopVoicedMs ?? 0, voicedMs)
+        : prev?.stopVoicedMs;
+    return {
+      stopTextLen: Math.max(prev?.stopTextLen ?? 0, cleaned.length),
+      ...(nextVoicedMs !== undefined ? { stopVoicedMs: nextVoicedMs } : {}),
+      sawNonStopContinuation: prev?.sawNonStopContinuation ?? false,
+    };
+  }
+  if (!prev) return undefined;
+  const hasVoicedEvidence =
+    prev.stopVoicedMs !== undefined && voicedMs !== undefined
+      ? voicedMs - prev.stopVoicedMs >= MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS
+      : true;
+  if (hasVoicedEvidence && cleaned.length >= prev.stopTextLen + 2) {
+    return { ...prev, sawNonStopContinuation: true };
+  }
+  return prev;
+}
+
+/**
+ * Detect when a final transcript conflicts with an earlier stop-phrase partial for
+ * the same utterance (e.g. standalone "停一下" / "停下" / "停住" drifting to "留一下" /
+ * "平ing夏" / "Tingzhu" during trailing silence) without genuine subsequent speech.
+ */
+export function isConflictingStopPreviewFinal(
+  preview: UtteranceStopPreview | undefined,
+  finalText: string,
+  isStopFn: (raw: string) => boolean,
+  opts?: { multiChunk?: boolean; voicedMs?: number },
+): boolean {
+  if (!preview || opts?.multiChunk) return false;
+  if (preview.sawNonStopContinuation) return false;
+  const trimmed = (finalText || "").trim();
+  if (!trimmed) return true;
+  if (isStopFn(trimmed)) return false;
+
+  const voicedMs = normalizeVoicedMs(opts?.voicedMs);
+  if (preview.stopVoicedMs !== undefined && voicedMs !== undefined) {
+    if (voicedMs - preview.stopVoicedMs < MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS) {
+      return true;
+    }
+  }
+
+  const clauses = trimmed
+    .split(STOP_PREVIEW_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (clauses.length >= 2 && isStopFn(clauses[0])) {
+    const remainder = normalizeStopPreviewText(clauses.slice(1).join(""));
+    if (remainder.length >= 2 && !isStopFn(remainder)) {
+      return false;
+    }
+  }
+
+  const cleanedFinal = normalizeStopPreviewText(trimmed);
+  return cleanedFinal.length < preview.stopTextLen + 3;
+}
+
 export type HudKeyAction =
   | "confirm_approve"
   | "confirm_reject"
@@ -173,11 +267,12 @@ export function decideVoiceFinalRoute(params: {
   currentRunId?: number | null;
   originRunId?: number | null;
   staleAfterStop?: boolean;
+  stopPreviewConflict?: boolean;
 }): VoiceFinalRoute {
   if (params.isStop) {
     return "stop";
   }
-  if (params.audioError) {
+  if (params.audioError || params.stopPreviewConflict) {
     return "ignore";
   }
   const staleFromEndedRun =
