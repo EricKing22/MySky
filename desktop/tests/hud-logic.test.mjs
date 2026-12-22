@@ -882,12 +882,19 @@ test("MySkyHudClient sends exact duplex steer/barge_in/resume wire payloads", ()
 
     client.connect();
     assert.equal(client.bargeIn(), true);
+    assert.equal(client.holdBargeIn(7, "speech"), true);
+    assert.equal(client.holdBargeIn(7, "error"), true);
+    assert.equal(client.holdBargeIn(null, "error"), false);
+    assert.equal(client.holdBargeIn(undefined, "draft"), false);
+    assert.equal(client.holdBargeIn(1.5, "error"), false);
     assert.equal(client.steerGoal("  点下面那个按钮  "), true);
     assert.equal(client.steerGoal("   "), false);
     assert.equal(client.resumeAfterBargeIn(), true);
 
     assert.deepEqual(sent, [
       { type: "task.barge_in" },
+      { type: "task.barge_in_hold", reason: "speech", run_id: 7 },
+      { type: "task.barge_in_hold", reason: "error", run_id: 7 },
       { type: "task.steer", text: "点下面那个按钮" },
       { type: "task.resume" },
     ]);
@@ -3610,4 +3617,300 @@ test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-p
   assert.equal(settingsWin.opts.type, undefined);
   settingsWin._winEvents["ready-to-show"]?.();
   assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["app.focus", { steal: true }]]);
+});
+
+test("superseding voice final defers until newer utterance resolves, flush_ack drains multi-utterance cleanly, and errors tag source", async () => {
+  // 1. Valid non-stop utterance with newer speech already started routes to `defer`,
+  //    while `isStop: true` ALWAYS routes to `stop` immediately.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "打开设置",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      hasNewerActiveSpeech: true,
+    }),
+    "defer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点左边",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      hasNewerActiveSpeech: true,
+    }),
+    "defer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "改点左边",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      hasNewerActiveSpeech: true,
+    }),
+    "defer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停下",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      hasNewerActiveSpeech: true,
+    }),
+    "stop",
+  );
+
+  // 2. AudioStreamHandle multi-utterance drain with flush_ack, legacy openUtteranceIds drain,
+  //    drain timeout metadata, and transcript.error / audio.error source tagging.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeAudioSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeAudioSocket.OPEN;
+      this.sent = [];
+      this.closed = false;
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = FakeAudioSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeAudioSocket;
+  globalThis.window = { setTimeout, clearTimeout };
+
+  try {
+    // Case A: flush_ack: true waits for audio.flushed across 2 utterances and closes immediately on ack.
+    const finalsA = [];
+    let flushedInfoA = null;
+    let closeCountA = 0;
+    const hAck = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        finalsA.push(payload.text);
+      },
+      onFlushed(info) {
+        flushedInfoA = info;
+      },
+      onUnavailable() {},
+      onClose() {
+        closeCountA += 1;
+      },
+    });
+    const sockA = lastSocket;
+    sockA.onmessage?.({
+      data: JSON.stringify({ type: "audio.ready", asr_mode: "local", flush_ack: true }),
+    });
+    sockA.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 1 }) });
+    sockA.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 2 }) });
+    assert.equal(hAck.close({ graceful: true, drainTimeoutMs: 120 }), true);
+    assert.deepEqual(JSON.parse(sockA.sent[sockA.sent.length - 1]), { type: "flush", ack: true });
+    sockA.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "打开设置", utterance_id: 1 }),
+    });
+    assert.equal(sockA.closed, false);
+    assert.equal(hAck.hasPendingDrain(), true);
+    sockA.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "停下", is_stop: true, utterance_id: 2 }),
+    });
+    assert.equal(sockA.closed, false);
+    sockA.onmessage?.({ data: JSON.stringify({ type: "audio.flushed" }) });
+    assert.equal(sockA.closed, true);
+    assert.deepEqual(finalsA, ["打开设置", "停下"]);
+    assert.deepEqual(flushedInfoA, { hadUnfinalizedSpeech: false });
+    assert.equal(closeCountA, 0);
+
+    // Case B: legacy socket without flush_ack stays open after Utterance 1 until Utterance 2 finalizes.
+    const finalsB = [];
+    const hLegacy = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        finalsB.push(payload.text);
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    const sockB = lastSocket;
+    sockB.onmessage?.({ data: JSON.stringify({ type: "audio.ready" }) });
+    sockB.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: "u1" }) });
+    sockB.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: "u2" }) });
+    assert.equal(hLegacy.close({ graceful: true, drainTimeoutMs: 120 }), true);
+    sockB.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "第一句", utterance_id: "u1" }),
+    });
+    assert.equal(sockB.closed, false);
+    assert.equal(hLegacy.hasPendingDrain(), true);
+    sockB.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "第二句", utterance_id: "u2" }),
+    });
+    assert.equal(sockB.closed, true);
+    assert.deepEqual(finalsB, ["第一句", "第二句"]);
+
+    // Case C: drain timeout with unfinalized speech reports `{ timedOut: true, hadUnfinalizedSpeech: true }`.
+    let closeInfoC = null;
+    const hTimeout = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose(info) {
+        closeInfoC = info;
+      },
+    });
+    const sockC = lastSocket;
+    sockC.onmessage?.({
+      data: JSON.stringify({ type: "audio.ready", asr_mode: "local", flush_ack: true }),
+    });
+    sockC.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 9 }) });
+    assert.equal(hTimeout.close({ graceful: true, drainTimeoutMs: 20 }), true);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(closeInfoC, { timedOut: true, hadUnfinalizedSpeech: true });
+
+    // Case D: transcript.error and audio.error pass explicit source to onUnavailable and close drain.
+    const errorsD = [];
+    const hErr = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable(detail, source) {
+        errorsD.push({ detail, source });
+      },
+      onClose() {},
+    });
+    const sockD = lastSocket;
+    sockD.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 11 }) });
+    assert.equal(hErr.close({ graceful: true, drainTimeoutMs: 120 }), true);
+    sockD.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.error",
+        detail: "ASR backend failed (RuntimeError)",
+        utterance_id: 11,
+      }),
+    });
+    assert.equal(sockD.closed, true);
+    assert.deepEqual(errorsD, [
+      { detail: "ASR backend failed (RuntimeError)", source: "transcript.error" },
+    ]);
+
+    // Case E: unexpected ws.onclose (non-timeout) while utterance is open reports hadUnfinalizedSpeech: true.
+    let closeInfoE = null;
+    const hCloseE = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose(info) {
+        closeInfoE = info;
+      },
+    });
+    const sockE = lastSocket;
+    sockE.onmessage?.({ data: JSON.stringify({ type: "barge_in", utterance_id: 21 }) });
+    assert.equal(hCloseE.hasUnfinalizedSpeech(), true);
+    sockE.onclose?.();
+    assert.deepEqual(closeInfoE, { timedOut: false, hadUnfinalizedSpeech: true });
+    assert.equal(hCloseE.hasUnfinalizedSpeech(), false);
+
+    // Case F: whenDrained() stays pending until callbacks finish settling across flush_ack,
+    // legacy final, drain timeout, and explicit closeImmediate().
+    const orderF = [];
+    const hDrainF = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal(payload) {
+        orderF.push(`final:${payload.text}`);
+      },
+      onFlushed() {
+        orderF.push("flushed");
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    const sockF = lastSocket;
+    sockF.onmessage?.({
+      data: JSON.stringify({ type: "audio.ready", asr_mode: "local", flush_ack: true }),
+    });
+    sockF.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 31 }) });
+    assert.equal(hDrainF.close({ graceful: true, drainTimeoutMs: 120 }), true);
+    let drainSettledF = false;
+    const drainDoneF = hDrainF.whenDrained().then(() => {
+      drainSettledF = true;
+      orderF.push("drained");
+    });
+    await Promise.resolve();
+    assert.equal(drainSettledF, false);
+    sockF.onmessage?.({
+      data: JSON.stringify({ type: "transcript.final", text: "不要点击", utterance_id: 31 }),
+    });
+    await Promise.resolve();
+    assert.equal(drainSettledF, false);
+    sockF.onmessage?.({ data: JSON.stringify({ type: "audio.flushed" }) });
+    await drainDoneF;
+    assert.equal(drainSettledF, true);
+    assert.deepEqual(orderF, ["final:不要点击", "flushed", "drained"]);
+
+    // Case G: drain timeout invokes onClose BEFORE resolving whenDrained().
+    const orderG = [];
+    const hDrainG = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose(info) {
+        orderG.push(`close:${info?.timedOut}:${info?.hadUnfinalizedSpeech}`);
+      },
+    });
+    const sockG = lastSocket;
+    sockG.onmessage?.({
+      data: JSON.stringify({ type: "audio.ready", asr_mode: "local", flush_ack: true }),
+    });
+    sockG.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: 32 }) });
+    assert.equal(hDrainG.close({ graceful: true, drainTimeoutMs: 20 }), true);
+    const drainDoneG = hDrainG.whenDrained().then(() => {
+      orderG.push("drained");
+    });
+    await drainDoneG;
+    assert.deepEqual(orderG, ["close:true:true", "drained"]);
+
+    // Case H: explicit closeImmediate() resolves whenDrained() without hanging.
+    const hDrainH = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose() {},
+    });
+    const sockH = lastSocket;
+    sockH.onmessage?.({ data: JSON.stringify({ type: "audio.ready", flush_ack: true }) });
+    assert.equal(hDrainH.close({ graceful: true, drainTimeoutMs: 500 }), true);
+    const drainDoneH = hDrainH.whenDrained();
+    hDrainH.closeImmediate();
+    await drainDoneH;
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
 });

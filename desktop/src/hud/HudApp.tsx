@@ -493,6 +493,15 @@ export function HudApp() {
     [clearPendingConfirmTimer, clearPendingStart, stopSpeech],
   );
 
+  const handleUserUtterance = useCallback(
+    (text: string) => pushDialogue("user", text),
+    [pushDialogue],
+  );
+  const handleVoiceError = useCallback(
+    (text: string) => pushDialogue("assistant", text, { tone: "error" }),
+    [pushDialogue],
+  );
+
   const statusActive = Boolean(status?.active);
   const statusBargeIn = Boolean(status?.barge_in);
   const statusRunId = status?.run_id;
@@ -519,7 +528,8 @@ export function HudApp() {
     setInput,
     setDispatchError,
     setNotice,
-    onUserUtterance: (text) => pushDialogue("user", text),
+    onUserUtterance: handleUserUtterance,
+    onVoiceError: handleVoiceError,
   });
 
   const {

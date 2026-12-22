@@ -524,7 +524,7 @@ function SettingsEditor({
                 <span className="pref-copy">
                   <span className="pref-title">语音识别方式</span>
                   <span className="pref-desc">
-                    本机模式约 30–50ms 实时出字、不占远端显卡；远端网关适合中英混说高精度场景
+                    本机模式单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡；远端网关适合中英混说高精度场景
                   </span>
                 </span>
                 <select

@@ -2433,3 +2433,660 @@ async def test_ui_local_voice_channel_streams_without_upstream_gateway(
             err = ws.receive_json()
             assert err["type"] == "audio.error"
             assert err.get("detail")
+
+
+@pytest.mark.asyncio
+async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_redaction(
+    tmp_path: pathlib.Path,
+) -> None:
+    created: list[Any] = []
+
+    class _FakeLocalBackend:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.ready = False
+            self.closed = False
+            created.append(self)
+
+        async def ensure_ready(self) -> None:
+            self.ready = True
+
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            return "ok" if pcm16 else ""
+
+        async def close(self) -> None:
+            self.closed = True
+
+    app = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_prewarm",
+        ui_token="tok-prewarm",
+    )
+    with (
+        patch("mysky.ui_server.SenseVoiceLocalASRBackend", _FakeLocalBackend),
+        TestClient(app) as client,
+    ):
+        assert created == []
+        rev = app.state.mysky_ui_store.get().revision
+        resp = client.put(
+            "/api/settings",
+            headers=_auth_headers(app),
+            json={"expected_revision": rev, "voice_channel": "local"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["voice_channel"] == "local"
+        # Wait briefly for background prewarm task to finish on the portal loop.
+        for _ in range(50):
+            if created and created[0].ready:
+                break
+            await asyncio.sleep(0.01)
+        assert len(created) == 1
+        assert created[0].ready is True
+    # Lifespan exit closes hub and tears down cached local ASR backend cleanly.
+    assert created[0].closed is True
+    assert app.state.mysky_ui_hub._local_asr is None
+
+    # In-flight prewarm cancelled during hub.close() must still close backend without leaking.
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    inflight_backends: list[Any] = []
+
+    class _SlowLocalBackend:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.closed = False
+            inflight_backends.append(self)
+
+        async def ensure_ready(self) -> None:
+            started.set()
+            await never_set.wait()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    app2 = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_close",
+        ui_token="tok-close",
+    )
+    hub2 = app2.state.mysky_ui_hub
+    with patch("mysky.ui_server.SenseVoiceLocalASRBackend", _SlowLocalBackend):
+        hub2.prewarm_local_asr_background()
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await hub2.close()
+    assert len(inflight_backends) == 1
+    assert inflight_backends[0].closed is True
+    assert hub2._local_asr is None
+    assert hub2._prewarm_task is None
+    with pytest.raises(RuntimeError, match="UI hub is closed"):
+        await hub2.get_local_asr()
+
+    # Unexpected internal exceptions over /ws/hud-audio redact host paths.
+    app3 = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_redact",
+        ui_token="tok-redact",
+    )
+    cur3 = app3.state.mysky_ui_store.get()
+    app3.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur3.revision, voice_channel="local")
+    )
+
+    async def _fail_with_path() -> Any:
+        raise OSError("cannot read /secret/private/dir/model.int8.onnx")
+
+    with (
+        patch.object(app3.state.mysky_ui_hub, "get_local_asr", side_effect=_fail_with_path),
+        TestClient(app3) as client,
+    ):
+        tk = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-redact"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            err = ws.receive_json()
+            assert err["type"] == "audio.error"
+            assert "/secret/private/dir" not in err["detail"]
+            assert "本机语音识别未就绪" in err["detail"]
+
+
+def test_doctor_checks_local_asr_status_and_conditional_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    import mysky.runtime.desktop as desktop_mod
+
+    seen_dirs: list[str] = []
+    custom_model_dir = str(tmp_path / "custom-sensevoice")
+
+    def _probe_unready(model_dir: str = "") -> tuple[bool, str]:
+        seen_dirs.append(model_dir)
+        return False, "未找到本机 SenseVoice 模型文件"
+
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(desktop_mod, "_has_module", lambda _name: True)
+    monkeypatch.setattr(desktop_mod.shutil, "which", lambda _name: "/usr/bin/tool")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL_DIR", custom_model_dir)
+    monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
+    monkeypatch.setattr(desktop_mod, "probe_local_asr_status", _probe_unready)
+
+    rep_default = desktop_mod.doctor_checks()
+    assert rep_default["local_asr_ready"] is False
+    assert rep_default["local_asr_detail"] == "未找到本机 SenseVoice 模型文件"
+    assert seen_dirs == [custom_model_dir]
+    assert not any("local ASR" in w for w in rep_default["warnings"])
+
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "local")
+    rep_local_unready = desktop_mod.doctor_checks()
+    assert rep_local_unready["local_asr_ready"] is False
+    assert any("local ASR not ready" in w for w in rep_local_unready["warnings"])
+
+    def _probe_ready(_dir: str = "") -> tuple[bool, str]:
+        return True, "files_present_unverified"
+
+    monkeypatch.setattr(desktop_mod, "probe_local_asr_status", _probe_ready)
+    monkeypatch.setenv("MYSKY_AUDIO_SAMPLE_RATE", "invalid-int")
+    rep_local_ready = desktop_mod.doctor_checks()
+    assert rep_local_ready["local_asr_ready"] is True
+    assert rep_local_ready["local_asr_files_present"] is True
+    assert rep_local_ready["local_asr_verified"] is False
+    assert rep_local_ready["local_asr_detail"] == "files_present_unverified"
+    assert not any("local ASR" in w for w in rep_local_ready["warnings"])
+
+    # sherpa_onnx_installed=False must override local_asr_ready so fields never contradict.
+    monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "sherpa_onnx")
+    rep_inconsistent = desktop_mod.doctor_checks()
+    assert rep_inconsistent["sherpa_onnx_installed"] is False
+    assert rep_inconsistent["local_asr_ready"] is False
+    assert rep_inconsistent["local_asr_files_present"] is False
+    assert rep_inconsistent["local_asr_verified"] is False
+    assert "sherpa-onnx" in rep_inconsistent["local_asr_detail"]
+    assert any("local ASR not ready" in w for w in rep_inconsistent["warnings"])
+
+
+def test_ui_local_asr_e2e_barge_in_partial_flush_and_reset_drops_queued_final(
+    tmp_path: pathlib.Path,
+) -> None:
+    import socket
+    import threading
+
+    from mysky.audio import ASRBackend
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    cfg = replace(
+        AppSettings(),
+        gateway_url=f"ws://127.0.0.1:{closed_port}/ws/session",
+        audio=replace(AppSettings().audio, partial_interval_ms=250),
+    )
+
+    # Part 1: active=True barge-in, streaming partial, and graceful mic-off flush.
+    app1 = create_ui_app(
+        cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_barge_in",
+        ui_token="tok-e2e-1",
+        local_asr=MockASRBackend(["打开", "打开设置"]),
+    )
+    cur1 = app1.state.mysky_ui_store.get()
+    app1.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur1.revision, voice_channel="local")
+    )
+    pcm_500ms = (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500).astype("<i2").tobytes()
+    with TestClient(app1) as client:
+        tk = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-e2e-1"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "audio.ready"
+            assert ready["asr_mode"] == "local"
+            ws.send_json({"type": "state", "active": True, "partial_interval_ms": 250})
+            ws.send_bytes(pcm_500ms)
+            ws.send_json({"type": "flush"})
+            msgs: list[dict[str, Any]] = []
+            for _ in range(8):
+                ev = ws.receive_json()
+                msgs.append(ev)
+                if ev.get("type") == "transcript.final":
+                    break
+        types = [m["type"] for m in msgs]
+        assert "barge_in" in types
+        assert "transcript.partial" in types
+        assert msgs[-1]["type"] == "transcript.final"
+        assert msgs[-1]["reason"] == "flush"
+        assert msgs[-1]["text"] == "打开设置"
+
+    # Part 2: reset drops both in-flight and queued pre-reset finals while delivering post-reset.
+    first_started = threading.Event()
+    release_first = threading.Event()
+    asr_calls: list[int] = []
+
+    class _BlockingLocalASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            idx = len(asr_calls)
+            asr_calls.append(len(pcm16))
+            if idx == 0:
+                first_started.set()
+                while not release_first.is_set():
+                    await asyncio.sleep(0.005)
+                return "stale-inflight"
+            return "post-reset-final"
+
+    app2 = create_ui_app(
+        cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_reset",
+        ui_token="tok-e2e-2",
+        local_asr=_BlockingLocalASR(),
+    )
+    cur2 = app2.state.mysky_ui_store.get()
+    app2.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur2.revision, voice_channel="local")
+    )
+    pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
+    with TestClient(app2) as client:
+        tk2 = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-e2e-2"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk2}"],
+        ) as ws:
+            assert ws.receive_json()["type"] == "audio.ready"
+            ws.send_json({"type": "state", "active": False, "partial_interval_ms": 0})
+            # Utterance 1 blocks in-flight inside ASR.
+            ws.send_bytes(pcm_300ms)
+            ws.send_json({"type": "flush"})
+            assert first_started.wait(timeout=2.0)
+            # Utterance 2 is queued behind Utterance 1, then reset invalidates both.
+            ws.send_bytes(pcm_300ms)
+            ws.send_json({"type": "flush"})
+            ws.send_json({"type": "reset", "speech_dropped": False})
+            # Send clean silence + Utterance 3; receiving speech_start(3) proves reset ran first.
+            ws.send_bytes(bytes(4 * 1024) + pcm_300ms)
+            received: list[dict[str, Any]] = []
+            while True:
+                ev = ws.receive_json()
+                received.append(ev)
+                if ev.get("type") == "speech_start" and ev.get("utterance_id") == 3:
+                    break
+            release_first.set()
+            ws.send_json({"type": "flush"})
+            while True:
+                ev = ws.receive_json()
+                received.append(ev)
+                if ev.get("type") == "transcript.final":
+                    break
+        finals = [m for m in received if m.get("type") == "transcript.final"]
+        assert len(finals) == 1
+        assert finals[0]["utterance_id"] == 3
+        assert finals[0]["text"] == "post-reset-final"
+        assert finals[0]["audio_incomplete"] is False
+        # Utterance 2 was drained from _final_queue before ever calling ASR.
+        assert len(asr_calls) == 2
+
+
+def test_audio_ws_flush_ack_in_local_and_gateway_modes(tmp_path: pathlib.Path) -> None:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    cfg = replace(
+        AppSettings(),
+        gateway_url=f"ws://127.0.0.1:{closed_port}/ws/session",
+        audio=replace(AppSettings().audio, partial_interval_ms=0),
+    )
+    app_local = create_ui_app(
+        cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_flush_ack",
+        ui_token="tok-flush-ack",
+        local_asr=MockASRBackend(["第一句", "第二句", "第三句"]),
+    )
+    cur = app_local.state.mysky_ui_store.get()
+    app_local.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur.revision, voice_channel="local")
+    )
+    pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
+    silence_800ms = bytes(26 * 1024)
+
+    with TestClient(app_local) as client:
+        tk = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-flush-ack"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "audio.ready"
+            assert ready["flush_ack"] is True
+
+            # 1. Silent flush with ack=true replies immediately with audio.flushed.
+            ws.send_json({"type": "flush", "ack": True})
+            assert ws.receive_json() == {"type": "audio.flushed"}
+
+            # 2. Multi-utterance followed by flush(ack=True) emits finals then audio.flushed last.
+            ws.send_bytes(pcm_300ms + silence_800ms + pcm_300ms)
+            ws.send_json({"type": "flush", "ack": True})
+            ev_list: list[dict[str, Any]] = []
+            while True:
+                ev = ws.receive_json()
+                ev_list.append(ev)
+                if ev.get("type") == "audio.flushed":
+                    break
+            finals = [m for m in ev_list if m.get("type") == "transcript.final"]
+            assert [m["text"] for m in finals] == ["第一句", "第二句"]
+            assert ev_list[-1] == {"type": "audio.flushed"}
+
+            # 3. Plain flush without ack=true does NOT emit audio.flushed.
+            ws.send_bytes(pcm_300ms)
+            ws.send_json({"type": "flush"})
+            assert ws.receive_json()["type"] == "speech_start"
+            fin3 = ws.receive_json()
+            assert fin3["type"] == "transcript.final"
+            assert fin3["text"] == "第三句"
+            ws.send_json({"type": "flush", "ack": True})
+            assert ws.receive_json() == {"type": "audio.flushed"}
+
+    # 4. Gateway /ws/audio also honors flush(ack=True) without altering plain flush.
+    gw_app = create_gateway_app(
+        cfg,
+        planner=ScriptedPlanner([]),
+        asr=MockASRBackend(["网关句一", "网关句二"]),
+    )
+    with TestClient(gw_app) as client, client.websocket_connect("/ws/audio") as ws:
+        ws.send_bytes(pcm_300ms)
+        ws.send_json({"type": "flush", "ack": True})
+        assert ws.receive_json()["type"] == "speech_start"
+        gw_fin1 = ws.receive_json()
+        assert gw_fin1["type"] == "transcript.final"
+        assert gw_fin1["text"] == "网关句一"
+        assert ws.receive_json() == {"type": "audio.flushed"}
+
+        ws.send_bytes(pcm_300ms)
+        ws.send_json({"type": "flush"})
+        assert ws.receive_json()["type"] == "speech_start"
+        gw_fin2 = ws.receive_json()
+        assert gw_fin2["type"] == "transcript.final"
+        assert gw_fin2["text"] == "网关句二"
+        ws.send_json({"type": "flush", "ack": True})
+        assert ws.receive_json() == {"type": "audio.flushed"}
+
+
+@pytest.mark.asyncio
+async def test_ui_barge_in_hold_prevents_controller_auto_resume_and_isolates_run_id(
+    tmp_path: pathlib.Path,
+) -> None:
+    import websockets
+
+    from mysky.audio import ASRBackend
+    from mysky.client.controller import MySkyController
+    from mysky.ui_server import (
+        _handle_hud_ws_message,
+        _run_local_asr_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    turn_reached = asyncio.Event()
+    barge_in_acked = asyncio.Event()
+    resumes_seen: list[dict[str, Any]] = []
+    steers_seen: list[dict[str, Any]] = []
+
+    async def _hold_gw(ws: Any) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": "hold-test-sess",
+                    "duplex_streaming": True,
+                    "live_steering": True,
+                    "native_audio_stream": False,
+                }
+            )
+        )
+        seq = 0
+        steered = False
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg["type"]
+            if mtype == "goal.set":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.ack",
+                            "session_id": "hold-test-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.barge_in":
+                barge_in_acked.set()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.barge_in.ack",
+                            "session_id": "hold-test-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.resume":
+                resumes_seen.append(msg)
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.resumed",
+                            "session_id": "hold-test-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "goal.steer":
+                steers_seen.append(msg)
+                steered = True
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.steered",
+                            "session_id": "hold-test-sess",
+                            "revision": msg["revision"],
+                        }
+                    )
+                )
+            elif mtype == "frame.push":
+                seq = msg["frame_seq"]
+                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
+            elif mtype == "turn.request":
+                if not steered:
+                    turn_reached.set()
+                    act: dict[str, Any] = {"action": "wait", "duration_ms": 4000}
+                else:
+                    act = {"action": "done", "reason": "explicit_steer_ok"}
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": "hold-test-sess",
+                            "revision": msg["revision"],
+                            "frame_seq": seq,
+                            "action_id": f"act-{seq}",
+                            "action": act,
+                        }
+                    )
+                )
+
+    class _DummyHudWs:
+        async def send_json(self, _payload: dict[str, Any]) -> None:
+            return None
+
+    class _FailingLocalASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            raise RuntimeError("synthetic local asr crash")
+
+    class _FakeAudioWs:
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            self._incoming = list(incoming)
+            self.sent: list[dict[str, Any]] = []
+            self.error_sent = asyncio.Event()
+
+        async def receive(self) -> dict[str, Any]:
+            if self._incoming:
+                return self._incoming.pop(0)
+            await self.error_sent.wait()
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+            if payload.get("type") == "transcript.error":
+                self.error_sent.set()
+
+    async with websockets.serve(_hold_gw, "127.0.0.1", 0) as srv:
+        port = srv.sockets[0].getsockname()[1]
+        rt = VirtualDesktopRuntime()
+        cfg = replace(
+            AppSettings(),
+            gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+            audio=replace(AppSettings().audio, partial_interval_ms=0),
+        )
+        app = create_ui_app(
+            cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt,
+            state_dir=tmp_path / "state_barge_hold",
+            ui_token="tok-hold",
+            local_asr=_FailingLocalASR(),
+        )
+        hub = app.state.mysky_ui_hub
+        ctx = _UiAppContext(
+            store=app.state.mysky_ui_store,
+            hub=hub,
+            tickets=_WsTicketStore(),
+            ui_token="tok-hold",
+            instance_id="inst-hold",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+        with patch.object(MySkyController, "_BARGE_IN_AUTO_RESUME_S", 0.15):
+            # 1. Explicit task.barge_in_hold prevents auto-resume past timeout; stale run_id ignored.
+            assert await hub.start_goal("test hold") is True
+            await asyncio.wait_for(turn_reached.wait(), timeout=2.0)
+            assert await hub.barge_in() is True
+            await asyncio.wait_for(barge_in_acked.wait(), timeout=2.0)
+
+            assert await hub.hold_barge_in(run_id=hub._run_id + 99, reason="error") is False
+            assert not await hub.hold_barge_in(run_id=None, reason="error", require_run_id=True)
+            ctrl = hub._controller
+            assert ctrl is not None
+            assert ctrl._active_token is not None
+            assert ctrl._active_token.is_barge_in_held() is False
+
+            # Malformed / unscoped external WS hold messages MUST be rejected.
+            for bad_msg in (
+                {"type": "task.barge_in_hold", "reason": "speech"},
+                {"type": "task.barge_in_hold", "run_id": None, "reason": "speech"},
+                {"type": "task.barge_in_hold", "run_id": False, "reason": "speech"},
+                {"type": "task.barge_in_hold", "run_id": "0", "reason": "speech"},
+                {"type": "task.barge_in_hold", "run_id": str(hub._run_id), "reason": "speech"},
+            ):
+                await _handle_hud_ws_message(
+                    _DummyHudWs(),  # type: ignore[arg-type]
+                    ctx,
+                    bad_msg,
+                )
+            assert ctrl._active_token.is_barge_in_held() is False
+
+            # Exact integer run_id with reason="speech" holds pause past timeout until steer.
+            await _handle_hud_ws_message(
+                _DummyHudWs(),  # type: ignore[arg-type]
+                ctx,
+                {"type": "task.barge_in_hold", "run_id": hub._run_id, "reason": "speech"},
+            )
+            assert ctrl._active_token.is_barge_in_held() is True
+
+            await asyncio.sleep(0.4)
+            assert hub._state == "running"
+            assert hub._barge_in is True
+            assert resumes_seen == []
+            assert rt.buttons[0].clicked_count == 0
+
+            run_task = hub._task
+            assert run_task is not None
+            assert await hub.steer_goal("继续并完成") is True
+            await asyncio.wait_for(run_task, timeout=3.0)
+            assert resumes_seen == []
+            assert len(steers_seen) == 1
+
+            # 1b. Without valid integer run_id hold, controller STILL auto-resumes after timeout.
+            turn_reached.clear()
+            barge_in_acked.clear()
+            assert await hub.start_goal("test auto resume on invalid hold") is True
+            await asyncio.wait_for(turn_reached.wait(), timeout=2.0)
+            assert await hub.barge_in() is True
+            await asyncio.wait_for(barge_in_acked.wait(), timeout=2.0)
+            await _handle_hud_ws_message(
+                _DummyHudWs(),  # type: ignore[arg-type]
+                ctx,
+                {"type": "task.barge_in_hold", "run_id": "1", "reason": "speech"},
+            )
+            for _ in range(40):
+                if resumes_seen:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(resumes_seen) == 1
+            resumes_seen.clear()
+            await hub.stop_goal("test_auto_resume_done")
+
+            # 2. Local transcript.error automatically holds barge-in pause even without HUD WS msg.
+            turn_reached.clear()
+            barge_in_acked.clear()
+            assert await hub.start_goal("test local transcript error hold") is True
+            await asyncio.wait_for(turn_reached.wait(), timeout=2.0)
+            assert await hub.barge_in() is True
+            await asyncio.wait_for(barge_in_acked.wait(), timeout=2.0)
+
+            pcm_300ms = (
+                (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
+            )
+            state_pkt = json.dumps({"type": "state", "active": True})
+            fake_audio_ws = _FakeAudioWs(
+                [
+                    {"type": "websocket.receive", "text": state_pkt},
+                    {"type": "websocket.receive", "bytes": pcm_300ms},
+                    {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+                ]
+            )
+            await _run_local_asr_loop(
+                fake_audio_ws,  # type: ignore[arg-type]
+                asyncio.Lock(),
+                ctx,
+            )
+            assert any(m.get("type") == "transcript.error" for m in fake_audio_ws.sent)
+            await asyncio.sleep(0.4)
+            assert hub._state == "running"
+            assert hub._barge_in is True
+            assert resumes_seen == []
+            assert rt.buttons[0].clicked_count == 0
+            await hub.stop_goal("test_done")
+            await hub.close()

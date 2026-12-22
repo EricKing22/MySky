@@ -1641,6 +1641,8 @@ async def _handle_audio_control(
     elif ctype == "flush":
         for ev in gate.flush():
             await runner.emit(ev, active=gate.active)
+        if ctrl.get("ack") is True:
+            await runner.emit_flushed()
     elif ctype == "reset":
         runner.on_reset()
         gate.reset(

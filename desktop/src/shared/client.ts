@@ -126,15 +126,23 @@ export interface AudioFinalPayload {
   error?: string;
 }
 
+export interface AudioCloseInfo {
+  timedOut?: boolean;
+  hadUnfinalizedSpeech?: boolean;
+}
+
+export type AudioErrorSource = "audio.error" | "transcript.error";
+
 export interface AudioStreamCallbacks {
   onReady: () => void;
   onSpeechStart: (isBargeIn: boolean, utteranceId?: string) => void;
   onPartial: (text: string, utteranceId?: string, audioIncomplete?: boolean) => void;
   onFinal: (payload: AudioFinalPayload) => void;
+  onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
   onBackpressureDrop?: () => void;
   onBackpressureRecovered?: () => void;
-  onUnavailable: (detail: string) => void;
-  onClose: () => void;
+  onUnavailable: (detail: string, source?: AudioErrorSource) => void;
+  onClose: (info?: AudioCloseInfo) => void;
 }
 
 function pcm16HasSpeechEnergy(buf: ArrayBuffer): boolean {
@@ -154,7 +162,11 @@ export class AudioStreamHandle {
   private disposed = false;
   private backpressureActive = false;
   private droppedSpeechUnderBackpressure = false;
+  private supportsFlushAck = false;
+  private readonly openUtteranceIds = new Set<string>();
   private drainTimer: number | null = null;
+  private drainPromise: Promise<void> | null = null;
+  private drainResolve: (() => void) | null = null;
   private readonly httpBase: string;
   private readonly wsUrl: string;
   private readonly cb: AudioStreamCallbacks;
@@ -190,6 +202,8 @@ export class AudioStreamHandle {
     ws.binaryType = "arraybuffer";
     this.backpressureActive = false;
     this.droppedSpeechUnderBackpressure = false;
+    this.supportsFlushAck = false;
+    this.openUtteranceIds.clear();
     this.ws = ws;
 
     ws.onmessage = (ev) => {
@@ -214,17 +228,39 @@ export class AudioStreamHandle {
           ? `native:${baseUtteranceId}`
           : baseUtteranceId;
       if (mtype === "audio.ready") {
+        this.supportsFlushAck = msg.flush_ack === true || msg.asr_mode === "local";
         this.cb.onReady();
+      } else if (mtype === "audio.flushed") {
+        if (this.drainTimer !== null) {
+          const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
+          this.closeImmediate({ deferResolveDrain: true });
+          try {
+            this.cb.onFlushed?.({ hadUnfinalizedSpeech });
+          } finally {
+            this.resolveDrainWaiters();
+          }
+        }
       } else if (mtype === "speech_start") {
+        if (utteranceId) this.openUtteranceIds.add(utteranceId);
         this.cb.onSpeechStart(false, utteranceId);
       } else if (mtype === "barge_in") {
+        if (utteranceId) this.openUtteranceIds.add(utteranceId);
         this.cb.onSpeechStart(true, utteranceId);
       } else if (mtype === "transcript.partial") {
+        if (utteranceId) this.openUtteranceIds.add(utteranceId);
         const text = String(msg.text || "").trim();
         if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete));
       } else if (mtype === "transcript.final") {
         const finalMsg = msg as Partial<AudioTranscriptEvent>;
         const chunkTruncated = Boolean(finalMsg.chunk_truncated);
+        if (!chunkTruncated && utteranceId) {
+          this.openUtteranceIds.delete(utteranceId);
+        }
+        const shouldCloseAfterFinal =
+          this.drainTimer !== null &&
+          !chunkTruncated &&
+          !this.supportsFlushAck &&
+          this.openUtteranceIds.size === 0;
         this.cb.onFinal({
           text: String(finalMsg.text || "").trim(),
           isStop: Boolean(finalMsg.is_stop),
@@ -244,11 +280,17 @@ export class AudioStreamHandle {
               ? finalMsg.error.trim()
               : undefined,
         });
-        if (this.drainTimer !== null && !chunkTruncated) {
+        if (shouldCloseAfterFinal && this.drainTimer !== null) {
           this.closeImmediate();
         }
       } else if (mtype === "audio.error" || mtype === "transcript.error") {
-        this.cb.onUnavailable(String(msg.detail || "语音识别通道异常"));
+        if (mtype === "transcript.error" && utteranceId) {
+          this.openUtteranceIds.delete(utteranceId);
+        }
+        this.cb.onUnavailable(
+          String(msg.detail || "语音识别通道异常"),
+          mtype === "transcript.error" ? "transcript.error" : "audio.error",
+        );
         if (this.drainTimer !== null) {
           this.closeImmediate();
         }
@@ -256,12 +298,25 @@ export class AudioStreamHandle {
     };
 
     ws.onclose = () => {
+      const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
       this.clearDrainTimer();
       this.backpressureActive = false;
       this.droppedSpeechUnderBackpressure = false;
+      this.openUtteranceIds.clear();
       this.ws = null;
-      if (!this.disposed) this.cb.onClose();
+      try {
+        if (!this.disposed) this.cb.onClose({ timedOut: false, hadUnfinalizedSpeech });
+      } finally {
+        this.resolveDrainWaiters();
+      }
     };
+  }
+
+  private resolveDrainWaiters(): void {
+    const resolve = this.drainResolve;
+    this.drainResolve = null;
+    this.drainPromise = null;
+    if (resolve) resolve();
   }
 
   private clearDrainTimer(): void {
@@ -307,6 +362,7 @@ export class AudioStreamHandle {
         const resetMsg: Record<string, unknown> = speechDropped
           ? { type: "reset", speech_dropped: true }
           : { type: "reset" };
+        this.openUtteranceIds.clear();
         this.ws.send(JSON.stringify(resetMsg));
         this.cb.onBackpressureRecovered?.();
       }
@@ -317,26 +373,54 @@ export class AudioStreamHandle {
     }
   }
 
-  flush(): void {
+  hasPendingDrain(): boolean {
+    return (
+      this.drainTimer !== null &&
+      !this.disposed &&
+      (this.supportsFlushAck || this.openUtteranceIds.size > 0)
+    );
+  }
+
+  hasUnfinalizedSpeech(): boolean {
+    return this.openUtteranceIds.size > 0;
+  }
+
+  whenDrained(): Promise<void> {
+    return this.drainPromise ?? Promise.resolve();
+  }
+
+  flush(opts?: { ack?: boolean }): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ type: "flush" }));
+    const payload = opts?.ack ? { type: "flush", ack: true } : { type: "flush" };
+    this.ws.send(JSON.stringify(payload));
   }
 
   /**
    * Close cleanly: when `graceful` is true, flush buffered audio and allow a brief
-   * drain window for the trailing `transcript.final` before closing; otherwise abort immediately.
+   * drain window for all trailing `transcript.final` events (and `audio.flushed` when supported)
+   * before closing; otherwise abort immediately.
    * Returns `true` when the socket entered the graceful drain window, `false` if closed immediately.
    */
   close(opts?: { graceful?: boolean; drainTimeoutMs?: number }): boolean {
     const graceful = Boolean(opts?.graceful);
     if (graceful && this.ws && this.ws.readyState === WebSocket.OPEN && !this.disposed) {
-      this.flush();
+      this.flush({ ack: true });
       this.clearDrainTimer();
+      if (!this.drainPromise) {
+        this.drainPromise = new Promise<void>((resolve) => {
+          this.drainResolve = resolve;
+        });
+      }
       const timeoutMs = opts?.drainTimeoutMs ?? 1200;
       this.drainTimer = window.setTimeout(() => {
         if (this.disposed) return;
-        this.closeImmediate();
-        this.cb.onClose();
+        const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
+        this.closeImmediate({ deferResolveDrain: true });
+        try {
+          this.cb.onClose({ timedOut: true, hadUnfinalizedSpeech });
+        } finally {
+          this.resolveDrainWaiters();
+        }
       }, timeoutMs);
       return true;
     }
@@ -344,9 +428,10 @@ export class AudioStreamHandle {
     return false;
   }
 
-  closeImmediate(): void {
+  closeImmediate(opts?: { deferResolveDrain?: boolean }): void {
     this.disposed = true;
     this.clearDrainTimer();
+    this.openUtteranceIds.clear();
     if (this.ws) {
       try {
         this.ws.close();
@@ -354,6 +439,9 @@ export class AudioStreamHandle {
         // ignore
       }
       this.ws = null;
+    }
+    if (!opts?.deferResolveDrain) {
+      this.resolveDrainWaiters();
     }
   }
 }
@@ -571,6 +659,16 @@ export class MySkyHudClient {
 
   bargeIn(): boolean {
     return this.sendJson({ type: "task.barge_in" });
+  }
+
+  holdBargeIn(
+    runId: number | null | undefined,
+    reason: "speech" | "error" | "draft" = "error",
+  ): boolean {
+    if (typeof runId !== "number" || !Number.isInteger(runId)) {
+      return false;
+    }
+    return this.sendJson({ type: "task.barge_in_hold", reason, run_id: runId });
   }
 
   resumeAfterBargeIn(): boolean {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 
 import numpy as np
+import pytest
 
 from mysky.audio import AudioGatePipeline, is_stop_phrase, should_suppress_transcript
 from mysky.audio.pipeline import normalize_phrase
@@ -461,5 +462,786 @@ def test_audio_stream_session_coalesces_slow_partials_and_drops_stale_after_fina
         assert sent[-1]["text"] == "打开设置"
         # Intermediate 600-sample and 800-sample partials were coalesced & dropped on final.
         assert calls == [800, 5000]
+
+    asyncio.run(_exercise())
+
+
+def test_sensevoice_dead_silence_guard_preserves_padded_quiet_speech(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from mysky.audio import SenseVoiceLocalASRBackend
+
+    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+
+    decoded_calls: list[int] = []
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.samples_len = 0
+            self.result = SimpleNamespace(text="", lang="", event="")
+
+        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
+            assert sr == 16000
+            self.samples_len = int(samples.size)
+
+    class _FakeRecognizer:
+        def create_stream(self) -> _FakeStream:
+            return _FakeStream()
+
+        def decode_stream(self, stream: _FakeStream) -> None:
+            decoded_calls.append(stream.samples_len)
+            stream.result = SimpleNamespace(
+                text="<|zh|><|Speech|>好", lang="<|zh|>", event="<|Speech|>"
+            )
+
+    async def _exercise() -> None:
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _FakeRecognizer(),
+        )
+        try:
+            # 1. Dead silence and sub-threshold floor never invoke ONNX.
+            assert await backend.transcribe(bytes(32000)) == ""
+            assert await backend.transcribe(_sine_wave(440.0, 0.5, 0.002)) == ""
+            click_buf = np.zeros(16000, dtype=np.float32)
+            click_buf[100] = 0.005
+            assert await backend.transcribe(_pcm_from_float(click_buf)) == ""
+            assert decoded_calls == []
+
+            # 2. Short quiet spoken word padded with 0.9s silence (rms < 0.003, max_abs >= 0.008)
+            # must NOT be dropped by the dead-silence guard.
+            padded_quiet = (
+                bytes(int(16000 * 0.2) * 2)
+                + _sine_wave(440.0, 0.1, 0.011)
+                + bytes(int(16000 * 0.7) * 2)
+            )
+            samples = np.frombuffer(padded_quiet, dtype="<i2").astype(np.float32) / 32768.0
+            assert float(np.sqrt(np.mean(samples * samples))) < 0.003
+            assert float(np.max(np.abs(samples))) >= 0.008
+            assert await backend.transcribe(padded_quiet) == "好"
+            assert len(decoded_calls) == 1
+        finally:
+            await backend.close()
+
+    asyncio.run(_exercise())
+
+
+def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from mysky.audio import SenseVoiceLocalASRBackend
+
+    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+    voiced = _sine_wave(440.0, 0.3, 0.2)
+
+    # 1. Inline non-speech tags are suppressed even when res.lang/res.event are empty.
+    next_text = "<|nospeech|>嗯"
+
+    class _InlineStream:
+        def __init__(self) -> None:
+            self.result = SimpleNamespace(text="", lang="", event="")
+
+        def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
+            return None
+
+    class _InlineRecognizer:
+        def create_stream(self) -> _InlineStream:
+            return _InlineStream()
+
+        def decode_stream(self, stream: _InlineStream) -> None:
+            stream.result = SimpleNamespace(text=next_text, lang="", event="")
+
+    async def _exercise_inline() -> None:
+        nonlocal next_text
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _InlineRecognizer(),
+        )
+        try:
+            for suppressed_text in ("<|nospeech|>嗯", "<|BGM|>la la", "<|Laughter|>haha"):
+                next_text = suppressed_text
+                assert await backend.transcribe(voiced) == ""
+            # Real spoken English words matching event names must not be false-positive suppressed.
+            next_text = "<|en|><|Speech|>laughter"
+            assert await backend.transcribe(voiced) == "laughter"
+        finally:
+            await backend.close()
+
+    asyncio.run(_exercise_inline())
+
+    # 2. Unexpected loader exceptions redact local filesystem paths.
+    async def _exercise_redaction() -> None:
+        def _broken_factory(**_kwargs: object) -> object:
+            raise ValueError("failed to open /secret/local/path/model.int8.onnx")
+
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=_broken_factory,
+        )
+        try:
+            expected_err = "本机 SenseVoice 模型加载失败（ValueError）"
+            with pytest.raises(RuntimeError, match=expected_err) as ei:
+                await backend.ensure_ready()
+            assert "/secret/local/path" not in str(ei.value)
+        finally:
+            await backend.close()
+
+    asyncio.run(_exercise_redaction())
+
+    # 3. close() during in-flight decode or executor shutdown returns "" cleanly without raising.
+    async def _exercise_close_race() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowStream:
+            def __init__(self) -> None:
+                self.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+            def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
+                return None
+
+        class _SlowRecognizer:
+            def create_stream(self) -> _SlowStream:
+                return _SlowStream()
+
+            def decode_stream(self, stream: _SlowStream) -> None:
+                entered.set()
+                release.wait(timeout=2.0)
+                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
+        )
+        inflight = asyncio.create_task(backend.transcribe(voiced))
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        await backend.close()
+        release.set()
+        assert await inflight == ""
+        assert await backend.transcribe(voiced) == ""
+
+        # Simulate shutdown winning the race inside transcribe() while run_in_executor raises.
+        backend2 = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
+        )
+        backend2._executor.shutdown(wait=False)
+        backend2._closed = True
+        assert await backend2.transcribe(voiced) == ""
+
+        # Directly trigger RuntimeError from a shut-down executor after the initial _closed check.
+        backend3 = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
+        )
+
+        def _closing_factory(**_kwargs: object) -> object:
+            backend3._closed = True
+            raise RuntimeError("closed mid-load")
+
+        backend3._recognizer_factory = _closing_factory
+        try:
+            assert await backend3.transcribe(voiced) == ""
+        finally:
+            await backend3.close()
+
+    asyncio.run(_exercise_close_race())
+
+
+def test_audio_stream_session_reset_drops_queued_and_inflight_finals_and_errors() -> None:
+    import asyncio
+
+    from mysky.audio import ASRBackend, AudioEvent, AudioStreamSession
+
+    async def _exercise() -> None:
+        u1_started = asyncio.Event()
+        u1_release = asyncio.Event()
+        u4_started = asyncio.Event()
+        u4_release = asyncio.Event()
+        calls: list[bytes] = []
+        sent: list[dict[str, object]] = []
+
+        class _ResetAwareASR(ASRBackend):
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                calls.append(pcm16)
+                if pcm16 == b"\x01\x00" * 100:
+                    u1_started.set()
+                    await u1_release.wait()
+                    return "pre-reset-inflight"
+                if pcm16 == b"\x02\x00" * 100:
+                    return "pre-reset-queued"
+                if pcm16 == b"\x03\x00" * 100:
+                    return "post-reset-ok"
+                if pcm16 == b"\x04\x00" * 100:
+                    u4_started.set()
+                    await u4_release.wait()
+                    raise RuntimeError("stale pre-reset boom")
+                return "post-error-reset-ok"
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        session = AudioStreamSession(send_json=_send, asr=_ResetAwareASR(), sample_rate=16000)
+        try:
+            # u1 runs in-flight, u2 waits in _final_queue; on_reset() must drop both.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x01\x00" * 100, utterance_id=1),
+                active=False,
+            )
+            await asyncio.wait_for(u1_started.wait(), timeout=1.0)
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x02\x00" * 100, utterance_id=2),
+                active=False,
+            )
+            session.on_reset()
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x03\x00" * 100, utterance_id=3),
+                active=False,
+            )
+            u1_release.set()
+            for _ in range(50):
+                if any(m.get("utterance_id") == 3 for m in sent):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert [(m["type"], m.get("utterance_id"), m.get("text")) for m in sent] == [
+                ("transcript.final", 3, "post-reset-ok")
+            ]
+            # Queued u2 was drained before ever reaching ASR.
+            assert b"\x02\x00" * 100 not in calls
+
+            # Pre-reset in-flight ASR error must NOT emit transcript.error after on_reset().
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x04\x00" * 100, utterance_id=4),
+                active=False,
+            )
+            await asyncio.wait_for(u4_started.wait(), timeout=1.0)
+            session.on_reset()
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x05\x00" * 100, utterance_id=5),
+                active=False,
+            )
+            u4_release.set()
+            for _ in range(50):
+                if any(m.get("utterance_id") == 5 for m in sent):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert not any(m.get("type") == "transcript.error" for m in sent)
+            assert sent[-1]["type"] == "transcript.final"
+            assert sent[-1]["utterance_id"] == 5
+            assert sent[-1]["text"] == "post-error-reset-ok"
+        finally:
+            await session.close()
+
+    asyncio.run(_exercise())
+
+
+def test_audio_stream_session_final_priority_retirement_and_partial_recovery() -> None:
+    import asyncio
+
+    from mysky.audio import ASRBackend, AudioEvent, AudioStreamSession
+
+    async def _exercise() -> None:
+        final1_started = asyncio.Event()
+        final1_release = asyncio.Event()
+        u3_partial_release = asyncio.Event()
+        err_started = asyncio.Event()
+        err_release = asyncio.Event()
+        order: list[str] = []
+        sent: list[dict[str, object]] = []
+
+        p_final1 = b"\x11\x00" * 50
+        p_2a = b"\x21\x00" * 50
+        p_2b = b"\x22\x00" * 50
+        p_3_old = b"\x31\x00" * 50
+        p_4_end = b"\x41\x00" * 50
+        p_5_err = b"\x51\x00" * 50
+        p_5_ok = b"\x52\x00" * 50
+
+        class _OrderedASR(ASRBackend):
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                if pcm16 == p_final1:
+                    order.append("final:1")
+                    final1_started.set()
+                    await final1_release.wait()
+                    return "最终一"
+                if pcm16 == p_2a:
+                    order.append("partial:2a")
+                    return "旧预览"
+                if pcm16 == p_2b:
+                    order.append("partial:2b")
+                    return "新预览"
+                if pcm16 == p_3_old:
+                    order.append("partial:3")
+                    await u3_partial_release.wait()
+                    return "过期旧句"
+                if pcm16 == p_4_end:
+                    order.append("final:4")
+                    return "新句完成"
+                if pcm16 == p_5_err:
+                    order.append("partial:5err")
+                    err_started.set()
+                    await err_release.wait()
+                    raise RuntimeError("transient partial failure")
+                if pcm16 == p_5_ok:
+                    order.append("partial:5ok")
+                    return "恢复成功"
+                return ""
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        session = AudioStreamSession(send_json=_send, asr=_OrderedASR(), sample_rate=16000)
+        try:
+            # 1. Strict final priority: while final 1 runs, partials for utterance 2 coalesce and wait.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=p_final1, utterance_id=1),
+                active=False,
+            )
+            await asyncio.wait_for(final1_started.wait(), timeout=1.0)
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_2a, utterance_id=2),
+                active=False,
+            )
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_2b, utterance_id=2),
+                active=False,
+            )
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert order == ["final:1"]
+
+            final1_release.set()
+            for _ in range(50):
+                if any(
+                    m.get("type") == "transcript.partial" and m.get("utterance_id") == 2
+                    for m in sent
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert order == ["final:1", "partial:2b"]
+            assert [(m["type"], m.get("utterance_id"), m.get("text")) for m in sent] == [
+                ("transcript.final", 1, "最终一"),
+                ("transcript.partial", 2, "新预览"),
+            ]
+
+            # 2. Older utterance partial is retired synchronously when a newer utterance ends.
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_3_old, utterance_id=3),
+                active=False,
+            )
+            assert session._active_partial_key == (3, 0)
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=p_4_end, utterance_id=4),
+                active=False,
+            )
+            u3_partial_release.set()
+            for _ in range(50):
+                if any(
+                    m.get("type") == "transcript.final" and m.get("utterance_id") == 4 for m in sent
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            # Late partial for older completed utterance 3 is ignored without calling ASR.
+            before_calls = len(order)
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_3_old, utterance_id=3),
+                active=False,
+            )
+            assert len(order) == before_calls
+            assert not any(m.get("utterance_id") == 3 for m in sent)
+
+            # 3. Transient RuntimeError in partial degrades silently and still drains pending partial.
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_5_err, utterance_id=5),
+                active=False,
+            )
+            await asyncio.wait_for(err_started.wait(), timeout=1.0)
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=p_5_ok, utterance_id=5),
+                active=False,
+            )
+            err_release.set()
+            for _ in range(50):
+                if any(
+                    m.get("type") == "transcript.partial" and m.get("text") == "恢复成功"
+                    for m in sent
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert session._closed is False
+            assert any(
+                m.get("type") == "transcript.partial"
+                and m.get("utterance_id") == 5
+                and m.get("text") == "恢复成功"
+                for m in sent
+            )
+        finally:
+            await session.close()
+
+    asyncio.run(_exercise())
+
+
+def test_audio_stream_session_emit_flushed_ordering_and_reset_accounting() -> None:
+    import asyncio
+
+    from mysky.audio import ASRBackend, AudioEvent, AudioStreamSession
+
+    async def _exercise() -> None:
+        u1_started = asyncio.Event()
+        u1_release = asyncio.Event()
+        sent: list[dict[str, object]] = []
+
+        class _GateASR(ASRBackend):
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                if pcm16 == b"\x01\x00" * 40:
+                    u1_started.set()
+                    await u1_release.wait()
+                    return "第一句"
+                return "第二句"
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        session = AudioStreamSession(send_json=_send, asr=_GateASR(), sample_rate=16000)
+        try:
+            # 1. Idle session emits audio.flushed immediately.
+            await session.emit_flushed()
+            assert sent == [{"type": "audio.flushed"}]
+            sent.clear()
+
+            # 2. Multi-utterance drain emits audio.flushed strictly AFTER both finals.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x01\x00" * 40, utterance_id=1),
+                active=False,
+            )
+            await asyncio.wait_for(u1_started.wait(), timeout=1.0)
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x02\x00" * 40, utterance_id=2),
+                active=False,
+            )
+            assert session._pending_finals == 2
+            await session.emit_flushed()
+            # flush_ack sentinel must NOT inflate _pending_finals.
+            assert session._pending_finals == 2
+            assert sent == []
+
+            u1_release.set()
+            for _ in range(50):
+                if any(m.get("type") == "audio.flushed" for m in sent):
+                    break
+                await asyncio.sleep(0.01)
+            assert [(m["type"], m.get("utterance_id"), m.get("text")) for m in sent] == [
+                ("transcript.final", 1, "第一句"),
+                ("transcript.final", 2, "第二句"),
+                ("audio.flushed", None, None),
+            ]
+            assert session._pending_finals == 0
+
+            # 3. on_reset() drains queued flush_ack without underflowing _pending_finals.
+            sent.clear()
+            u1_started.clear()
+            u1_release.clear()
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x01\x00" * 40, utterance_id=3),
+                active=False,
+            )
+            await asyncio.wait_for(u1_started.wait(), timeout=1.0)
+            await session.emit_flushed()
+            session.on_reset()
+            assert session._pending_finals == 1
+            u1_release.set()
+            for _ in range(20):
+                if session._pending_finals == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert session._pending_finals == 0
+            assert sent == []
+        finally:
+            await session.close()
+
+    asyncio.run(_exercise())
+
+
+def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import patch
+
+    from mysky.audio import (
+        SenseVoiceLocalASRBackend,
+        probe_local_asr_status,
+        resolve_local_sensevoice_files,
+    )
+
+    def _fake_find_spec(name: str) -> object | None:
+        return object() if name == "sherpa_onnx" else None
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+    valid_tokens = "\n".join(f"tok{i} {i}" for i in range(1000)) + "\n"
+
+    # 1. Empty 0-byte model is rejected.
+    d_empty_model = tmp_path / "empty_model"
+    d_empty_model.mkdir()
+    (d_empty_model / "model.int8.onnx").write_bytes(b"")
+    (d_empty_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    ok, _ = probe_local_asr_status(str(d_empty_model))
+    assert ok is False
+
+    # 2. Truncated 4KB model is rejected as incomplete.
+    d_partial_model = tmp_path / "partial_model"
+    d_partial_model.mkdir()
+    (d_partial_model / "model.int8.onnx").write_bytes(b"x" * 4096)
+    (d_partial_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    ok, detail = probe_local_asr_status(str(d_partial_model))
+    assert ok is False
+    assert "不完整" in detail
+
+    # 3. Empty 0-byte tokens.txt is rejected.
+    d_empty_tokens = tmp_path / "empty_tokens"
+    d_empty_tokens.mkdir()
+    (d_empty_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
+    (d_empty_tokens / "tokens.txt").write_text("", encoding="utf-8")
+    ok, _ = probe_local_asr_status(str(d_empty_tokens))
+    assert ok is False
+
+    # 4. Partial 100-line tokens.txt is rejected as incomplete.
+    d_partial_tokens = tmp_path / "partial_tokens"
+    d_partial_tokens.mkdir()
+    (d_partial_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
+    (d_partial_tokens / "tokens.txt").write_text(
+        "\n".join(f"tok{i} {i}" for i in range(100)) + "\n", encoding="utf-8"
+    )
+    ok, detail = probe_local_asr_status(str(d_partial_tokens))
+    assert ok is False
+    assert "不完整" in detail
+
+    # 5. Complete files (contiguous 0..1049) report `files_present_unverified` readiness;
+    #    deleting a single middle token ID fails both probe and real-path ensure_ready().
+    full_lines = [f"tok{i} {i}" for i in range(1050)]
+    d_ok = tmp_path / "complete_model"
+    d_ok.mkdir()
+    (d_ok / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
+    (d_ok / "tokens.txt").write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+    assert probe_local_asr_status(str(d_ok)) == (True, "files_present_unverified")
+
+    d_gap_tokens = tmp_path / "gap_tokens"
+    d_gap_tokens.mkdir()
+    (d_gap_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
+    gap_lines = [line for idx, line in enumerate(full_lines) if idx != 500]
+    (d_gap_tokens / "tokens.txt").write_text("\n".join(gap_lines) + "\n", encoding="utf-8")
+    ok, detail = probe_local_asr_status(str(d_gap_tokens))
+    assert ok is False
+    assert "不完整" in detail
+
+    # 6. PermissionError on parent iterdir does not crash resolve_local_sensevoice_files.
+    d_unreadable = tmp_path / "unreadable_root"
+    d_unreadable.mkdir()
+    orig_iterdir = pathlib.Path.iterdir
+
+    def _deny_iterdir(self: pathlib.Path) -> object:
+        if self == d_unreadable:
+            raise PermissionError("denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", _deny_iterdir)
+    assert resolve_local_sensevoice_files(str(d_unreadable)) is None
+
+    # 7. Real sherpa_onnx load path rejects gapped tokens.txt BEFORE loading, and runs a silent
+    #    warmup decode on valid tokens.txt to catch runtime decode IndexError before audio.ready.
+    factory_called = False
+
+    class _BrokenWarmupStream:
+        def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
+            return None
+
+    class _BrokenWarmupRecognizer:
+        def create_stream(self) -> _BrokenWarmupStream:
+            return _BrokenWarmupStream()
+
+        def decode_stream(self, _stream: _BrokenWarmupStream) -> None:
+            raise IndexError("token id out of range at /secret/model/tokens.txt")
+
+    def _fake_from_sense_voice(**_kwargs: object) -> _BrokenWarmupRecognizer:
+        nonlocal factory_called
+        factory_called = True
+        return _BrokenWarmupRecognizer()
+
+    fake_sherpa = ModuleType("sherpa_onnx")
+    fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
+        from_sense_voice=_fake_from_sense_voice
+    )
+
+    async def _exercise_warmup() -> None:
+        backend_gap = SenseVoiceLocalASRBackend(model_dir=str(d_gap_tokens))
+        try:
+            with (
+                patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
+                pytest.raises(RuntimeError, match="不完整"),
+            ):
+                await backend_gap.ensure_ready()
+            assert factory_called is False
+        finally:
+            await backend_gap.close()
+
+        backend = SenseVoiceLocalASRBackend(model_dir=str(d_ok))
+        try:
+            expected_err = "本机 SenseVoice 模型加载失败（IndexError）"
+            with (
+                patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
+                pytest.raises(RuntimeError, match=expected_err) as ei,
+            ):
+                await backend.ensure_ready()
+            assert factory_called is True
+            assert "/secret/model" not in str(ei.value)
+            assert backend._recognizer is None
+        finally:
+            await backend.close()
+
+    asyncio.run(_exercise_warmup())
+
+
+def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from mysky.audio import SenseVoiceLocalASRBackend
+
+    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+    voiced = _sine_wave(440.0, 0.2, 0.2)
+
+    async def _exercise() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowStream:
+            def __init__(self) -> None:
+                self.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+            def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
+                return None
+
+        class _SlowRecognizer:
+            def create_stream(self) -> _SlowStream:
+                return _SlowStream()
+
+            def decode_stream(self, stream: _SlowStream) -> None:
+                entered.set()
+                release.wait(timeout=2.0)
+                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+        # 1. Queued transcribe() returns "" and queued ensure_ready() raises RuntimeError on close().
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
+        )
+        t_running = asyncio.create_task(backend.transcribe(voiced))
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        t_queued_tr = asyncio.create_task(backend.transcribe(voiced))
+        t_queued_ready = asyncio.create_task(backend.ensure_ready())
+        await asyncio.sleep(0)
+        await backend.close()
+        release.set()
+
+        assert await t_running == ""
+        assert await t_queued_tr == ""
+        with pytest.raises(RuntimeError, match="Local ASR backend is closed"):
+            await t_queued_ready
+
+        # 2. In-flight ensure_ready() finishing AFTER close() never reports success.
+        load_entered = threading.Event()
+        load_release = threading.Event()
+
+        def _slow_factory(**_kwargs: object) -> _SlowRecognizer:
+            load_entered.set()
+            load_release.wait(timeout=2.0)
+            return _SlowRecognizer()
+
+        backend2 = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=_slow_factory,
+        )
+        t_inflight_ready = asyncio.create_task(backend2.ensure_ready())
+        assert await asyncio.to_thread(load_entered.wait, 2.0)
+        await backend2.close()
+        load_release.set()
+        with pytest.raises(RuntimeError, match="Local ASR backend is closed"):
+            await t_inflight_ready
+
+        # 3. External task.cancel() on an open backend still propagates CancelledError.
+        ext_entered = threading.Event()
+        ext_release = threading.Event()
+
+        class _ExtRecognizer(_SlowRecognizer):
+            def decode_stream(self, stream: _SlowStream) -> None:
+                ext_entered.set()
+                ext_release.wait(timeout=2.0)
+                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+        backend3 = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _ExtRecognizer(),
+        )
+        try:
+            t_hold = asyncio.create_task(backend3.transcribe(voiced))
+            assert await asyncio.to_thread(ext_entered.wait, 2.0)
+            t_cancel = asyncio.create_task(backend3.transcribe(voiced))
+            await asyncio.sleep(0)
+            t_cancel.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_cancel
+            ext_release.set()
+            assert await t_hold == "hello"
+        finally:
+            await backend3.close()
+
+        # 4. Same-tick external task.cancel() followed immediately by close() (Py3.10-safe)
+        #    MUST still propagate asyncio.CancelledError for both transcribe() and ensure_ready().
+        race_entered = threading.Event()
+        race_release = threading.Event()
+
+        class _RaceRecognizer(_SlowRecognizer):
+            def decode_stream(self, stream: _SlowStream) -> None:
+                race_entered.set()
+                race_release.wait(timeout=2.0)
+                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+
+        backend4 = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            recognizer_factory=lambda **_kwargs: _RaceRecognizer(),
+        )
+        t_hold4 = asyncio.create_task(backend4.transcribe(voiced))
+        assert await asyncio.to_thread(race_entered.wait, 2.0)
+        t_race_tr = asyncio.create_task(backend4.transcribe(voiced))
+        t_race_ready = asyncio.create_task(backend4.ensure_ready())
+        await asyncio.sleep(0)
+        t_race_tr.cancel()
+        t_race_ready.cancel()
+        await backend4.close()
+        race_release.set()
+        assert await t_hold4 == ""
+        with pytest.raises(asyncio.CancelledError):
+            await t_race_tr
+        with pytest.raises(asyncio.CancelledError):
+            await t_race_ready
 
     asyncio.run(_exercise())

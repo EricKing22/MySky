@@ -76,6 +76,7 @@ class _RunToken:
         self.event = asyncio.Event()
         self._state_lock = threading.Lock()
         self.barge_in_active: bool = False
+        self.barge_in_hold: bool = False
         self.awaiting_confirmation: bool = False
         self.native_steer_text: str | None = None
         self.steering_queue: list[str] = []
@@ -110,15 +111,30 @@ class _RunToken:
         with self._state_lock:
             if self.flag.is_set():
                 return False
+            if not self.barge_in_active:
+                self.barge_in_hold = False
             self.barge_in_active = True
         self._signal_steer_wakeup()
         return True
+
+    def hold_barge_in(self) -> bool:
+        with self._state_lock:
+            if self.flag.is_set() or not self.barge_in_active:
+                return False
+            self.barge_in_hold = True
+        self._signal_steer_wakeup()
+        return True
+
+    def is_barge_in_held(self) -> bool:
+        with self._state_lock:
+            return bool(self.barge_in_active and self.barge_in_hold)
 
     def resume_after_barge_in(self) -> bool:
         with self._state_lock:
             if self.flag.is_set() or not self.barge_in_active:
                 return False
             self.barge_in_active = False
+            self.barge_in_hold = False
         self._signal_steer_wakeup()
         return True
 
@@ -126,6 +142,7 @@ class _RunToken:
         with self._state_lock:
             was_active = self.barge_in_active
             self.barge_in_active = False
+            self.barge_in_hold = False
             return was_active
 
     def enqueue_steer(self, text: str) -> bool:
@@ -137,6 +154,7 @@ class _RunToken:
                 return False
             self.steering_queue.append(clean)
             self.barge_in_active = False
+            self.barge_in_hold = False
         self._signal_steer_wakeup()
         return True
 
@@ -178,6 +196,7 @@ class _RunToken:
             if self.flag.is_set():
                 return
             self.barge_in_active = False
+            self.barge_in_hold = False
             self.native_steer_text = (text or "").strip()
         self._signal_steer_wakeup()
 
@@ -518,6 +537,14 @@ class MySkyController:
                 token.loop.call_soon_threadsafe(_do_reset)
                 return
         _do_reset()
+
+    def hold_barge_in(self) -> bool:
+        """Hold an active barge-in pause so auto-resume waits for explicit user action."""
+        with self._lock:
+            token = self._active_token
+        if token is None:
+            return False
+        return token.hold_barge_in()
 
     def resume_after_barge_in(self) -> bool:
         """Resume an active run that was paused via `barge_in()`."""
@@ -2113,7 +2140,9 @@ class MySkyController:
                 return reason, ""
 
             wait_timeout: float | None
-            if state.native_draft_pending and state.native_audio_error is None:
+            if (
+                state.native_draft_pending or token.is_barge_in_held()
+            ) and state.native_audio_error is None:
                 wait_timeout = None
             else:
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -2176,7 +2205,7 @@ class MySkyController:
                     return exit_reason, ""
                 if state.native_audio_error is not None:
                     return "audio_error", state.native_audio_error
-                if state.native_draft_pending:
+                if state.native_draft_pending or token.is_barge_in_held():
                     continue
                 return "timeout", ""
 

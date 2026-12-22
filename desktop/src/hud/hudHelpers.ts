@@ -71,7 +71,8 @@ export type VoiceFinalRoute =
   | "start"
   | "draft"
   | "resume"
-  | "ignore";
+  | "ignore"
+  | "defer";
 
 export type BargeInHoldReason = "draft" | "error";
 
@@ -160,6 +161,9 @@ export function decideVoiceFinalRoute(params: {
     Boolean(params.isNoise);
   if (dropped) {
     return canResumeBargeIn ? "resume" : "ignore";
+  }
+  if (params.hasNewerActiveSpeech) {
+    return "defer";
   }
   if (!params.voiceAutoSend) {
     return "draft";

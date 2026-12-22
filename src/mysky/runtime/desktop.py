@@ -27,6 +27,7 @@ from typing import Any, NamedTuple
 
 from PIL import Image
 
+from ..audio import probe_local_asr_status
 from ..protocol import (
     ActionKind,
     DesktopAction,
@@ -581,16 +582,31 @@ def doctor_checks() -> dict[str, Any]:
     """Report OS display/input readiness and safety warnings without mutating system state."""
     system = platform.system().lower()
     warnings: list[str] = []
+    sherpa_installed = _has_module("sherpa_onnx")
+    local_asr_dir = os.environ.get("MYSKY_LOCAL_ASR_MODEL_DIR", "").strip()
+    local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_dir)
+    if not sherpa_installed and local_asr_ready:
+        local_asr_ready = False
+        local_asr_detail = (
+            "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
+        )
     checks: dict[str, Any] = {
         "platform": system,
         "python": sys.version.split()[0],
         "mss_installed": _has_module("mss"),
-        "sherpa_onnx_installed": _has_module("sherpa_onnx"),
+        "sherpa_onnx_installed": sherpa_installed,
+        "local_asr_ready": bool(local_asr_ready),
+        "local_asr_files_present": bool(local_asr_ready),
+        "local_asr_verified": False,
+        "local_asr_detail": str(local_asr_detail),
     }
     if not checks["mss_installed"]:
         warnings.append(
             "mss is not installed; screen capture requires `pip install 'mysky[desktop]'`"
         )
+    voice_channel = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
+    if voice_channel == "local" and not local_asr_ready:
+        warnings.append(f"local ASR not ready (MYSKY_VOICE_CHANNEL=local): {local_asr_detail}")
     if system == "linux":
         checks["display"] = os.environ.get("DISPLAY", "")
         checks["xdotool"] = bool(shutil.which("xdotool"))

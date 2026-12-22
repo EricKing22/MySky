@@ -56,6 +56,7 @@ export interface UseHudVoiceOptions {
   setDispatchError: React.Dispatch<React.SetStateAction<string>>;
   setNotice: React.Dispatch<React.SetStateAction<NoticeItem | null>>;
   onUserUtterance?: (text: string) => void;
+  onVoiceError?: (text: string) => void;
 }
 
 export function useHudVoice(opts: UseHudVoiceOptions) {
@@ -82,6 +83,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     setDispatchError,
     setNotice,
     onUserUtterance,
+    onVoiceError,
   } = opts;
 
   const [micOn, setMicOn] = useState(false);
@@ -109,6 +111,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const captureAbortRef = useRef<AbortController>(new AbortController());
   const pendingUtteranceRef = useRef<PendingUtterance | null>(null);
   const settledUtteranceIdsRef = useRef<Set<string>>(new Set());
+  const openUtteranceIdsRef = useRef<Set<string>>(new Set());
+  const deferredVoiceTextRef = useRef<string>("");
   const activeSpeechUtteranceIdRef = useRef<string | null>(null);
   const poisonedUnidentifiedRef = useRef(false);
   const droppedAudioInFlightRef = useRef(false);
@@ -162,15 +166,21 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     pendingUtteranceRef.current = null;
   }, []);
 
+  const clearDeferredVoiceAction = useCallback(() => {
+    deferredVoiceTextRef.current = "";
+  }, []);
+
   const resetCaptureSessionState = useCallback(() => {
     captureAbortRef.current.abort();
     captureAbortRef.current = new AbortController();
     clearPendingUtterance();
+    clearDeferredVoiceAction();
     settledUtteranceIdsRef.current.clear();
+    openUtteranceIdsRef.current.clear();
     activeSpeechUtteranceIdRef.current = null;
     poisonedUnidentifiedRef.current = false;
     droppedAudioInFlightRef.current = false;
-  }, [clearPendingUtterance]);
+  }, [clearDeferredVoiceAction, clearPendingUtterance]);
 
   const clearBargeInState = useCallback(() => {
     bargeInActiveRef.current = false;
@@ -219,8 +229,29 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     [clearBargeInState, clientRef, statusRef],
   );
 
+  const preserveBargeInHoldOnError = useCallback((): boolean => {
+    const statusNowActive = Boolean(statusRef.current?.active);
+    const sameBargeInRun =
+      bargeInRunIdRef.current === null ||
+      statusRef.current?.run_id === undefined ||
+      bargeInRunIdRef.current === statusRef.current?.run_id;
+    const shouldHold = Boolean(statusNowActive && bargeInActiveRef.current && sameBargeInRun);
+    if (shouldHold) {
+      bargeInHoldReasonRef.current = "error";
+      const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
+      clientRef.current?.holdBargeIn(effectiveRunId, "error");
+    }
+    return shouldHold;
+  }, [clientRef, statusRef]);
+
   const resumeBargeInIfIdleSpeech = useCallback((): boolean => {
-    if (activeSpeechUtteranceIdRef.current) return false;
+    if (
+      activeSpeechUtteranceIdRef.current ||
+      openUtteranceIdsRef.current.size > 0 ||
+      deferredVoiceTextRef.current
+    ) {
+      return false;
+    }
     return resumeBargeInIfNeeded();
   }, [resumeBargeInIfNeeded]);
 
@@ -233,9 +264,21 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const teardownAudio = useCallback(
     (teardownOpts?: { graceful?: boolean; stoppingTask?: boolean }) => {
       const graceful = Boolean(teardownOpts?.graceful);
-      if (drainingStreamRef.current) {
-        drainingStreamRef.current.closeImmediate();
+      const draining = drainingStreamRef.current;
+      const hadUnresolvedBeforeTeardown = Boolean(
+        !graceful &&
+          !teardownOpts?.stoppingTask &&
+          (pendingUtteranceRef.current ||
+            deferredVoiceTextRef.current ||
+            openUtteranceIdsRef.current.size > 0 ||
+            activeSpeechUtteranceIdRef.current ||
+            draining?.hasPendingDrain() ||
+            draining?.hasUnfinalizedSpeech() ||
+            audioStreamRef.current?.hasUnfinalizedSpeech()),
+      );
+      if (draining) {
         drainingStreamRef.current = null;
+        draining.closeImmediate();
       }
       audioRef.current?.stop({ flushTail: graceful });
       audioRef.current = null;
@@ -244,7 +287,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       let gracefulDrainActive = false;
       if (stream) {
         if (graceful) {
-          gracefulDrainActive = stream.close({ graceful: true, drainTimeoutMs: 1200 });
+          gracefulDrainActive = stream.close({ graceful: true, drainTimeoutMs: 3000 });
           if (gracefulDrainActive) {
             drainingStreamRef.current = stream;
           }
@@ -254,6 +297,15 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       }
       if (!graceful) {
         resetCaptureSessionState();
+      }
+      if (hadUnresolvedBeforeTeardown) {
+        const wasAlreadyHeld = Boolean(bargeInHoldReasonRef.current);
+        const preservedPause = preserveBargeInHoldOnError();
+        if (preservedPause && !wasAlreadyHeld) {
+          const msg = "语音尚未收尾已中断，任务已保持暂停，请重试、改用文字或手动继续";
+          showToast(msg, 3400, { tone: "error" });
+          onVoiceError?.(msg);
+        }
       }
       resumeBargeInIfNeeded({
         stoppingTask: teardownOpts?.stoppingTask,
@@ -271,7 +323,15 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearRecognized();
       }
     },
-    [clearRecognized, clearUserSpeaking, resetCaptureSessionState, resumeBargeInIfNeeded],
+    [
+      clearRecognized,
+      clearUserSpeaking,
+      onVoiceError,
+      preserveBargeInHoldOnError,
+      resetCaptureSessionState,
+      resumeBargeInIfNeeded,
+      showToast,
+    ],
   );
 
   const resolvePartialIntervalMs = useCallback(
@@ -285,6 +345,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const resetForStop = useCallback(
     (stopOpts?: { keepMic?: boolean }) => {
       clearPendingUtterance();
+      clearDeferredVoiceAction();
       clearBargeInState();
       clearUserSpeaking();
       if (stopOpts?.keepMic) {
@@ -298,6 +359,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     },
     [
       clearBargeInState,
+      clearDeferredVoiceAction,
       clearPendingUtterance,
       clearRecognized,
       clearUserSpeaking,
@@ -351,9 +413,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const triggerVoiceEmergencyStop = useCallback(
     (stopOpts: { utteranceId?: string; chunkTruncated?: boolean; fromPartial?: boolean }) => {
       clearPendingUtterance();
+      clearDeferredVoiceAction();
       clearBargeInState();
       setLivePartial("");
       if (stopOpts.utteranceId) {
+        openUtteranceIdsRef.current.delete(stopOpts.utteranceId);
         markUtteranceSettled(stopOpts.utteranceId);
       } else if (stopOpts.fromPartial || stopOpts.chunkTruncated) {
         poisonedUnidentifiedRef.current = true;
@@ -383,6 +447,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     },
     [
       clearBargeInState,
+      clearDeferredVoiceAction,
       clearPendingUtterance,
       clientRef,
       markUtteranceSettled,
@@ -395,20 +460,108 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     ],
   );
 
+  const dispatchResolvedVoiceText = useCallback(
+    (combinedText: string, payload: AudioFinalPayload) => {
+      const clean = combinedText.trim();
+      if (!clean) return;
+      const resolvedRoute = decideVoiceFinalRoute({
+        text: clean,
+        statusActive: Boolean(statusRef.current?.active),
+        bargeInActive: bargeInActiveRef.current,
+        voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
+        isStop: isEmergencyStopUtterance(clean),
+        suppressed: false,
+        appliedSteer: false,
+        isNoise: isIdleVoiceNoise(clean),
+        holdReason: bargeInHoldReasonRef.current,
+        hasNewerActiveSpeech: false,
+        bargeInRunId: bargeInRunIdRef.current,
+        currentRunId: statusRef.current?.run_id,
+      });
+      if (resolvedRoute === "stop") {
+        triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId });
+        return;
+      }
+      if (resolvedRoute === "resume") {
+        resumeBargeInIfNeeded();
+        return;
+      }
+      if (resolvedRoute === "ignore") {
+        return;
+      }
+      if (resolvedRoute === "draft") {
+        if (statusRef.current?.active && bargeInActiveRef.current) {
+          const sameBargeInRun =
+            bargeInRunIdRef.current === null ||
+            statusRef.current?.run_id === undefined ||
+            bargeInRunIdRef.current === statusRef.current?.run_id;
+          if (sameBargeInRun) {
+            bargeInHoldReasonRef.current = "draft";
+            const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
+            clientRef.current?.holdBargeIn(effectiveRunId, "draft");
+          }
+        }
+        setInput(clean);
+        if (bargeInActiveRef.current && micOnRef.current) {
+          setVoiceHint(BARGE_IN_DRAFT_HINT);
+        }
+        expandHud({ focus: true });
+        scheduleDomFocus(() => inputRef.current?.focus(), 60);
+        return;
+      }
+      if (resolvedRoute === "steer") {
+        if (steerGoal(clean)) {
+          showRecognized(clean, 3000);
+        }
+        return;
+      }
+      showRecognized(clean, 3000);
+      submitGoal(clean);
+    },
+    [
+      clientRef,
+      expandHud,
+      inputRef,
+      resumeBargeInIfNeeded,
+      scheduleDomFocus,
+      setInput,
+      settingsRef,
+      showRecognized,
+      statusRef,
+      steerGoal,
+      submitGoal,
+      triggerVoiceEmergencyStop,
+    ],
+  );
+
   const handleFinalVoiceText = useCallback(
     (payload: AudioFinalPayload) => {
       const text = payload.text.trim();
-      if (
-        !payload.chunkTruncated &&
-        payload.utteranceId &&
-        activeSpeechUtteranceIdRef.current === payload.utteranceId
-      ) {
-        activeSpeechUtteranceIdRef.current = null;
+      if (!payload.chunkTruncated && payload.utteranceId) {
+        openUtteranceIdsRef.current.delete(payload.utteranceId);
+        if (activeSpeechUtteranceIdRef.current === payload.utteranceId) {
+          activeSpeechUtteranceIdRef.current = null;
+        }
+      }
+      let hasOtherOpenUtterance = false;
+      for (const id of openUtteranceIdsRef.current) {
+        if (id !== payload.utteranceId) {
+          hasOtherOpenUtterance = true;
+          break;
+        }
       }
       const hasNewerActiveSpeech = Boolean(
-        activeSpeechUtteranceIdRef.current &&
-          activeSpeechUtteranceIdRef.current !== payload.utteranceId,
+        hasOtherOpenUtterance ||
+          (activeSpeechUtteranceIdRef.current &&
+            activeSpeechUtteranceIdRef.current !== payload.utteranceId),
       );
+      const flushDeferredIfSettled = (): boolean => {
+        if (hasNewerActiveSpeech || !deferredVoiceTextRef.current) return false;
+        const pendingText = deferredVoiceTextRef.current;
+        deferredVoiceTextRef.current = "";
+        dispatchResolvedVoiceText(pendingText, payload);
+        return true;
+      };
       const resumeIfDiscarded = (discardOpts?: { audioIncomplete?: boolean }) => {
         if (payload.utteranceId && activeSpeechUtteranceIdRef.current === payload.utteranceId) {
           activeSpeechUtteranceIdRef.current = null;
@@ -449,6 +602,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       // auto-resumes a paused barge-in task. Keep any active barge-in pause intact and alert user.
       if (payload.error) {
         clearPendingUtterance();
+        clearDeferredVoiceAction();
         setLivePartial("");
         if (payload.utteranceId) {
           markUtteranceSettled(payload.utteranceId);
@@ -456,9 +610,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           poisonedUnidentifiedRef.current = true;
         }
         const statusNowActive = Boolean(statusRef.current?.active);
-        if (statusNowActive && bargeInActiveRef.current) {
-          bargeInHoldReasonRef.current = "error";
-        }
+        preserveBargeInHoldOnError();
         const errorRoute = decideVoiceFinalRoute({
           text,
           statusActive: statusNowActive,
@@ -474,14 +626,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           currentRunId: statusRef.current?.run_id,
         });
         if (errorRoute === "ignore") {
-          showToast(
-            formatAudioFinalErrorToast(payload.error, {
-              statusActive: statusNowActive,
-              bargeInActive: bargeInActiveRef.current,
-            }),
-            3200,
-            { tone: "warn" },
-          );
+          const errMsg = formatAudioFinalErrorToast(payload.error, {
+            statusActive: statusNowActive,
+            bargeInActive: bargeInActiveRef.current,
+          });
+          showToast(errMsg, 3200, { tone: "warn" });
+          onVoiceError?.(errMsg);
         }
         return;
       }
@@ -492,6 +642,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearPendingUtterance();
         setLivePartial("");
         markUtteranceSettled(payload.utteranceId);
+        if (flushDeferredIfSettled()) {
+          return;
+        }
         const suppressedRoute = decideVoiceFinalRoute({
           text,
           statusActive: Boolean(statusRef.current?.active),
@@ -515,6 +668,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       // mid-utterance WS backpressure (emergency stops were already honored above).
       if (payload.audioIncomplete) {
         clearPendingUtterance();
+        clearDeferredVoiceAction();
         setLivePartial("");
         if (payload.utteranceId) {
           markUtteranceSettled(payload.utteranceId);
@@ -532,11 +686,15 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           clearPendingUtterance();
         }
         setLivePartial("");
+        if (flushDeferredIfSettled()) {
+          return;
+        }
         resumeIfDiscarded();
         return;
       }
       if (!payload.utteranceId && poisonedUnidentifiedRef.current) {
         clearPendingUtterance();
+        clearDeferredVoiceAction();
         setLivePartial("");
         if (!payload.chunkTruncated) {
           poisonedUnidentifiedRef.current = false;
@@ -550,6 +708,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (droppedAudioInFlightRef.current) {
         droppedAudioInFlightRef.current = false;
         clearPendingUtterance();
+        clearDeferredVoiceAction();
         setLivePartial("");
         if (payload.utteranceId) {
           markUtteranceSettled(payload.utteranceId);
@@ -572,16 +731,23 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         markUtteranceSettled(merged.abandonedPrevKey);
       }
       if (!merged.ok) {
+        clearDeferredVoiceAction();
         markUtteranceSettled(payload.utteranceId);
         setLivePartial("");
-        showToast(
+        const preservedPause = preserveBargeInHoldOnError();
+        const msg =
           merged.reason === "missing_chunk"
-            ? "语音分段丢失，请重新口述"
-            : "语音指令过长，请分段下达",
-          merged.reason === "missing_chunk" ? 2800 : 3000,
-          { tone: "warn" },
-        );
-        resumeIfDiscarded();
+            ? preservedPause
+              ? "语音分段丢失，任务已保持暂停，请重新口述、改用文字或手动继续"
+              : "语音分段丢失，请重新口述"
+            : preservedPause
+              ? "语音指令过长，任务已保持暂停，请分段重说、改用文字或手动继续"
+              : "语音指令过长，请分段下达";
+        showToast(msg, preservedPause ? 3400 : 3000, { tone: preservedPause ? "error" : "warn" });
+        onVoiceError?.(msg);
+        if (!preservedPause) {
+          resumeIfDiscarded();
+        }
         return;
       }
       if (merged.abandonedPrevKey) {
@@ -591,26 +757,39 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (payload.chunkTruncated) {
         const timer = window.setTimeout(() => {
           pendingUtteranceRef.current = null;
+          clearDeferredVoiceAction();
           markUtteranceSettled(payload.utteranceId);
-          if (payload.utteranceId && activeSpeechUtteranceIdRef.current === payload.utteranceId) {
-            activeSpeechUtteranceIdRef.current = null;
+          if (payload.utteranceId) {
+            openUtteranceIdsRef.current.delete(payload.utteranceId);
+            if (activeSpeechUtteranceIdRef.current === payload.utteranceId) {
+              activeSpeechUtteranceIdRef.current = null;
+            }
           }
           setLivePartial("");
-          showToast("长语音接收超时，未执行，请重试", 3000, { tone: "warn" });
-          const timeoutRoute = decideVoiceFinalRoute({
-            text: "",
-            statusActive: Boolean(statusRef.current?.active),
-            bargeInActive: bargeInActiveRef.current,
-            voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-            isStop: false,
-            discarded: true,
-            holdReason: bargeInHoldReasonRef.current,
-            hasNewerActiveSpeech: Boolean(activeSpeechUtteranceIdRef.current),
-            bargeInRunId: bargeInRunIdRef.current,
-            currentRunId: statusRef.current?.run_id,
-          });
-          if (timeoutRoute === "resume") {
-            resumeBargeInIfNeeded();
+          const preservedPause = preserveBargeInHoldOnError();
+          const msg = preservedPause
+            ? "长语音接收超时，任务已保持暂停，请重试、改用文字或手动继续"
+            : "长语音接收超时，未执行，请重试";
+          showToast(msg, 3400, { tone: preservedPause ? "error" : "warn" });
+          onVoiceError?.(msg);
+          if (!preservedPause) {
+            const timeoutRoute = decideVoiceFinalRoute({
+              text: "",
+              statusActive: Boolean(statusRef.current?.active),
+              bargeInActive: bargeInActiveRef.current,
+              voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
+              isStop: false,
+              discarded: true,
+              holdReason: bargeInHoldReasonRef.current,
+              hasNewerActiveSpeech: Boolean(
+                activeSpeechUtteranceIdRef.current || openUtteranceIdsRef.current.size > 0,
+              ),
+              bargeInRunId: bargeInRunIdRef.current,
+              currentRunId: statusRef.current?.run_id,
+            });
+            if (timeoutRoute === "resume") {
+              resumeBargeInIfNeeded();
+            }
           }
         }, UTTERANCE_CHUNK_TTL_MS);
         pendingUtteranceRef.current = {
@@ -646,7 +825,14 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
 
       markUtteranceSettled(payload.utteranceId);
 
+      if (route === "defer") {
+        deferredVoiceTextRef.current = deferredVoiceTextRef.current
+          ? `${deferredVoiceTextRef.current} ${finalText}`
+          : finalText;
+        return;
+      }
       if (route === "ack_applied") {
+        clearDeferredVoiceAction();
         clearBargeInState();
         if (finalText) {
           clearToast();
@@ -657,51 +843,35 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         return;
       }
-      if (route === "resume") {
-        resumeBargeInIfNeeded();
-        return;
-      }
-      if (route === "ignore") {
-        return;
-      }
-      if (route === "draft") {
-        if (statusRef.current?.active && bargeInActiveRef.current) {
-          bargeInHoldReasonRef.current = "draft";
+      if (route === "resume" || route === "ignore") {
+        if (flushDeferredIfSettled()) {
+          return;
         }
-        setInput(finalText);
-        if (bargeInActiveRef.current && micOnRef.current) {
-          setVoiceHint(BARGE_IN_DRAFT_HINT);
-        }
-        expandHud({ focus: true });
-        scheduleDomFocus(() => inputRef.current?.focus(), 60);
-        return;
-      }
-      if (route === "steer") {
-        if (steerGoal(finalText)) {
-          showRecognized(finalText, 3000);
+        if (route === "resume") {
+          resumeBargeInIfNeeded();
         }
         return;
       }
-      showRecognized(finalText, 3000);
-      submitGoal(finalText);
+      const pendingText = deferredVoiceTextRef.current;
+      deferredVoiceTextRef.current = "";
+      const combinedText = pendingText ? `${pendingText} ${finalText}` : finalText;
+      dispatchResolvedVoiceText(combinedText, payload);
     },
     [
       clearBargeInState,
+      clearDeferredVoiceAction,
       clearPendingUtterance,
       clearToast,
-      expandHud,
-      inputRef,
+      dispatchResolvedVoiceText,
       markUtteranceSettled,
       onUserUtterance,
+      onVoiceError,
+      preserveBargeInHoldOnError,
       resumeBargeInIfNeeded,
-      scheduleDomFocus,
-      setInput,
       settingsRef,
       showRecognized,
       showToast,
       statusRef,
-      steerGoal,
-      submitGoal,
       triggerVoiceEmergencyStop,
     ],
   );
@@ -726,21 +896,85 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       return;
     }
 
-    // Abort any prior draining audio session before opening a fresh microphone capture.
-    if (drainingStreamRef.current) {
-      drainingStreamRef.current.closeImmediate();
-      drainingStreamRef.current = null;
-      resumeBargeInIfNeeded();
+    // Let any in-flight graceful drain finish settling (stop / steer / draft / noise resume /
+    // error hold) before opening a fresh microphone capture, so rapidly turning the mic off and
+    // back on never drops a trailing stop/correction or fires a premature `task.resume`.
+    const draining = drainingStreamRef.current;
+    let waitedForDrain = false;
+    if (draining) {
+      const mustWaitForDrain = Boolean(
+        draining.hasPendingDrain() ||
+          draining.hasUnfinalizedSpeech() ||
+          bargeInActiveRef.current ||
+          pendingUtteranceRef.current ||
+          deferredVoiceTextRef.current ||
+          openUtteranceIdsRef.current.size > 0 ||
+          activeSpeechUtteranceIdRef.current,
+      );
+      if (mustWaitForDrain) {
+        waitedForDrain = true;
+        const drainSignal = captureAbortRef.current.signal;
+        micStartingRef.current = true;
+        setMicStarting(true);
+        setDispatchError("");
+        setVoiceHint("等待语音收尾…");
+        await draining.whenDrained();
+        const latestVoiceChannel: string | undefined = settingsRef.current?.voice_channel;
+        if (
+          drainSignal.aborted ||
+          !micStartingRef.current ||
+          audioStreamRef.current ||
+          audioRef.current ||
+          latestVoiceChannel === "off"
+        ) {
+          if (micStartingRef.current && !micOnRef.current) {
+            micStartingRef.current = false;
+            setMicStarting(false);
+          }
+          return;
+        }
+      }
+      if (drainingStreamRef.current) {
+        const leftover = drainingStreamRef.current;
+        drainingStreamRef.current = null;
+        const hadUnresolved = Boolean(
+          leftover.hasPendingDrain() ||
+            leftover.hasUnfinalizedSpeech() ||
+            pendingUtteranceRef.current ||
+            deferredVoiceTextRef.current ||
+            openUtteranceIdsRef.current.size > 0 ||
+            activeSpeechUtteranceIdRef.current,
+        );
+        leftover.closeImmediate();
+        if (hadUnresolved) {
+          const preservedPause = preserveBargeInHoldOnError();
+          if (preservedPause) {
+            const msg = "上一条语音尚未收尾，任务已保持暂停，请重新口述、改用文字或手动继续";
+            showToast(msg, 3400, { tone: "error" });
+            onVoiceError?.(msg);
+          }
+        } else if (!waitedForDrain) {
+          resumeBargeInIfNeeded();
+        }
+      }
     }
     resetCaptureSessionState();
 
     stopSpeech();
     micStartingRef.current = true;
     setMicStarting(true);
-    clearToast();
+    if (!waitedForDrain) {
+      clearToast();
+    }
     setDispatchError("");
     setNotice((prev) => (prev?.kind === "error" ? null : prev));
-    setVoiceHint("聆听中");
+    setVoiceHint(
+      bargeInHoldReasonRef.current === "draft"
+        ? BARGE_IN_DRAFT_HINT
+        : bargeInActiveRef.current
+          ? BARGE_IN_VOICE_HINT
+          : "聆听中",
+    );
 
     const signal = captureAbortRef.current.signal;
     let preStreamPromise: Promise<{ stream?: MediaStream; error?: string }> | null = null;
@@ -836,13 +1070,22 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             statusRef.current?.active && statusRef.current?.state === "running",
           );
           handle?.setActive(running, ttsSpeakingRef.current, resolvePartialIntervalMs());
-          setVoiceHint("聆听中");
+          setVoiceHint(
+            bargeInHoldReasonRef.current === "draft"
+              ? BARGE_IN_DRAFT_HINT
+              : bargeInActiveRef.current
+                ? BARGE_IN_VOICE_HINT
+                : "聆听中",
+          );
         } else {
           teardownAudio({ graceful: false });
         }
       },
       onSpeechStart: (_isBargeIn, utteranceId) => {
         if (signal.aborted) return;
+        if (utteranceId) {
+          openUtteranceIdsRef.current.add(utteranceId);
+        }
         activeSpeechUtteranceIdRef.current = utteranceId ?? null;
         pulseUserSpeaking(900);
         stopSpeech();
@@ -851,18 +1094,24 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           bargeInActive: bargeInActiveRef.current,
         });
         if (speechAction === "barge_in" && clientRef.current?.bargeIn()) {
+          const runId =
+            typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
           bargeInActiveRef.current = true;
           bargeInHoldReasonRef.current = null;
-          bargeInRunIdRef.current =
-            typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
+          bargeInRunIdRef.current = runId;
           setBargeInActive(true);
+          if (runId !== null) {
+            clientRef.current?.holdBargeIn(runId, "speech");
+          }
         }
         setVoiceHint(bargeInActiveRef.current ? BARGE_IN_VOICE_HINT : "聆听中…");
       },
       onBackpressureDrop: () => {
         if (signal.aborted) return;
+        clearDeferredVoiceAction();
         const activeUid = activeSpeechUtteranceIdRef.current;
         if (activeUid) {
+          openUtteranceIdsRef.current.delete(activeUid);
           markUtteranceSettled(activeUid);
           activeSpeechUtteranceIdRef.current = null;
           droppedAudioInFlightRef.current = false;
@@ -877,6 +1126,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       onBackpressureRecovered: () => {
         if (signal.aborted) return;
         droppedAudioInFlightRef.current = false;
+        openUtteranceIdsRef.current.clear();
         activeSpeechUtteranceIdRef.current = null;
       },
       onPartial: (text, utteranceId, audioIncomplete) => {
@@ -889,6 +1139,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           return;
         }
         if (audioIncomplete) {
+          if (utteranceId) {
+            openUtteranceIdsRef.current.delete(utteranceId);
+          }
           markUtteranceSettled(utteranceId);
           if (utteranceId && activeSpeechUtteranceIdRef.current === utteranceId) {
             activeSpeechUtteranceIdRef.current = null;
@@ -902,6 +1155,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           return;
         }
         if (utteranceId) {
+          openUtteranceIdsRef.current.add(utteranceId);
           activeSpeechUtteranceIdRef.current = utteranceId;
         }
         pulseUserSpeaking(1100);
@@ -911,21 +1165,56 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       },
       onFinal: (payload) => {
         if (signal.aborted) return;
-        if (!payload.chunkTruncated && drainingStreamRef.current === handle) {
+        if (
+          !payload.chunkTruncated &&
+          drainingStreamRef.current === handle &&
+          !handle?.hasPendingDrain()
+        ) {
           drainingStreamRef.current = null;
         }
-        if (!payload.chunkTruncated) {
+        handleFinalVoiceText(payload);
+        if (!payload.chunkTruncated && openUtteranceIdsRef.current.size === 0) {
           setLivePartial("");
           clearUserSpeaking();
         }
-        handleFinalVoiceText(payload);
         if (!payload.chunkTruncated && micOnRef.current && !bargeInActiveRef.current) {
           setVoiceHint("聆听中");
         }
       },
-      onUnavailable: (detail) => {
+      onFlushed: (info) => {
         const isCurrentOrDraining =
           audioStreamRef.current === handle || drainingStreamRef.current === handle;
+        if (!isCurrentOrDraining) return;
+        if (drainingStreamRef.current === handle) {
+          drainingStreamRef.current = null;
+        }
+        const hadDeferred = Boolean(deferredVoiceTextRef.current);
+        const hadPendingChunk = Boolean(pendingUtteranceRef.current);
+        clearDeferredVoiceAction();
+        if (hadPendingChunk) {
+          clearPendingUtterance();
+          setLivePartial("");
+        }
+        openUtteranceIdsRef.current.clear();
+        activeSpeechUtteranceIdRef.current = null;
+        if (hadDeferred || hadPendingChunk || info.hadUnfinalizedSpeech) {
+          const preservedPause = preserveBargeInHoldOnError();
+          const msg = preservedPause
+            ? "语音收尾异常，任务已保持暂停，请重试、改用文字或手动继续"
+            : "语音收尾异常，未执行未确认指令，请重试";
+          showToast(msg, 3400, { tone: preservedPause ? "error" : "warn" });
+          onVoiceError?.(msg);
+          return;
+        }
+        resumeBargeInIfNeeded();
+      },
+      onUnavailable: (detail, source) => {
+        const isCurrentOrDraining =
+          audioStreamRef.current === handle || drainingStreamRef.current === handle;
+        if (!isCurrentOrDraining) return;
+        clearDeferredVoiceAction();
+        openUtteranceIdsRef.current.clear();
+        activeSpeechUtteranceIdRef.current = null;
         if (drainingStreamRef.current === handle) {
           drainingStreamRef.current = null;
         }
@@ -933,39 +1222,82 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           clearPendingUtterance();
           setLivePartial("");
         }
+        const preservedPause = preserveBargeInHoldOnError();
+        const fallbackDetail =
+          source === "transcript.error" ? "语音识别失败，请重试" : "语音服务暂不可用";
+        const toastMsg = preservedPause
+          ? "语音识别失败，任务已保持暂停，请重试或改用文字"
+          : detail || fallbackDetail;
+        const toastMs = preservedPause ? 3600 : 3200;
         if (audioStreamRef.current === handle) {
           teardownAudio({ graceful: false });
-          showToast(detail || "语音服务暂不可用", 3200, { tone: "error" });
-        } else if (isCurrentOrDraining) {
+        } else {
           resumeBargeInIfNeeded();
         }
+        showToast(toastMsg, toastMs, { tone: "error" });
+        onVoiceError?.(toastMsg);
       },
-      onClose: () => {
+      onClose: (info) => {
         const isCurrentOrDraining =
           audioStreamRef.current === handle || drainingStreamRef.current === handle;
+        if (!isCurrentOrDraining) return;
+        const hadDeferred = Boolean(deferredVoiceTextRef.current);
+        const hadPendingChunk = Boolean(pendingUtteranceRef.current);
+        const hadLocalOpenSpeech =
+          openUtteranceIdsRef.current.size > 0 || Boolean(activeSpeechUtteranceIdRef.current);
+        const unresolvedSpeech = Boolean(
+          info?.hadUnfinalizedSpeech || hadDeferred || hadPendingChunk || hadLocalOpenSpeech,
+        );
+        clearDeferredVoiceAction();
+        openUtteranceIdsRef.current.clear();
+        activeSpeechUtteranceIdRef.current = null;
         if (drainingStreamRef.current === handle) {
           drainingStreamRef.current = null;
         }
         if (pendingUtteranceRef.current) {
           clearPendingUtterance();
           setLivePartial("");
-          showToast("语音连接断开，长语音未完整接收，已取消", 3000, { tone: "warn" });
+          if (!info?.timedOut && !unresolvedSpeech) {
+            showToast("语音连接断开，长语音未完整接收，已取消", 3000, { tone: "warn" });
+          }
+        }
+        if (unresolvedSpeech) {
+          const preservedPause = preserveBargeInHoldOnError();
+          const msg = info?.timedOut
+            ? preservedPause
+              ? "语音收尾超时，任务已保持暂停，请重试、改用文字或手动继续"
+              : "语音收尾超时，未执行未确认指令，请重试"
+            : preservedPause
+              ? "语音连接中断，任务已保持暂停，请重试、改用文字或手动继续"
+              : "语音连接断开，未执行未确认指令，请重试";
+          showToast(msg, 3600, { tone: preservedPause ? "error" : "warn" });
+          onVoiceError?.(msg);
+          if (audioStreamRef.current === handle) {
+            audioStreamRef.current = null;
+            teardownAudio({ graceful: false });
+          } else {
+            resumeBargeInIfNeeded();
+          }
+          return;
         }
         if (audioStreamRef.current === handle) {
           audioStreamRef.current = null;
           if (audioRef.current || micStartingRef.current) {
             teardownAudio({ graceful: false });
-            showToast("语音已断开，请重试", 3200, { tone: "error" });
+            const msg = "语音已断开，请重试";
+            showToast(msg, 3200, { tone: "error" });
+            onVoiceError?.(msg);
           } else {
             resumeBargeInIfNeeded();
           }
-        } else if (isCurrentOrDraining) {
+        } else {
           resumeBargeInIfNeeded();
         }
       },
     });
     audioStreamRef.current = handle;
   }, [
+    clearDeferredVoiceAction,
     clearPendingUtterance,
     clearRecognized,
     clearToast,
@@ -974,8 +1306,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     expandHud,
     handleFinalVoiceText,
     markUtteranceSettled,
+    onVoiceError,
+    preserveBargeInHoldOnError,
     pulseUserSpeaking,
     resetCaptureSessionState,
+    resolvePartialIntervalMs,
     resumeBargeInIfNeeded,
     setDispatchError,
     setNotice,

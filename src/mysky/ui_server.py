@@ -243,6 +243,22 @@ def _normalize_action_format(raw: Any) -> str:
     return "json"
 
 
+_LOCAL_ASR_SAFE_PREFIXES: tuple[str, ...] = ("未安装", "未找到", "本机")
+
+
+def _sanitize_local_asr_error(exc: Exception) -> str:
+    """Preserve explicit Chinese local-ASR guidance while redacting unexpected internal paths."""
+    raw = str(exc).strip()
+    if (
+        raw
+        and raw.startswith(_LOCAL_ASR_SAFE_PREFIXES)
+        and "/" not in raw.replace("~/.cache/mysky/models/", "")
+        and "\\" not in raw
+    ):
+        return raw
+    return f"本机语音识别未就绪（{type(exc).__name__}）"
+
+
 def _sanitize_error_detail(exc: Exception) -> str:
     """Return a concise error summary without leaking URLs or credential substrings."""
     if isinstance(exc, httpx.TimeoutException):
@@ -837,6 +853,8 @@ class UiControlHub:
         self._local_asr_override = local_asr
         self._local_asr: ASRBackend | None = None
         self._local_asr_lock = asyncio.Lock()
+        self._closed: bool = False
+        self._prewarm_task: asyncio.Task[None] | None = None
         self._trace_verbose = (
             _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
         )
@@ -1026,11 +1044,42 @@ class UiControlHub:
     def audio_settings(self) -> AudioSettings:
         return self._base_settings.audio
 
+    def prewarm_local_asr_background(self) -> None:
+        """Warm up the on-device SenseVoice model in the background without blocking startup."""
+        if (
+            self._closed
+            or self._local_asr_override is not None
+            or self._local_asr is not None
+            or (self._prewarm_task is not None and not self._prewarm_task.done())
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _prewarm() -> None:
+            with contextlib.suppress(Exception):
+                await self.get_local_asr()
+
+        task = loop.create_task(_prewarm())
+        self._prewarm_task = task
+
+        def _clear_task(done_task: asyncio.Task[None]) -> None:
+            if self._prewarm_task is done_task:
+                self._prewarm_task = None
+
+        task.add_done_callback(_clear_task)
+
     async def get_local_asr(self) -> ASRBackend:
         """Return the cached on-device ASR backend, loading SenseVoice on first use."""
+        if self._closed:
+            raise RuntimeError("UI hub is closed")
         if self._local_asr_override is not None:
             return self._local_asr_override
         async with self._local_asr_lock:
+            if self._closed:
+                raise RuntimeError("UI hub is closed")
             if self._local_asr is not None:
                 return self._local_asr
             cfg = self._base_settings.audio
@@ -1041,9 +1090,12 @@ class UiControlHub:
             )
             try:
                 await backend.ensure_ready()
-            except Exception:
+            except BaseException:
                 await backend.close()
                 raise
+            if self._closed:
+                await backend.close()
+                raise RuntimeError("UI hub is closed")
             self._local_asr = backend
             return backend
 
@@ -1645,6 +1697,24 @@ class UiControlHub:
         await self._broadcast_status()
         return True
 
+    async def hold_barge_in(
+        self,
+        *,
+        run_id: int | None = None,
+        reason: str = "error",
+        require_run_id: bool = False,
+    ) -> bool:
+        """Pin an active barge-in pause (disabling auto-resume) for the matching run."""
+        _ = reason
+        ctrl = self._controller
+        if ctrl is None or self._state == "idle" or not self._barge_in:
+            return False
+        if require_run_id and run_id is None:
+            return False
+        if run_id is not None and run_id != self._run_id:
+            return False
+        return bool(ctrl.hold_barge_in())
+
     async def resume_after_barge_in(self) -> bool:
         """Resume an active task paused by `barge_in()`."""
         ctrl = self._controller
@@ -1819,12 +1889,20 @@ class UiControlHub:
             await self._finalize_worker_run(run_id)
 
     async def close(self) -> None:
+        self._closed = True
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm is not None and not prewarm.done():
+            prewarm.cancel()
+            with contextlib.suppress(BaseException):
+                await prewarm
         await self.stop_goal("shutdown")
-        if self._local_asr is not None:
-            asr_to_close = self._local_asr
-            self._local_asr = None
-            with contextlib.suppress(Exception):
-                await asr_to_close.close()
+        async with self._local_asr_lock:
+            if self._local_asr is not None:
+                asr_to_close = self._local_asr
+                self._local_asr = None
+                with contextlib.suppress(Exception):
+                    await asr_to_close.close()
 
 
 _SETTINGS_CONFLICT_DETAILS: dict[str, str] = {
@@ -1940,6 +2018,8 @@ async def _update_settings_response(ctx: _UiAppContext, patch: UiSettingsPatch) 
             )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await ctx.hub.broadcast_settings()
+    if updated.voice_channel == "local":
+        ctx.hub.prewarm_local_asr_background()
     return JSONResponse(updated.public_dict())
 
 
@@ -2098,6 +2178,14 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
         await ctx.hub.stop_goal(reason, cancel_req_id=cancel_req_id)
     elif mtype == "task.barge_in":
         await ctx.hub.barge_in()
+    elif mtype == "task.barge_in_hold":
+        raw_run_id = msg.get("run_id")
+        if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool):
+            raw_reason = msg.get("reason")
+            reason = raw_reason.strip()[:40] if isinstance(raw_reason, str) else "error"
+            await ctx.hub.hold_barge_in(
+                run_id=raw_run_id, reason=reason or "error", require_run_id=True
+            )
     elif mtype == "task.resume":
         await ctx.hub.resume_after_barge_in()
     elif mtype == "task.steer":
@@ -2411,13 +2499,15 @@ async def _run_local_asr_loop(
     try:
         local_asr = await ctx.hub.get_local_asr()
     except Exception as exc:
-        detail = str(exc).strip() or f"本机语音识别未就绪（{type(exc).__name__}）"
+        detail = _sanitize_local_asr_error(exc)
         await _send_audio_json(ws, send_lock, {"type": "audio.error", "detail": detail})
         return
 
     gate = AudioGatePipeline(settings=audio_cfg)
 
     async def _send_locked(payload: dict[str, Any]) -> None:
+        if payload.get("type") == "transcript.error":
+            await ctx.hub.hold_barge_in(reason="error")
         await _send_audio_json(ws, send_lock, payload)
 
     runner = AudioStreamSession(send_json=_send_locked, asr=local_asr, sample_rate=sample_rate)
@@ -2429,6 +2519,7 @@ async def _run_local_asr_loop(
             "sample_rate": sample_rate,
             "native_audio": False,
             "asr_mode": "local",
+            "flush_ack": True,
         },
     )
     try:
@@ -2437,6 +2528,7 @@ async def _run_local_asr_loop(
             if pkt.get("type") == "websocket.disconnect":
                 return
             events: list[Any] = []
+            flush_ack = False
             if pkt.get("text") is not None:
                 try:
                     ctrl = json.loads(pkt["text"])
@@ -2445,11 +2537,14 @@ async def _run_local_asr_loop(
                 if isinstance(ctrl, dict):
                     if ctrl.get("type") == "reset":
                         runner.on_reset()
+                    flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
                     events = _apply_local_audio_control(gate, ctrl)
             elif pkt.get("bytes") is not None:
                 events = gate.push_pcm16(pkt["bytes"])
             for ev in events:
                 await runner.emit(ev, active=gate.active)
+            if flush_ack:
+                await runner.emit_flushed()
     except WebSocketDisconnect:
         return
     finally:
@@ -2634,21 +2729,11 @@ def create_ui_app(
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> Any:
         register_macos_main_loop()
-        prewarm_task: asyncio.Task[None] | None = None
         if store.get().voice_channel == "local":
-
-            async def _prewarm_local_asr() -> None:
-                with contextlib.suppress(Exception):
-                    await hub.get_local_asr()
-
-            prewarm_task = asyncio.create_task(_prewarm_local_asr())
+            hub.prewarm_local_asr_background()
         try:
             yield
         finally:
-            if prewarm_task is not None and not prewarm_task.done():
-                prewarm_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await prewarm_task
             await hub.close()
 
     app = FastAPI(title="MySky Local UI Daemon", version=__version__, lifespan=_lifespan)

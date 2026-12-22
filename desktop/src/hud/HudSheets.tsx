@@ -90,7 +90,10 @@ export function HudSheets(props: HudSheetsProps) {
   }, [dialogue.length, partialText, showLiveVoiceBubble, showDialogue]);
 
   const dialogueVisible = Boolean(showDialogue && !confirmReq);
-  if (!isOpen && !dialogueVisible) return null;
+  const showErrorAlertToast = Boolean(
+    toastTone === "error" && toastText && !confirmReq && !dispatchError,
+  );
+  if (!isOpen && !dialogueVisible && !showErrorAlertToast) return null;
 
   const headerPhase =
     VOICE_PHASE_TAGS[voicePhase] || (statusActive ? "执行中" : "实时对话");
@@ -234,7 +237,7 @@ export function HudSheets(props: HudSheetsProps) {
         </div>
       )}
 
-      {isOpen && !dialogueVisible && showExpandedToast && (
+      {(showErrorAlertToast || (isOpen && !dialogueVisible && showExpandedToast)) && (
         <div
           className={`ms-sheet whisper ${toastTone} dismissible`}
           role={toastTone === "error" ? "alert" : "status"}
