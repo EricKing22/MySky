@@ -53,6 +53,7 @@ from ..providers import (
     TurnContext,
     VisionPlanner,
 )
+from ..skydive_dsl import last_mutating_action_unchanged
 
 
 class StatelessPlanRequest(BaseModel):
@@ -87,6 +88,8 @@ _MIN_AUDIO_SAMPLE_RATE = 8000
 _MAX_AUDIO_SAMPLE_RATE = 48000
 _AUDIO_FIRST_FRAME_WAIT_S = 1.5
 _VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"})
+_NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
+_MAX_PROPOSAL_FRAMES = 32
 
 
 def _sanitize_json_utf8(obj: Any) -> Any:
@@ -119,6 +122,10 @@ class SessionState:
     latest_frame_rx_seq: int = 0
     latest_stream_frame_rx_seq: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
+    steer_history_floor: int = 0
+    pending_effect_check: tuple[int, str, str] | None = None
+    last_unchanged_effect: tuple[int, str, str] | None = None
+    proposal_frames: dict[str, tuple[str, str]] = field(default_factory=dict)
     streaming_enabled: bool = False
     platform_os: str = ""
     barge_in_paused: bool = False
@@ -303,6 +310,10 @@ def _reset_session(
     session.latest_stream_frame_rx_seq = 0
     session.first_frame_event.clear()
     session.history.clear()
+    session.steer_history_floor = 0
+    session.pending_effect_check = None
+    session.last_unchanged_effect = None
+    session.proposal_frames.clear()
     session.streaming_enabled = False
     session.barge_in_paused = False
     session.pending_steering = ""
@@ -373,6 +384,20 @@ def _is_plan_current(session: SessionState, *, plan_seq: int, revision: int) -> 
     )
 
 
+def _remember_proposal_frame(session: SessionState, action_id: str, frame: FrameRecord) -> None:
+    if not action_id:
+        return
+    session.proposal_frames.pop(action_id, None)
+    session.proposal_frames[action_id] = (frame.digest, frame.window_title)
+    while len(session.proposal_frames) > _MAX_PROPOSAL_FRAMES:
+        session.proposal_frames.pop(next(iter(session.proposal_frames)))
+
+
+def _should_suppress_unchanged_warning(session: SessionState) -> bool:
+    start = max(session.steer_history_floor, max(0, len(session.history) - 8))
+    return not last_mutating_action_unchanged(session.history[start:])
+
+
 async def _send_plan_payload(
     ws: WebSocket,
     session: SessionState,
@@ -381,12 +406,15 @@ async def _send_plan_payload(
     revision: int,
     payload: dict[str, Any],
     increment_step: bool = False,
+    proposal_frame: FrameRecord | None = None,
 ) -> bool:
     async with session.ws_send_lock:
         if not _is_plan_current(session, plan_seq=plan_seq, revision=revision):
             return False
         if increment_step:
             session.step += 1
+        if proposal_frame is not None and payload.get("type") == "action.proposal":
+            _remember_proposal_frame(session, str(payload.get("action_id") or ""), proposal_frame)
         try:
             await ws.send_json(payload)
         except (WebSocketDisconnect, RuntimeError):
@@ -628,6 +656,7 @@ async def _run_plan_task(
             revision=req_rev,
             payload=payload,
             increment_step=inc_step,
+            proposal_frame=ctx.frame,
         )
     finally:
         if session.active_plan_task is current_task:
@@ -682,6 +711,7 @@ def _start_plan_task(
         steering_text=steering_text,
         passive_frame=passive_frame,
         last_pointer_coord=session.last_pointer_coord,
+        suppress_unchanged_warning=_should_suppress_unchanged_warning(session),
     )
     session.active_plan_is_passive = passive_frame
     session.active_plan_task = asyncio.create_task(
@@ -787,6 +817,7 @@ async def _handle_frame_push(
         if frame.jpeg_bytes:
             session.frame_rx_seq += 1
             session.latest_stream_frame_rx_seq = session.frame_rx_seq
+        _reconcile_action_effect(session, frame, is_stream=True)
         push_fn = getattr(state.planner, "push_video_frame", None)
         if callable(push_fn):
             try:
@@ -824,6 +855,7 @@ async def _handle_frame_push(
         window_title=str(msg.get("window_title") or ""),
         ax_tree=ax_tree,
     )
+    _reconcile_action_effect(session, session.latest_frame, is_stream=False)
     if session.latest_frame.jpeg_bytes:
         session.frame_rx_seq += 1
         session.latest_frame_rx_seq = session.frame_rx_seq
@@ -971,6 +1003,9 @@ async def _handle_goal_steer(
         session.duplex_mode = req_mode
     _record_platform_os(session, msg)
     session.barge_in_paused = False
+    session.steer_history_floor = len(session.history)
+    session.pending_effect_check = None
+    session.last_unchanged_effect = None
     session.goal = _merge_steered_goal(session.goal, steer_text)
     session.pending_steering = (
         f"{session.pending_steering}\n{steer_text}" if session.pending_steering else steer_text
@@ -1040,6 +1075,36 @@ def _update_session_pointer_coord(
         session.last_pointer_coord = None
 
 
+def _reconcile_action_effect(session: SessionState, frame: FrameRecord, *, is_stream: bool) -> None:
+    """Annotate a prior mutating receipt when the next frame shows zero screen/window change."""
+    if session.pending_effect_check is not None:
+        idx, before_digest, before_window = session.pending_effect_check
+        if (
+            not before_digest
+            or not frame.digest
+            or frame.digest != before_digest
+            or frame.window_title != before_window
+        ):
+            session.pending_effect_check = None
+        elif not is_stream:
+            session.pending_effect_check = None
+            if 0 <= idx < len(session.history):
+                session.history[idx] = {**session.history[idx], "screen_changed": False}
+                session.last_unchanged_effect = (idx, before_digest, before_window)
+    if session.last_unchanged_effect is not None:
+        idx, before_digest, before_window = session.last_unchanged_effect
+        if (
+            frame.digest
+            and before_digest
+            and (frame.digest != before_digest or frame.window_title != before_window)
+        ):
+            session.last_unchanged_effect = None
+            if 0 <= idx < len(session.history) and "screen_changed" in session.history[idx]:
+                session.history[idx] = {
+                    k: v for k, v in session.history[idx].items() if k != "screen_changed"
+                }
+
+
 def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     ok_val = bool(msg.get("ok"))
     blocked_val = bool(msg.get("blocked", False))
@@ -1058,8 +1123,32 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
     if act_summary is not None:
         entry["action"] = act_summary
     session.history.append(entry)
+    aid = entry["action_id"]
+    bound_ref = session.proposal_frames.pop(aid, None) if aid else None
+    is_mutating = bool(act_kind and act_kind not in _NON_MUTATING_RECEIPT_KINDS)
     if msg.get("ok") is True and not blocked_val and not denied_val:
         _update_session_pointer_coord(session, act_summary)
+        if is_mutating:
+            session.last_unchanged_effect = None
+            if bound_ref is not None:
+                before_digest, before_window = bound_ref
+                session.pending_effect_check = (
+                    (len(session.history) - 1, before_digest, before_window)
+                    if before_digest
+                    else None
+                )
+            else:
+                ref = session.latest_frame
+                session.pending_effect_check = (
+                    (len(session.history) - 1, ref.digest, ref.window_title)
+                    if ref is not None and ref.digest
+                    else None
+                )
+        else:
+            session.pending_effect_check = None
+    elif is_mutating:
+        session.pending_effect_check = None
+        session.last_unchanged_effect = None
 
 
 async def _handle_turn_request(
@@ -1320,6 +1409,9 @@ def _apply_native_transcript(
         f"{session.pending_steering}\n{transcript}" if session.pending_steering else transcript
     )
     session.barge_in_paused = False
+    session.steer_history_floor = len(session.history)
+    session.pending_effect_check = None
+    session.last_unchanged_effect = None
     _LOGGER.info(
         "native_audio_steer session=%s revision=%d steer_len=%d had_goal=%s",
         session.session_id,
@@ -1420,6 +1512,7 @@ async def _run_audio_commit_task(
             steering_text=session.pending_steering,
             passive_frame=False,
             last_pointer_coord=session.last_pointer_coord,
+            suppress_unchanged_warning=_should_suppress_unchanged_warning(session),
         )
         try:
             raw_out = await stream_fn(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
@@ -1482,6 +1575,7 @@ async def _run_audio_commit_task(
                     model=result.model,
                     raw_text=result.raw_text,
                 )
+                _remember_proposal_frame(session, proposal.action_id, ctx.frame)
                 with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                     await ws.send_json(proposal.to_wire())
         if is_stop:

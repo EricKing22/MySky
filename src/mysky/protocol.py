@@ -53,6 +53,7 @@ WIRE_REJECTION_CODES: frozenset[str] = frozenset(
         "user_denied",
         "denied",
         "dropped:wait_timeout",
+        "dropped:static_wait_settled",
     }
 )
 

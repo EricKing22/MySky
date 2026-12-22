@@ -34,8 +34,10 @@ from ..providers.openai_compat import SYSTEM_PROMPT
 from ..skydive_dsl import (
     SKYDIVE_17_SYSTEM_PROMPT,
     SKYDIVE_AX_TREE_HEADER,
+    UNCHANGED_ACTION_WARNING,
     build_skydive_user_prompt,
     format_history_entry_skydive,
+    last_mutating_action_unchanged,
     parse_skydive_to_desktop_action,
 )
 from .gating import UtteranceCache, is_silent_output, strip_duplex_control_tags
@@ -131,8 +133,9 @@ DUPLEX_DUAL_PROMPT = (
     "recent receipts confirm every part of the user's goal is already complete. "
     "Whenever an explicit user goal still requires action, do NOT output <|silent|>: "
     "output a concise one-line actionable desktop instruction describing the next step "
-    "(direct open_app with a canonical app name or https://... URL when the target app "
-    "or website is not currently visible)."
+    "(verify Foreground window before shortcuts — visible != focused; use open_app with a "
+    "canonical app name or https://... URL, or click the visible target window, to launch or "
+    "bring an unfocused app to the foreground first)."
 )
 
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
@@ -195,9 +198,11 @@ def _format_target_os_line(platform_os: str) -> str:
 
 
 def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
-    """Return True when `history` already records at least one succeeded mutating action."""
+    """Return True when `history` already records at least one effective mutating action."""
     for item in history:
         if not isinstance(item, dict) or item.get("ok") is not True:
+            continue
+        if item.get("screen_changed") is False:
             continue
         action = item.get("action")
         if isinstance(action, dict):
@@ -483,6 +488,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 history=ctx.history,
                 passive_frame=ctx.passive_frame,
                 has_progress=_has_succeeded_mutating_history(ctx.history),
+                suppress_unchanged_warning=ctx.suppress_unchanged_warning,
             )
         steering = ctx.steering_text.strip()
         is_passive_only = ctx.passive_frame and not steering
@@ -510,17 +516,27 @@ class RealtimeDuplexPlanner(VisionPlanner):
             lines.append(
                 f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
             )
+        unchanged_last = not ctx.suppress_unchanged_warning and last_mutating_action_unchanged(
+            ctx.history
+        )
         if not is_passive_only and (steering or (ctx.step >= 1 and effective_goal.strip())):
             if steering:
                 lines.append(
                     "Action required: follow the [Live user steering] instruction immediately. "
                     "Do NOT output <|silent|>."
                 )
+            elif unchanged_last:
+                lines.append(
+                    "Warning: the last action produced NO screen or foreground window change. "
+                    "Check Foreground window and focus/activate the target app (click its visible "
+                    "window or use open_app) instead of repeating wait."
+                )
             elif not _has_succeeded_mutating_history(ctx.history):
                 lines.append(
                     "Action required: no mutating action has succeeded yet for this explicit user "
-                    "goal. Do NOT output <|silent|>. If the target app or website is not visible "
-                    "on screen, use open_app (canonical macOS app name or https://... URL)."
+                    "goal. Do NOT output <|silent|>. Verify Foreground window before sending "
+                    "shortcuts (visible != focused); use open_app (canonical macOS app name or "
+                    "https://... URL) or click the visible target window to launch/focus it first."
                 )
             elif effective_mode == "single":
                 lines.append(
@@ -582,7 +598,19 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
             else:
                 lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
-        if not steering and (ctx.history or ctx.step >= 2):
+        unchanged_last = not ctx.suppress_unchanged_warning and last_mutating_action_unchanged(
+            ctx.history
+        )
+        if not steering and unchanged_last:
+            if self._uses_skydive_17(effective_mode):
+                lines.append(UNCHANGED_ACTION_WARNING)
+            else:
+                lines.append(
+                    "Warning: the last action produced NO screen or foreground window change. "
+                    "Check Foreground window and focus/activate the target app (click its visible "
+                    "window or use open_app) instead of repeating wait."
+                )
+        elif not steering and (ctx.history or ctx.step >= 2):
             if self._uses_skydive_17(effective_mode):
                 lines.append(
                     "If the goal is already visibly complete on screen, emit `stop` immediately "
