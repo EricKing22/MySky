@@ -30,9 +30,11 @@ from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPla
 from ..providers.openai_compat import SYSTEM_PROMPT
 from ..skydive_dsl import (
     SKYDIVE_17_SYSTEM_PROMPT,
+    SKYDIVE_AX_TREE_HEADER,
     build_skydive_user_prompt,
     format_history_entry_skydive,
     parse_skydive_to_desktop_action,
+    sanitize_duplex_ax_tree,
 )
 from .gating import UtteranceCache, is_silent_output, strip_duplex_control_tags
 
@@ -157,6 +159,18 @@ class _PersistentDuplexSession:
     video_ring: deque[str] = field(default_factory=lambda: deque(maxlen=2))
     last_video_digest: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _format_duplex_ax_tree(ax_tree: str, *, skydive_17: bool) -> str:
+    cleaned = sanitize_duplex_ax_tree(ax_tree)
+    if not cleaned:
+        return ""
+    header = (
+        SKYDIVE_AX_TREE_HEADER
+        if skydive_17
+        else "Foreground UI accessibility tree (normalized [0,1000] centers):"
+    )
+    return f"{header}\n{cleaned}"
 
 
 def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
@@ -444,11 +458,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 platform_os=ctx.platform_os,
                 steering_text=ctx.steering_text,
                 extra_instructions=ctx.extra_instructions,
+                ax_tree=ctx.frame.ax_tree,
                 history=ctx.history,
                 passive_frame=ctx.passive_frame,
                 has_progress=_has_succeeded_mutating_history(ctx.history),
             )
         steering = ctx.steering_text.strip()
+        is_passive_only = ctx.passive_frame and not steering
         lines = [
             f"Goal: {effective_goal}",
             f"Step: {ctx.step}",
@@ -464,11 +480,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
+        if not is_passive_only:
+            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=False)
+            if ax_block:
+                lines.append(ax_block)
         if ctx.history:
             lines.append(
                 f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
             )
-        is_passive_only = ctx.passive_frame and not steering
         if not is_passive_only and (steering or (ctx.step >= 1 and effective_goal.strip())):
             if steering:
                 lines.append(
@@ -516,6 +535,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
+        ax_block = _format_duplex_ax_tree(
+            ctx.frame.ax_tree, skydive_17=self._uses_skydive_17(effective_mode)
+        )
+        if ax_block:
+            lines.append(ax_block)
         if ctx.history:
             if self._uses_skydive_17(effective_mode):
                 lines.append(
@@ -1131,9 +1155,15 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if steering and steering not in enriched_goal:
             steer_note = f"[Live user steering]: {steering}"
             extra = f"{extra}\n{steer_note}".strip() if extra else steer_note
+        grounded_frame = (
+            replace(ctx.frame, ax_tree="")
+            if (ctx.passive_frame and not steering and ctx.frame.ax_tree)
+            else ctx.frame
+        )
         grounded_ctx = replace(
             ctx,
             goal=enriched_goal,
+            frame=grounded_frame,
             extra_instructions=extra,
             duplex_mode="",
             steering_text=ctx.steering_text,

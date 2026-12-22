@@ -50,6 +50,7 @@ from .protocol import (
     clamp_scroll,
     normalize_key_name,
     parse_canonical_hotkey,
+    truncate_ax_tree,
 )
 from .safety import RISKY_HOTKEY_COMBOS, RISKY_TEXT_TOKENS
 
@@ -1417,6 +1418,35 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
     return cmd_str
 
 
+SKYDIVE_AX_TREE_HEADER = (
+    "Foreground UI accessibility tree (normalized [0,1000] centers; "
+    "prefer matching centers for `move X,Y` and cross-check the screenshot):"
+)
+
+_DUPLEX_AX_CONTROL_MARKERS: tuple[tuple[str, str], ...] = (
+    ("<|im_start|>", "[im_start]"),
+    ("<|im_end|>", "[im_end]"),
+    ("<|endoftext|>", "[endoftext]"),
+    ("<|vision_start|>", "[vision_start]"),
+    ("<|vision_end|>", "[vision_end]"),
+    ("<|image_pad|>", "[image_pad]"),
+    ("<|video_pad|>", "[video_pad]"),
+    ("<|silent|>", "[silent]"),
+    ("<|respond|>", "[respond]"),
+)
+
+
+def sanitize_duplex_ax_tree(raw: str) -> str:
+    """Bound an AX tree for duplex prompts and neutralize reserved ChatML/duplex control markers."""
+    cleaned = truncate_ax_tree(raw)
+    if not cleaned:
+        return ""
+    for marker, replacement in _DUPLEX_AX_CONTROL_MARKERS:
+        if marker in cleaned:
+            cleaned = cleaned.replace(marker, replacement)
+    return cleaned
+
+
 def build_skydive_user_prompt(
     *,
     goal: str,
@@ -1425,12 +1455,14 @@ def build_skydive_user_prompt(
     platform_os: str = "",
     steering_text: str = "",
     extra_instructions: str = "",
+    ax_tree: str = "",
     history: Sequence[dict[str, Any]] = (),
     passive_frame: bool = False,
     has_progress: bool = False,
 ) -> str:
     """Build a compact zero-JSON user prompt for Skydive-17 single-brain execution."""
     steering = steering_text.strip()
+    is_passive_only = passive_frame and not steering
     lines = [
         f"Goal: {goal}",
         f"Step: {step}",
@@ -1442,11 +1474,13 @@ def build_skydive_user_prompt(
         lines.append(f"[Live user steering]: {steering}")
     if extra_instructions:
         lines.append(f"Constraints: {extra_instructions}")
+    cleaned_ax = sanitize_duplex_ax_tree(ax_tree) if not is_passive_only else ""
+    if cleaned_ax:
+        lines.append(f"{SKYDIVE_AX_TREE_HEADER}\n{cleaned_ax}")
     if history:
         lines.append("Recent commands:")
         for idx, item in enumerate(list(history[-6:]), start=1):
             lines.append(f"{idx}. {format_history_entry_skydive(item, platform_os=platform_os)}")
-    is_passive_only = passive_frame and not steering
     if not is_passive_only and (steering or (step >= 1 and goal.strip())):
         if steering:
             lines.append(

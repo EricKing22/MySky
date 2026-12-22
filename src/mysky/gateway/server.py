@@ -114,6 +114,9 @@ class SessionState:
     duplex_mode: str = ""
     latest_frame: FrameRecord | None = None
     latest_stream_frame: FrameRecord | None = None
+    frame_rx_seq: int = 0
+    latest_frame_rx_seq: int = 0
+    latest_stream_frame_rx_seq: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
     streaming_enabled: bool = False
     platform_os: str = ""
@@ -294,6 +297,9 @@ def _reset_session(
     session.duplex_mode = duplex_mode
     session.latest_frame = None
     session.latest_stream_frame = None
+    session.frame_rx_seq = 0
+    session.latest_frame_rx_seq = 0
+    session.latest_stream_frame_rx_seq = 0
     session.first_frame_event.clear()
     session.history.clear()
     session.streaming_enabled = False
@@ -521,6 +527,8 @@ async def _handle_stateless_plan(
         ax_tree = parse_wire_ax_tree(req.ax_tree, max_chars=state.settings.ax_tree.max_chars)
     except ProtocolError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not state.settings.ax_tree.enabled:
+        ax_tree = ""
 
     frame = FrameRecord(
         frame_seq=req.step,
@@ -732,6 +740,8 @@ async def _handle_frame_push(
     height = _opt_strict_int(msg, "height", 720, min_value=1)
     trigger = _parse_frame_trigger(msg.get("trigger"))
     ax_tree = parse_wire_ax_tree(msg.get("ax_tree"), max_chars=state.settings.ax_tree.max_chars)
+    if not state.settings.ax_tree.enabled:
+        ax_tree = ""
     try:
         jpeg_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
@@ -773,6 +783,9 @@ async def _handle_frame_push(
             window_title=str(msg.get("window_title") or ""),
         )
         session.latest_stream_frame = frame
+        if frame.jpeg_bytes:
+            session.frame_rx_seq += 1
+            session.latest_stream_frame_rx_seq = session.frame_rx_seq
         push_fn = getattr(state.planner, "push_video_frame", None)
         if callable(push_fn):
             try:
@@ -811,6 +824,8 @@ async def _handle_frame_push(
         ax_tree=ax_tree,
     )
     if session.latest_frame.jpeg_bytes:
+        session.frame_rx_seq += 1
+        session.latest_frame_rx_seq = session.frame_rx_seq
         session.first_frame_event.set()
     await _send_ws_json(
         ws,
@@ -1155,10 +1170,23 @@ def _build_native_transcript_final(
 
 
 def _select_valid_video_frame(session: SessionState) -> FrameRecord | None:
-    for candidate in (session.latest_frame, session.latest_stream_frame):
-        if candidate is not None and candidate.jpeg_bytes:
-            return candidate
-    return None
+    active = (
+        session.latest_frame
+        if (session.latest_frame is not None and session.latest_frame.jpeg_bytes)
+        else None
+    )
+    stream = (
+        session.latest_stream_frame
+        if (session.latest_stream_frame is not None and session.latest_stream_frame.jpeg_bytes)
+        else None
+    )
+    if active is None:
+        return stream
+    if stream is None:
+        return active
+    if session.latest_stream_frame_rx_seq > session.latest_frame_rx_seq:
+        return stream
+    return active
 
 
 async def _reject_audio_chunk(ws: WebSocket, session: SessionState, detail: str) -> None:

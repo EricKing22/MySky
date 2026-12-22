@@ -134,8 +134,12 @@ def parse_non_empty_str(value: Any, name: str) -> str:
 
 
 def truncate_ax_tree(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
-    """Normalize line endings, strip NUL bytes, and truncate an AX tree cleanly within `max_chars`."""
+    """Normalize line endings, strip NUL bytes, reject lone surrogates, and bound to `max_chars`."""
     if not raw or max_chars <= 0:
+        return ""
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
         return ""
     cap = min(max_chars, MAX_AX_TREE_CHARS)
     cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
