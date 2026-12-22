@@ -158,8 +158,10 @@ class _PersistentDuplexSession:
     in_flight: bool = False
     cancel_requested: bool = False
     retired_response_ids: set[str] = field(default_factory=set)
-    video_ring: deque[str] = field(default_factory=lambda: deque(maxlen=2))
+    video_ring: deque[tuple[int, str, str]] = field(default_factory=lambda: deque(maxlen=2))
+    video_ring_seq: int = 0
     last_video_digest: str = ""
+    last_sent_video_digest: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -238,7 +240,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self.grounding_planner = grounding_planner
         self.utterance_cache = UtteranceCache()
         self._sessions: dict[str, _PersistentDuplexSession] = {}
-        self._pending_video_rings: OrderedDict[str, tuple[deque[str], str]] = OrderedDict()
+        self._pending_video_rings: OrderedDict[str, tuple[deque[tuple[str, str]], str]] = (
+            OrderedDict()
+        )
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     def supported_duplex_modes(self) -> tuple[str, ...]:
@@ -269,9 +273,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
         digest, frame_b64 = _frame_digest_and_b64(frame)
         sess = self._sessions.get(sid)
         if sess is not None and not sess.closed:
-            if digest == sess.last_video_digest:
+            if digest == sess.last_video_digest or (
+                not sess.video_ring and digest == sess.last_sent_video_digest
+            ):
                 return False
-            sess.video_ring.append(frame_b64)
+            sess.video_ring_seq += 1
+            sess.video_ring.append((sess.video_ring_seq, digest, frame_b64))
             sess.last_video_digest = digest
             return True
 
@@ -281,31 +288,47 @@ class RealtimeDuplexPlanner(VisionPlanner):
             if digest == last_digest:
                 self._pending_video_rings.move_to_end(sid)
                 return False
-            ring.append(frame_b64)
+            ring.append((digest, frame_b64))
             self._pending_video_rings[sid] = (ring, digest)
             self._pending_video_rings.move_to_end(sid)
             return True
 
-        ring = deque([frame_b64], maxlen=2)
-        self._pending_video_rings[sid] = (ring, digest)
+        new_ring: deque[tuple[str, str]] = deque([(digest, frame_b64)], maxlen=2)
+        self._pending_video_rings[sid] = (new_ring, digest)
         while len(self._pending_video_rings) > _MAX_PENDING_VIDEO_SESSIONS:
             self._pending_video_rings.popitem(last=False)
         return True
 
     def _collect_video_frames(
         self, sess: _PersistentDuplexSession | None, frame: FrameRecord
-    ) -> list[str]:
+    ) -> tuple[list[tuple[str, str]], int]:
+        """Collect unsent `(digest, b64)` frames for this turn without mutating `sess.video_ring`."""
+        if sess is None:
+            if frame.jpeg_bytes:
+                return [_frame_digest_and_b64(frame)], 0
+            return [], 0
+        collected_seq = sess.video_ring_seq
+        items: list[tuple[str, str]] = [(digest, b64) for _, digest, b64 in sess.video_ring if b64]
         if frame.jpeg_bytes:
             digest, frame_b64 = _frame_digest_and_b64(frame)
-            if sess is None:
-                return [frame_b64]
-            if not sess.video_ring or digest != sess.last_video_digest:
-                sess.video_ring.append(frame_b64)
-                sess.last_video_digest = digest
-            return [item for item in sess.video_ring if item]
-        if sess is None:
-            return []
-        return [item for item in sess.video_ring if item]
+            if not items or digest != items[-1][0]:
+                items.append((digest, frame_b64))
+        return items[-2:], collected_seq
+
+    @staticmethod
+    def _consume_sent_video_frames(
+        sess: _PersistentDuplexSession,
+        collected_seq: int,
+        last_sent_digest: str,
+    ) -> None:
+        """Drain transmitted frames from `sess.video_ring` while keeping newer concurrent pushes."""
+        while sess.video_ring and (
+            sess.video_ring[0][0] <= collected_seq or sess.video_ring[0][1] == last_sent_digest
+        ):
+            sess.video_ring.popleft()
+        sess.last_sent_video_digest = last_sent_digest
+        if not sess.video_ring:
+            sess.last_video_digest = last_sent_digest
 
     def _schedule_close(self, ws: Any) -> None:
         if ws is None:
@@ -528,17 +551,18 @@ class RealtimeDuplexPlanner(VisionPlanner):
         ctx: TurnContext,
         effective_goal: str,
         *,
-        last_goal: str,
+        last_goal: str = "",
         has_speech: bool,
         mode: DuplexMode | None = None,
     ) -> str:
+        # `last_goal` is retained in signature for caller compatibility; always anchor `Goal:`.
         steering = ctx.steering_text.strip()
         if ctx.passive_frame and not steering and not has_speech:
             return ""
         effective_mode = mode or self.settings.mode
         lines: list[str] = []
         cleaned_goal = effective_goal.strip()
-        if cleaned_goal and cleaned_goal != last_goal.strip():
+        if cleaned_goal:
             lines.append(f"Goal: {effective_goal}")
         lines.append(f"Step: {ctx.step}")
         lines.append(f"Foreground window: {ctx.frame.window_title or 'unknown'}")
@@ -696,7 +720,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
         pending = self._pending_video_rings.pop(session_id, None)
         if existing is None and pending is not None:
             pending_ring, pending_digest = pending
-            sess.video_ring = deque(pending_ring, maxlen=2)
+            for idx, (digest, frame_b64) in enumerate(pending_ring, start=1):
+                sess.video_ring.append((idx, digest, frame_b64))
+            sess.video_ring_seq = len(sess.video_ring)
             sess.last_video_digest = pending_digest
         self._sessions[session_id] = sess
         if existing is not None:
@@ -863,7 +889,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
             effective_force_respond = True
         else:
             effective_force_respond = force_respond
-        video_frames = [item for item in self._collect_video_frames(sess, ctx.frame) if item]
+        raw_video_items, collected_seq = self._collect_video_frames(sess, ctx.frame)
+        video_items = [(digest, b64) for digest, b64 in raw_video_items if b64]
+        video_frames = [b64 for _, b64 in video_items]
         if not video_frames:
             raise PlannerError("Cannot run duplex vision turn without a valid video frame")
         if is_aura or not incremental:
@@ -886,6 +914,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 ws, ctx, user_text=user_text, frame_b64=video_frames[-1], upload_audio=upload_audio
             )
         if sess is not None:
+            self._consume_sent_video_frames(sess, collected_seq, video_items[-1][0])
             sess.in_flight = True
         return await self._collect_turn_response(ws, deadline=deadline, state=state, sess=sess)
 
@@ -1250,7 +1279,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
         deadline: float,
         sess: _PersistentDuplexSession,
     ) -> tuple[str, str]:
-        ring_frames = [item for item in self._collect_video_frames(sess, ctx.frame) if item]
+        raw_video_items, collected_seq = self._collect_video_frames(sess, ctx.frame)
+        video_items = [(digest, b64) for digest, b64 in raw_video_items if b64]
+        ring_frames = [b64 for _, b64 in video_items]
         if not ring_frames:
             raise PlannerError("Cannot stream native audio without a valid video frame")
         await _send_json(
@@ -1280,6 +1311,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 },
             )
         await _send_json(ws, {"type": "input_audio_buffer.commit", "is_speech": True})
+        self._consume_sent_video_frames(sess, collected_seq, video_items[-1][0])
         sess.in_flight = True
         return await self._collect_turn_response(ws, deadline=deadline, state=state, sess=sess)
 

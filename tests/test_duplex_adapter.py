@@ -3181,12 +3181,13 @@ async def test_push_video_frame_two_frame_ring_dedup_lru_and_cleanup() -> None:
             base64.b64encode(b"frame-three").decode("ascii"),
         ]
 
-        # Push f4 onto active session, then duplicate f4 -> next turn sends [f3, f4]
+        # Push f4 onto active session, then duplicate f4 -> next turn sends ONLY unsent [f4]
+        # (f3 was already ingested in Turn 1 and must NOT be re-sent).
+        assert await planner.push_video_frame("s-vid", f3) is False  # already sent in Turn 1
         assert await planner.push_video_frame("s-vid", f4) is True
         assert await planner.push_video_frame("s-vid", f4) is False
         await planner.plan(TurnContext("s-vid", 1, 2, "Click button", f4))
         assert seen_video_frames[1] == [
-            base64.b64encode(b"frame-three").decode("ascii"),
             base64.b64encode(b"frame-four").decode("ascii"),
         ]
 
@@ -3803,3 +3804,183 @@ async def test_neon_b3_and_p2_empty_video_frame_rejected_and_stop_phrase_short_c
         assert appends[0]["video_frames"] == [base64.b64encode(b"valid-jpeg").decode("ascii")]
         assert planner.utterance_cache.get("s-stop-sc", 1, "utt-stop") is None
         await planner.close()
+
+
+@pytest.mark.asyncio
+async def test_issue23_persistent_duplex_no_duplicate_video_frames_and_goal_anchor() -> None:
+    """Issue #23: persistent turns never re-send prior video frames and keep `Goal:` anchored."""
+    from mysky.protocol import FrameRecord
+
+    seen_updates: list[dict[str, Any]] = []
+    seen_video_frames: list[list[str]] = []
+    concurrent_hook_done = False
+
+    def _mk_frame(seq: int, payload: bytes, digest: str) -> FrameRecord:
+        return FrameRecord(
+            frame_seq=seq,
+            captured_ms=seq * 1000,
+            width=640,
+            height=480,
+            jpeg_bytes=payload,
+            digest=digest,
+            window_title="Google Chrome",
+        )
+
+    f1 = _mk_frame(1, b"img-1", "d1")
+    f2 = _mk_frame(2, b"img-2", "d2")
+    f3 = _mk_frame(3, b"img-3", "d3")
+    f4 = _mk_frame(4, b"img-4", "d4")
+    f5 = _mk_frame(5, b"img-5", "d5")
+    f6 = _mk_frame(6, b"img-6", "d6")
+    f7 = _mk_frame(7, b"img-7", "d7")
+    f8 = _mk_frame(8, b"img-8", "d8")
+
+    def _b64(data: bytes) -> str:
+        return base64.b64encode(data).decode("ascii")
+
+    planner_box: list[RealtimeDuplexPlanner] = []
+
+    async def _handler(ws: Any) -> None:
+        nonlocal concurrent_hook_done
+        turn_idx = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                turn_idx += 1
+                seen_updates.append(msg["session"].get("extra_body") or {})
+                # On Turn 5 (sending f6), simulate concurrent stream pushes arriving while
+                # awaiting session.updated: duplicate f6 must be drained, newer f7 preserved.
+                if turn_idx == 5 and not concurrent_hook_done and planner_box:
+                    concurrent_hook_done = True
+                    await planner_box[0].push_video_frame("s-i23", f6)
+                    await planner_box[0].push_video_frame("s-i23", f7)
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.append":
+                seen_video_frames.append(list(msg["video_frames"]))
+            elif mtype == "input_audio_buffer.commit":
+                if msg.get("is_speech") is True:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "打开小红书搜索咖啡",
+                            }
+                        )
+                    )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": "<|respond|>move 500,500\nclick",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                persistent_session=True,
+                native_audio_input=True,
+            )
+        )
+        planner_box.append(planner)
+        try:
+            goal = "用 Chrome 打开小红书并搜索咖啡"
+            receipt = {"action": {"kind": "click", "x": 500, "y": 500}, "ok": True}
+
+            # 1) Consecutive turns with changing frames f1 -> f2 -> f3: each sends ONLY 1 new frame.
+            await planner.plan(TurnContext("s-i23", 1, 1, goal, f1, platform_os="darwin"))
+            await planner.plan(
+                TurnContext("s-i23", 1, 2, goal, f2, history=(receipt,), platform_os="darwin")
+            )
+            await planner.plan(
+                TurnContext("s-i23", 1, 3, goal, f3, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[0] == [_b64(b"img-1")]
+            assert seen_video_frames[1] == [_b64(b"img-2")]
+            assert seen_video_frames[2] == [_b64(b"img-3")]
+
+            # Step 2 and Step 3 delta turns MUST keep `Goal:` anchored even when goal is unchanged.
+            assert f"Goal: {goal}" in seen_updates[0]["aura_user_text"]
+            assert f"Goal: {goal}" in seen_updates[1]["aura_user_text"]
+            assert f"Goal: {goal}" in seen_updates[2]["aura_user_text"]
+            assert "{" not in seen_updates[1]["aura_user_text"]
+            assert "}" not in seen_updates[1]["aura_user_text"]
+
+            # 2) Interleaved push_video_frame: already-sent f3 is ignored; unseen f4+f5 sent cleanly.
+            assert await planner.push_video_frame("s-i23", f3) is False
+            assert await planner.push_video_frame("s-i23", f4) is True
+            assert await planner.push_video_frame("s-i23", f5) is True
+            await planner.plan(
+                TurnContext("s-i23", 1, 4, goal, f5, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[3] == [_b64(b"img-4"), _b64(b"img-5")]
+
+            # 3) Concurrent push during Turn 5 (sending f6): duplicate f6 is drained, f7 preserved.
+            await planner.plan(
+                TurnContext("s-i23", 1, 5, goal, f6, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[4] == [_b64(b"img-6")]
+
+            # Turn 6 with f8 sends [f7, f8]: proves concurrent f7 was preserved and duplicate f6 drained!
+            await planner.plan(
+                TurnContext("s-i23", 1, 6, goal, f8, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[5] == [_b64(b"img-7"), _b64(b"img-8")]
+
+            # 4) Unchanged screen turn (f8 again): sends exactly 1 frame [f8] (NOT 2 duplicates).
+            assert await planner.push_video_frame("s-i23", f8) is False
+            await planner.plan(
+                TurnContext("s-i23", 1, 7, goal, f8, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[6] == [_b64(b"img-8")]
+
+            # 5) stream_audio_turn also drains video_ring so subsequent plan never re-sends prior frame.
+            assert await planner.push_video_frame("s-i23", f1) is True
+            await planner.stream_audio_turn(
+                TurnContext("s-i23", 1, 8, goal, f2, platform_os="darwin"),
+                pcm16=b"\x01\x02" * 600,
+            )
+            assert seen_video_frames[7] == [_b64(b"img-1"), _b64(b"img-2")]
+            await planner.plan(
+                TurnContext("s-i23", 1, 9, goal, f3, history=(receipt,), platform_os="darwin")
+            )
+            assert seen_video_frames[8] == [_b64(b"img-3")]
+
+            # 6) Direct _format_delta_turn unit checks: keeps Goal when unchanged, omits on passive/empty.
+            delta_same = planner._format_delta_turn(
+                TurnContext("s-i23", 1, 5, goal, f3, history=(receipt,), platform_os="darwin"),
+                goal,
+                last_goal=goal,
+                has_speech=False,
+            )
+            assert f"Goal: {goal}" in delta_same
+            assert "Step: 5" in delta_same
+            assert "Recent command:" in delta_same
+
+            delta_passive = planner._format_delta_turn(
+                TurnContext("s-i23", 1, 5, goal, f3, passive_frame=True),
+                goal,
+                last_goal=goal,
+                has_speech=False,
+            )
+            assert delta_passive == ""
+
+            delta_empty_goal = planner._format_delta_turn(
+                TurnContext("s-i23", 1, 5, "", f3),
+                "   ",
+                last_goal=goal,
+                has_speech=False,
+            )
+            assert "Goal:" not in delta_empty_goal
+        finally:
+            await planner.close()

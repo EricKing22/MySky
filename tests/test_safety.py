@@ -486,3 +486,91 @@ def test_protected_titles_chinese_and_bundle_id_blocklist(
     assert ok_frame.pre_window_bundle_id == "com.google.Chrome"
     assert ok_frame.window_bundle_id == "com.google.Chrome"
     assert MySkyController._frame_window_violation(guard, ok_frame) is None
+
+
+def test_issue23_loop_guard_blocks_repeated_hotkey_on_unchanged_screen_only() -> None:
+    """Issue #23: block repeated identical hotkeys on static screen; allow when screen changes."""
+    guard = SafetyGuard(SafetySettings(mode="autonomous", loop_repeat_limit=3))
+
+    # 1) Repeating `esc` on an unchanged screen trips loop_repeat_limit on the 3rd attempt.
+    esc = DesktopAction(kind=ActionKind.HOTKEY, keys=("esc",))
+    assert guard.check_action(esc, window_title="Browser", frame_digest="static-1").allowed
+    assert guard.check_action(esc, window_title="Browser", frame_digest="static-1").allowed
+    blocked = guard.check_action(esc, window_title="Browser", frame_digest="static-1")
+    assert not blocked.allowed and blocked.blocked
+    assert blocked.reason == "Loop guard triggered: repeated hotkey esc on unchanged screen"
+
+    # 2) Alias drift (`escape` vs `esc` vs `ESC`) shares canonical loop signature and still trips.
+    guard.reset_loop_state()
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("escape",)),
+        window_title="Browser",
+        frame_digest="static-2",
+    ).allowed
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("ESC",)),
+        window_title="Browser",
+        frame_digest="static-2",
+    ).allowed
+    alias_blocked = guard.check_action(esc, window_title="Browser", frame_digest="static-2")
+    assert not alias_blocked.allowed and alias_blocked.blocked
+    assert "repeated hotkey esc" in alias_blocked.reason
+
+    # 3) Multi-key combos with permuted modifier order share canonical loop signature.
+    guard.reset_loop_state()
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "shift", "t")),
+        window_title="Browser",
+        frame_digest="static-3",
+    ).allowed
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("shift", "command", "t")),
+        window_title="Browser",
+        frame_digest="static-3",
+    ).allowed
+    combo_blocked = guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "shift", "t")),
+        window_title="Browser",
+        frame_digest="static-3",
+    )
+    assert not combo_blocked.allowed and combo_blocked.blocked
+    assert combo_blocked.reason == (
+        "Loop guard triggered: repeated hotkey cmd+shift+t on unchanged screen"
+    )
+
+    # 4) Legitimate repeated hotkeys where screen digest changes every step stay ALLOWED.
+    guard.reset_loop_state()
+    down = DesktopAction(kind=ActionKind.HOTKEY, keys=("down",))
+    for idx in range(6):
+        assert guard.check_action(down, window_title="Editor", frame_digest=f"line-{idx}").allowed
+
+    # 5) Different hotkeys on the same unchanged screen reset the counter cleanly.
+    guard.reset_loop_state()
+    assert guard.check_action(esc, window_title="Editor", frame_digest="same").allowed
+    assert guard.check_action(esc, window_title="Editor", frame_digest="same").allowed
+    assert guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("tab",)),
+        window_title="Editor",
+        frame_digest="same",
+    ).allowed
+    assert guard.check_action(esc, window_title="Editor", frame_digest="same").allowed
+
+    # 6) Failed hotkey dispatch does NOT roll back loop state; snapshot/restore DOES;
+    #    invalid hotkey fails fast without perturbing existing hotkey loop count.
+    guard.reset_loop_state()
+    snap = guard.snapshot_loop_state()
+    assert guard.check_action(esc, window_title="Editor", frame_digest="fail-1").allowed
+    guard.rollback_failed_dispatch(esc, snap)
+    bad = guard.check_action(
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "shift")),
+        window_title="Editor",
+        frame_digest="fail-1",
+    )
+    assert not bad.allowed and bad.blocked
+    assert "Invalid hotkey specification" in bad.reason
+    assert guard.check_action(esc, window_title="Editor", frame_digest="fail-1").allowed
+    snap_before_3rd = guard.snapshot_loop_state()
+    third_blocked = guard.check_action(esc, window_title="Editor", frame_digest="fail-1")
+    assert not third_blocked.allowed and third_blocked.blocked
+    guard.restore_loop_state(snap_before_3rd)
+    assert guard.check_action(esc, window_title="Editor", frame_digest="changed").allowed
