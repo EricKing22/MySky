@@ -45,9 +45,20 @@ export const HUD_MOTION_TIMINGS = Object.freeze({
 });
 
 export type VoiceActivityPhase = "off" | "connecting" | "listening" | "speaking" | "barge_in";
+export type DialogueRole = "user" | "assistant";
+export type DialogueTone = "normal" | "action" | "ask" | "done" | "error";
+
+export interface DialogueEntry {
+  id: number;
+  role: DialogueRole;
+  text: string;
+  tone?: DialogueTone;
+  step?: number;
+}
 
 export const VOICE_SPEECH_RMS_THRESHOLD = 0.014;
 export const VOICE_SPEECH_HOLD_MS = 380;
+export const MAX_DIALOGUE_ENTRIES = 24;
 
 export const LEVEL_BAR_WEIGHTS: readonly number[] = [0.52, 0.88, 1.0, 0.78, 0.46];
 
@@ -539,11 +550,46 @@ export function formatNativeAvCapability(
   };
 }
 
+export function appendDialogueEntry(
+  prev: readonly DialogueEntry[],
+  next: Omit<DialogueEntry, "id">,
+  id: number,
+): DialogueEntry[] {
+  const clean = next.text.trim();
+  if (!clean) return prev as DialogueEntry[];
+  const tone: DialogueTone = next.tone ?? "normal";
+  const last = prev[prev.length - 1];
+  if (last && last.role === next.role && last.text === clean && (last.tone ?? "normal") === tone) {
+    return prev as DialogueEntry[];
+  }
+  if (
+    last &&
+    last.role === "user" &&
+    next.role === "assistant" &&
+    clean.startsWith("已实时纠偏：") &&
+    clean.slice("已实时纠偏：".length).trim() === last.text
+  ) {
+    return prev as DialogueEntry[];
+  }
+  const entry: DialogueEntry = {
+    id,
+    role: next.role,
+    text: clean,
+    tone,
+    step: next.step,
+  };
+  const updated = [...prev, entry];
+  return updated.length > MAX_DIALOGUE_ENTRIES
+    ? updated.slice(updated.length - MAX_DIALOGUE_ENTRIES)
+    : updated;
+}
+
 export function computeHudLayout(params: {
   isOpen: boolean;
   isCollapsedActive: boolean;
   measuredHeight: number;
   hasCapabilityBadge?: boolean;
+  hasDialogueSheet?: boolean;
 }): HudLayout {
   if (params.isOpen) {
     const minExpandedH = params.hasCapabilityBadge ? 90 : 58;
@@ -551,6 +597,13 @@ export function computeHudLayout(params: {
       expanded: true,
       width: 392,
       height: Math.min(460, Math.max(minExpandedH, params.measuredHeight + 12)),
+    };
+  }
+  if (params.hasDialogueSheet) {
+    return {
+      expanded: false,
+      width: 364,
+      height: Math.min(300, Math.max(50, params.measuredHeight + 12)),
     };
   }
   if (params.isCollapsedActive) {

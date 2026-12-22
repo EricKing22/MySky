@@ -67,7 +67,7 @@ export class MicStreamCapture {
             channelCount: 1,
             echoCancellation: true,
             noiseSuppression: true,
-            autoGainControl: false,
+            autoGainControl: true,
           },
           video: false,
         });

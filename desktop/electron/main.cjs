@@ -756,7 +756,7 @@ function ensureOverlayWindow() {
 
   const rect = overlayDisplayRect();
   const win = new BrowserWindow({
-    ...(process.platform === "darwin" ? { type: "panel" } : {}),
+    ...(process.platform === "darwin" ? { type: "panel", enableLargerThanScreen: true } : {}),
     x: rect.x,
     y: rect.y,
     width: rect.width,
@@ -848,10 +848,7 @@ function forwardOverlayEvent(payload) {
   if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
     return;
   }
-  const passiveClear =
-    payload.type === "overlay.reset" ||
-    payload.type === "caption.clear" ||
-    payload.type === "pointer.hide";
+  const passiveClear = payload.type === "overlay.reset" || payload.type === "pointer.hide";
   if (!shell.overlayEnabled) return;
   if (passiveClear && (!shell.overlay || shell.overlay.isDestroyed())) {
     return;
@@ -1225,7 +1222,7 @@ function registerIpcEndpoints() {
         click: () => applyPinState(!shell.pinned),
       },
       {
-        label: shell.overlayEnabled ? "✓ 屏幕跟随动效与字幕" : "屏幕跟随动效与字幕",
+        label: shell.overlayEnabled ? "✓ 屏幕跟随动效" : "屏幕跟随动效",
         click: () => applyOverlayEnabled(!shell.overlayEnabled),
       },
       {
