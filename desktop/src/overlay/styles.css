@@ -236,137 +236,6 @@ body,
   animation: msOvScrollCue 600ms var(--ms-ease-out) forwards;
 }
 
-/* Bottom-center floating voice & agent caption platter */
-.ms-ov-caption-anchor {
-  position: fixed;
-  left: 50%;
-  bottom: 34px;
-  transform: translateX(-50%);
-  max-width: min(680px, calc(100vw - 120px));
-  display: flex;
-  justify-content: center;
-}
-
-.ms-ov-caption {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 15px;
-  border-radius: 999px;
-  max-width: 100%;
-  color: var(--ov-text);
-  background:
-    radial-gradient(120% 90% at 50% -20%, rgba(255, 255, 255, 0.16) 0%, transparent 65%),
-    rgba(13, 16, 23, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow:
-    0 8px 26px rgba(0, 0, 0, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
-  will-change: transform, opacity;
-  animation: msOvCaptionIn var(--ms-dur-reveal) var(--ms-ease-out) both;
-}
-
-.ms-ov-caption.tone-speaking {
-  border-color: rgba(56, 189, 248, 0.62);
-}
-
-.ms-ov-caption.tone-barge_in {
-  border-color: rgba(251, 191, 36, 0.68);
-}
-
-.ms-ov-caption.tone-recognized,
-.ms-ov-caption.tone-done {
-  border-color: rgba(52, 211, 153, 0.58);
-}
-
-.ms-ov-caption.tone-ask {
-  border-color: rgba(251, 191, 36, 0.62);
-}
-
-.ms-ov-caption-wave {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.ms-ov-caption-wave .ms-wave {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  height: 16px;
-}
-
-.ms-ov-caption-wave .ms-wave-bar {
-  display: block;
-  width: 2.5px;
-  height: 16px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #bae6fd 0%, #34d399 100%);
-  transform-origin: center center;
-  will-change: transform;
-}
-
-.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar {
-  animation: msOvWavePulse 0.96s ease-in-out infinite;
-}
-
-.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(2) {
-  animation-delay: 0.11s;
-}
-
-.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(3) {
-  animation-delay: 0.22s;
-}
-
-.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(4) {
-  animation-delay: 0.33s;
-}
-
-.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(5) {
-  animation-delay: 0.44s;
-}
-
-.ms-ov-caption-tag {
-  flex-shrink: 0;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  background: rgba(255, 255, 255, 0.12);
-  color: #e2e8f0;
-}
-
-.ms-ov-caption.tone-speaking .ms-ov-caption-tag {
-  background: rgba(56, 189, 248, 0.22);
-  color: #bae6fd;
-}
-
-.ms-ov-caption.tone-barge_in .ms-ov-caption-tag,
-.ms-ov-caption.tone-ask .ms-ov-caption-tag {
-  background: rgba(251, 191, 36, 0.22);
-  color: #fef08a;
-}
-
-.ms-ov-caption.tone-recognized .ms-ov-caption-tag,
-.ms-ov-caption.tone-done .ms-ov-caption-tag {
-  background: rgba(52, 211, 153, 0.22);
-  color: #a7f3d0;
-}
-
-.ms-ov-caption-text {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
-  color: var(--ov-text);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
 @keyframes msOvRipple {
   0% {
     transform: scale(0.3);
@@ -408,29 +277,6 @@ body,
   }
 }
 
-@keyframes msOvCaptionIn {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes msOvWavePulse {
-  0%,
-  100% {
-    opacity: 0.45;
-    transform: scaleY(0.28);
-  }
-  50% {
-    opacity: 1;
-    transform: scaleY(0.78);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ms-ov-pointer {
     transition-duration: 1ms;
@@ -438,9 +284,7 @@ body,
   .ms-ov-ring,
   .ms-ov-drag-group,
   .ms-ov-drag-line,
-  .ms-ov-scroll-arrow,
-  .ms-ov-caption,
-  .ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar {
+  .ms-ov-scroll-arrow {
     animation: none;
   }
 }

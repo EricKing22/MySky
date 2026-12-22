@@ -165,17 +165,6 @@ export type OverlayActionKind =
 
 export type OverlayScrollDirection = "up" | "down" | "left" | "right";
 
-export type OverlayCaptionTone = "speaking" | "barge_in" | "recognized" | "ask" | "done";
-
-export interface OverlayCaptionPayload {
-  tone: OverlayCaptionTone;
-  tag: string;
-  text: string;
-  showWave: boolean;
-  audioLevel: number;
-  connecting: boolean;
-}
-
 export type OverlayEvent =
   | {
       type: "pointer.action";
@@ -198,13 +187,6 @@ export type OverlayEvent =
   | {
       type: "pointer.hide";
       delayMs?: number;
-    }
-  | {
-      type: "caption.update";
-      caption: OverlayCaptionPayload;
-    }
-  | {
-      type: "caption.clear";
     }
   | {
       type: "overlay.reset";

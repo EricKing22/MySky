@@ -49,6 +49,7 @@ export interface UseHudVoiceOptions {
   setInput: React.Dispatch<React.SetStateAction<string>>;
   setDispatchError: React.Dispatch<React.SetStateAction<string>>;
   setNotice: React.Dispatch<React.SetStateAction<NoticeItem | null>>;
+  onUserUtterance?: (text: string) => void;
 }
 
 export function useHudVoice(opts: UseHudVoiceOptions) {
@@ -74,6 +75,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     setInput,
     setDispatchError,
     setNotice,
+    onUserUtterance,
   } = opts;
 
   const [micOn, setMicOn] = useState(false);
@@ -628,6 +630,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (finalText) {
           clearToast();
           showRecognized(finalText, 3000);
+          onUserUtterance?.(finalText);
         } else {
           showToast(STEER_APPLIED_TOAST, 2000, { tone: "info" });
         }
@@ -668,6 +671,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       expandHud,
       inputRef,
       markUtteranceSettled,
+      onUserUtterance,
       resumeBargeInIfNeeded,
       scheduleDomFocus,
       setInput,
@@ -726,7 +730,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             channelCount: 1,
             echoCancellation: true,
             noiseSuppression: true,
-            autoGainControl: false,
+            autoGainControl: true,
           },
           video: false,
         })

@@ -10,6 +10,7 @@ import type {
 export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
 export const WS_SUBPROTOCOL = "mysky.ui.v1";
 export const WS_TICKET_PREFIX = "mysky-ticket.";
+export const DEFAULT_AUDIO_PARTIAL_INTERVAL_MS = 450;
 
 /**
  * Resolve same-origin daemon endpoints and UI token cleanly for both Electron and browser tabs.
@@ -269,11 +270,18 @@ export class AudioStreamHandle {
     }
   }
 
-  setActive(active: boolean, ttsActive?: boolean): void {
+  setActive(
+    active: boolean,
+    ttsActive?: boolean,
+    partialIntervalMs: number = DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
+  ): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const payload: Record<string, unknown> = { type: "state", active: Boolean(active) };
     if (ttsActive !== undefined) {
       payload.tts_active = Boolean(ttsActive);
+    }
+    if (Number.isFinite(partialIntervalMs) && partialIntervalMs >= 0) {
+      payload.partial_interval_ms = Math.round(partialIntervalMs);
     }
     this.ws.send(JSON.stringify(payload));
   }

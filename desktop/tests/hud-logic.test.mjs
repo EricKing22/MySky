@@ -19,12 +19,14 @@ import {
   AudioStreamHandle,
   buildUiAuthHeaders,
   buildWsProtocols,
+  DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
   MySkyHudClient,
   UI_TOKEN_HEADER,
   WS_SUBPROTOCOL,
   WS_TICKET_PREFIX,
 } from "../src/shared/client.ts";
 import {
+  appendDialogueEntry,
   classifyHudKeyAction,
   computeHudLayout,
   computeLevelBarScales,
@@ -40,6 +42,7 @@ import {
   HUD_MOTION_TIMINGS,
   isPointInHudRegions,
   joinUtteranceParts,
+  MAX_DIALOGUE_ENTRIES,
   mergeUtteranceChunk,
   quantizeAudioLevel,
   rememberBoundedId,
@@ -48,12 +51,10 @@ import {
   smoothAudioLevel,
 } from "../src/hud/hudHelpers.ts";
 import {
-  deriveOverlayCaption,
   extractOverlayActionFromTrace,
   formatOverlayActionLabel,
   inferScrollDirection,
   normToViewportPoint,
-  overlayCaptionsEqual,
 } from "../src/overlay/overlayHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -519,7 +520,7 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   assert.ok(built && Array.isArray(built[1]));
   assert.deepEqual(Array.from(built[1]), [
     "✓ 置顶悬浮",
-    "✓ 屏幕跟随动效与字幕",
+    "✓ 屏幕跟随动效",
     "开始录制本次会话",
     "separator",
     "模型返回日志…",
@@ -3029,81 +3030,71 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
     },
   );
 
-  // Caption derivation priorities & equality check
-  const idleCaption = deriveOverlayCaption({
-    voiceActive: false,
-    voicePhase: "off",
-    isBargeIn: false,
-    audioLevel: 0,
-    livePartial: "",
-    lastRecognized: "",
-    voiceHint: "",
-    notice: null,
-    noticeText: "",
-    confirmOpen: false,
-  });
-  assert.equal(idleCaption, null);
+  // Single-capsule dialogue feed helpers: deduplication, steer-echo suppression, bounded length, and layout sizing.
+  let feed = [];
+  feed = appendDialogueEntry(feed, { role: "user", text: "   " }, 1);
+  assert.equal(feed.length, 0);
+  feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 1);
+  feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 2);
+  assert.equal(feed.length, 1);
+  feed = appendDialogueEntry(feed, { role: "assistant", text: "已实时纠偏：打开浏览器", tone: "action" }, 3);
+  assert.equal(feed.length, 1);
+  feed = appendDialogueEntry(feed, { role: "assistant", text: "点击 (300, 400)", tone: "action", step: 1 }, 4);
+  assert.equal(feed.length, 2);
+  for (let i = 0; i < MAX_DIALOGUE_ENTRIES + 8; i += 1) {
+    feed = appendDialogueEntry(feed, { role: "assistant", text: `步骤 ${i}`, tone: "action", step: i }, 10 + i);
+  }
+  assert.equal(feed.length, MAX_DIALOGUE_ENTRIES);
+  assert.equal(feed[feed.length - 1].text, `步骤 ${MAX_DIALOGUE_ENTRIES + 7}`);
 
-  const partialCaption = deriveOverlayCaption({
-    voiceActive: true,
-    voicePhase: "speaking",
-    isBargeIn: false,
-    audioLevel: 0.42,
-    livePartial: "打开日历",
-    lastRecognized: "",
-    voiceHint: "",
-    notice: null,
-    noticeText: "",
-    confirmOpen: false,
+  const collapsedWithFeed = computeHudLayout({
+    isOpen: false,
+    isCollapsedActive: true,
+    measuredHeight: 220,
+    hasDialogueSheet: true,
   });
-  assert.deepEqual(partialCaption, {
-    tone: "speaking",
-    tag: "语音输入",
-    text: "打开日历",
-    showWave: true,
-    audioLevel: 0.42,
-    connecting: false,
-  });
-  assert.equal(
-    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.428 }),
-    true,
-  );
-  assert.equal(
-    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.48 }),
-    false,
-  );
+  assert.equal(collapsedWithFeed.expanded, false);
+  assert.equal(collapsedWithFeed.width, 364);
+  assert.equal(collapsedWithFeed.height, 232);
 
-  // Confirm dialog suppresses bottom subtitle platter.
-  assert.equal(
-    deriveOverlayCaption({
-      voiceActive: true,
-      voicePhase: "speaking",
-      isBargeIn: true,
-      audioLevel: 0.5,
-      livePartial: "停一下",
-      lastRecognized: "",
-      voiceHint: "",
-      notice: null,
-      noticeText: "",
-      confirmOpen: true,
-    }),
-    null,
+  // AudioStreamHandle.setActive sends default streaming partial_interval_ms so live ASR partials work out of the box.
+  assert.equal(DEFAULT_AUDIO_PARTIAL_INTERVAL_MS, 450);
+  const OrigWS = globalThis.WebSocket;
+  const sentAudioFrames = [];
+  class FakeAudioWS {
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+    }
+    send(data) {
+      sentAudioFrames.push(data);
+    }
+    close() {}
+  }
+  globalThis.WebSocket = FakeAudioWS;
+  try {
+    const stream = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose() {},
+    });
+    stream.setActive(false, false);
+    stream.setActive(true, false, 0);
+    stream.closeImmediate();
+  } finally {
+    globalThis.WebSocket = OrigWS;
+  }
+  assert.deepEqual(
+    sentAudioFrames.map((raw) => JSON.parse(raw)),
+    [
+      { type: "state", active: false, tts_active: false, partial_interval_ms: 450 },
+      { type: "state", active: true, tts_active: false, partial_interval_ms: 0 },
+    ],
   );
-
-  const askCaption = deriveOverlayCaption({
-    voiceActive: false,
-    voicePhase: "off",
-    isBargeIn: false,
-    audioLevel: 0,
-    livePartial: "",
-    lastRecognized: "",
-    voiceHint: "",
-    notice: { id: 1, kind: "ask", text: "请确认收件人邮箱", ok: true },
-    noticeText: "请确认收件人邮箱",
-    confirmOpen: false,
-  });
-  assert.equal(askCaption?.tone, "ask");
-  assert.equal(askCaption?.tag, "AI 提问");
 });
 
 test("Electron main shell lazily creates click-through overlay window, toggles via menu, and binds voice hotkey", async () => {
@@ -3303,7 +3294,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   // Unauthorized sender & passive clear events do NOT create overlay.
   handlers["hud:overlay-event"](badEv, { type: "pointer.action", action: "click", label: "点击", x: 500, y: 500 });
   handlers["hud:overlay-event"](ev, { type: "overlay.reset" });
-  handlers["hud:overlay-event"](ev, { type: "caption.clear" });
+  handlers["hud:overlay-event"](ev, { type: "pointer.hide", delayMs: 200 });
   assert.equal(windows.length, 1);
 
   // First active overlay event lazily builds the transparent click-through overlay window.
@@ -3314,6 +3305,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   assert.equal(overlayWin.loadedUrl, "http://127.0.0.1:8000/overlay.html");
   assert.equal(overlayWin.opts.focusable, false);
   assert.equal(overlayWin.opts.transparent, true);
+  assert.equal(overlayWin.opts.enableLargerThanScreen, true);
   assert.ok(overlayWin.ops.some((op) => op[0] === "setIgnoreMouseEvents" && op[1] === true));
   assert.ok(overlayWin.ops.some((op) => op[0] === "setContentProtection" && op[1] === true));
 
@@ -3335,7 +3327,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   overlayWin.sent.length = 0;
   overlayWin.ops.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效与字幕");
+  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效");
   assert.ok(toggleItem, "expected overlay toggle menu item");
   toggleItem.click();
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", { type: "overlay.reset" }]]);
@@ -3347,7 +3339,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
 
   // Re-enabling via menu restores overlay and forwards new events.
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效与字幕");
+  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效");
   assert.ok(enableItem);
   enableItem.click();
   assert.ok(overlayWin.ops.some((op) => op[0] === "showInactive"));

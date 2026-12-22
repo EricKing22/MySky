@@ -1,8 +1,9 @@
+import { useEffect, useRef } from "react";
 import type React from "react";
 import { humanizeNoticeText } from "../shared/copy";
 import type { ConfirmRequest, NoticeItem } from "../shared/types";
 import { DismissGlyph, LevelBars } from "./Glyphs";
-import type { VoiceActivityPhase } from "./hudHelpers";
+import type { DialogueEntry, VoiceActivityPhase } from "./hudHelpers";
 
 export interface HudSheetsProps {
   isOpen: boolean;
@@ -25,14 +26,20 @@ export interface HudSheetsProps {
   micOn: boolean;
   audioLevel: number;
   expandedVoiceText: string;
+  showDialogue?: boolean;
+  dialogue?: readonly DialogueEntry[];
+  livePartial?: string;
+  statusActive?: boolean;
+  onDismissDialogue?: () => void;
+  onClearDialogue?: () => void;
 }
 
 const VOICE_PHASE_TAGS: Record<VoiceActivityPhase, string> = {
   off: "",
   connecting: "连接中",
-  listening: "聆听",
-  speaking: "收音",
-  barge_in: "打断",
+  listening: "聆听中",
+  speaking: "收音中",
+  barge_in: "打断纠偏",
 };
 
 export function HudSheets(props: HudSheetsProps) {
@@ -57,13 +64,47 @@ export function HudSheets(props: HudSheetsProps) {
     micOn,
     audioLevel,
     expandedVoiceText,
+    showDialogue = false,
+    dialogue = [],
+    livePartial = "",
+    statusActive = false,
+    onDismissDialogue,
+    onClearDialogue,
   } = props;
 
-  if (!isOpen) return null;
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const partialText = livePartial.trim();
+  const showLiveVoiceBubble = Boolean(
+    voiceActive &&
+      (partialText ||
+        voicePhase === "speaking" ||
+        voicePhase === "barge_in" ||
+        voicePhase === "connecting"),
+  );
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [dialogue.length, partialText, showLiveVoiceBubble, showDialogue]);
+
+  const dialogueVisible = Boolean(showDialogue && !confirmReq);
+  if (!isOpen && !dialogueVisible) return null;
+
+  const headerPhase =
+    VOICE_PHASE_TAGS[voicePhase] || (statusActive ? "执行中" : "实时对话");
+  const liveDraftText =
+    partialText ||
+    (voicePhase === "connecting"
+      ? "正在连接语音通道…"
+      : voicePhase === "barge_in"
+        ? "请直接说新指令…"
+        : "正在收音识别…");
 
   return (
     <>
-      {confirmReq && (
+      {isOpen && confirmReq && (
         <div className="ms-sheet confirm">
           <div className="ms-sheet-title">
             <span className="ms-confirm-dot" aria-hidden="true" />
@@ -94,7 +135,7 @@ export function HudSheets(props: HudSheetsProps) {
         </div>
       )}
 
-      {!confirmReq && dispatchError && (
+      {isOpen && !confirmReq && dispatchError && (
         <div className="ms-sheet error dismissible" role="alert">
           <span className="ms-whisper-text">
             {humanizeNoticeText(dispatchError, { ok: false, kind: "error" })}
@@ -110,7 +151,72 @@ export function HudSheets(props: HudSheetsProps) {
         </div>
       )}
 
-      {showNoticeSheet && notice && (
+      {dialogueVisible && (
+        <div className="ms-sheet ms-dialogue" data-voice-phase={voicePhase}>
+          <div className="ms-dialogue-head">
+            <div className="ms-dialogue-status">
+              {voiceActive ? (
+                <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+              ) : (
+                <span className={`ms-dialogue-dot${statusActive ? " active" : ""}`} />
+              )}
+              <span className="ms-dialogue-title">{headerPhase}</span>
+            </div>
+            <div className="ms-dialogue-actions">
+              {dialogue.length > 0 && onClearDialogue && (
+                <button
+                  type="button"
+                  className="ms-dialogue-text-btn"
+                  title="清空对话记录"
+                  onClick={onClearDialogue}
+                >
+                  清空
+                </button>
+              )}
+              {onDismissDialogue && (
+                <button
+                  type="button"
+                  className="ms-sheet-close"
+                  title="收起对话面板"
+                  onClick={onDismissDialogue}
+                >
+                  <DismissGlyph size={10} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div ref={listRef} className="ms-dialogue-list">
+            {dialogue.length === 0 && !showLiveVoiceBubble && (
+              <div className="ms-dialogue-empty">
+                {voiceActive ? "直接说话即可，我正听着…" : "输入或说出指令开始对话"}
+              </div>
+            )}
+            {dialogue.map((item) => (
+              <div
+                key={item.id}
+                className={`ms-msg ${item.role} tone-${item.tone ?? "normal"}`}
+              >
+                {item.role === "assistant" && typeof item.step === "number" && item.tone === "action" && (
+                  <span className="ms-msg-step">#{item.step}</span>
+                )}
+                <span className="ms-msg-text">{item.text}</span>
+              </div>
+            ))}
+            {showLiveVoiceBubble && (
+              <div
+                className={`ms-msg user live${voicePhase === "barge_in" ? " barge" : ""}`}
+                aria-live="polite"
+              >
+                <span className="ms-msg-live-dot" aria-hidden="true" />
+                <span className="ms-msg-text">{liveDraftText}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {isOpen && !dialogueVisible && showNoticeSheet && notice && (
         <div
           className={`ms-sheet whisper ${notice.kind} ${notice.kind === "error" ? "dismissible" : ""}`}
         >
@@ -128,7 +234,7 @@ export function HudSheets(props: HudSheetsProps) {
         </div>
       )}
 
-      {showExpandedToast && (
+      {isOpen && !dialogueVisible && showExpandedToast && (
         <div
           className={`ms-sheet whisper ${toastTone} dismissible`}
           role={toastTone === "error" ? "alert" : "status"}
@@ -140,7 +246,7 @@ export function HudSheets(props: HudSheetsProps) {
         </div>
       )}
 
-      {!confirmReq && !dispatchError && voiceActive && (
+      {isOpen && !dialogueVisible && !confirmReq && !dispatchError && voiceActive && (
         <div className="ms-sheet whisper voice" data-voice-phase={voicePhase}>
           <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
           {VOICE_PHASE_TAGS[voicePhase] && (

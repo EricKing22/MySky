@@ -11,22 +11,21 @@ import type {
   ConfirmRequest,
   HudStatus,
   NoticeItem,
-  OverlayCaptionPayload,
   TraceEvent,
   UiSettings,
 } from "../shared/types";
+import { extractOverlayActionFromTrace } from "../overlay/overlayHelpers";
 import {
-  deriveOverlayCaption,
-  extractOverlayActionFromTrace,
-  overlayCaptionsEqual,
-} from "../overlay/overlayHelpers";
-import {
+  appendDialogueEntry,
   classifyHudKeyAction,
   computeHudLayout,
   decideTextSubmitRoute,
   deriveBriefText,
   deriveHudMood,
   deriveHudVisualTone,
+  type DialogueEntry,
+  type DialogueRole,
+  type DialogueTone,
   formatNativeAvCapability,
   HUD_MOTION_TIMINGS,
   isPointInHudRegions,
@@ -49,7 +48,8 @@ export function HudApp() {
   const [toastText, setToastText] = useState("");
   const [toastTone, setToastTone] = useState<"info" | "warn" | "error">("info");
   const [hasPendingStart, setHasPendingStart] = useState(false);
-  const [captionNotice, setCaptionNotice] = useState<NoticeItem | null>(null);
+  const [dialogue, setDialogue] = useState<DialogueEntry[]>([]);
+  const [dialogueDismissed, setDialogueDismissed] = useState(false);
 
   const clientRef = useRef<MySkyHudClient | null>(null);
   const clientInstanceIdRef = useRef<string>(
@@ -87,8 +87,8 @@ export function HudApp() {
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const idleNoticeTimerRef = useRef<number | null>(null);
-  const captionNoticeTimerRef = useRef<number | null>(null);
-  const lastOverlayCaptionRef = useRef<OverlayCaptionPayload | null>(null);
+  const dialogueSeqRef = useRef<number>(0);
+  const prevVoiceActiveRef = useRef<boolean>(false);
   const clearBargeInRef = useRef<() => void>(() => {});
   const toggleVoiceRef = useRef<() => Promise<void>>(async () => {});
 
@@ -375,13 +375,18 @@ export function HudApp() {
     pendingConfirmTimerRef.current = null;
   }, []);
 
-  const clearCaptionNotice = useCallback(() => {
-    if (captionNoticeTimerRef.current !== null) {
-      window.clearTimeout(captionNoticeTimerRef.current);
-      captionNoticeTimerRef.current = null;
-    }
-    setCaptionNotice(null);
-  }, []);
+  const pushDialogue = useCallback(
+    (role: DialogueRole, text: string, opts?: { tone?: DialogueTone; step?: number }) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const nextId = ++dialogueSeqRef.current;
+      setDialogue((prev) =>
+        appendDialogueEntry(prev, { role, text: clean, tone: opts?.tone, step: opts?.step }, nextId),
+      );
+      setDialogueDismissed(false);
+    },
+    [],
+  );
 
   const submitSteer = useCallback(
     (text: string, steerOpts?: { isManualText?: boolean }): boolean => {
@@ -392,7 +397,6 @@ export function HudApp() {
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
       clearToast();
-      clearCaptionNotice();
       if (!clientRef.current.isConnected()) {
         expandHud();
         setDispatchError("连接已断开，指令未发送。");
@@ -409,13 +413,14 @@ export function HudApp() {
         return false;
       }
       clearBargeInRef.current();
+      pushDialogue("user", clean);
       if (isManualText) {
         setInput("");
         showToast(STEER_SENT_TOAST, 2000, { tone: "info" });
       }
       return true;
     },
-    [clearCaptionNotice, clearToast, collapseHud, expandHud, showToast, stopSpeech],
+    [clearToast, collapseHud, expandHud, pushDialogue, showToast, stopSpeech],
   );
 
   const submitGoal = useCallback(
@@ -435,7 +440,6 @@ export function HudApp() {
       setDispatchError("");
       setNotice((prev) => (prev?.kind === "error" ? null : prev));
       if (isManualText) clearToast();
-      clearCaptionNotice();
       if (!clientRef.current.isConnected()) {
         expandHud();
         setDispatchError("连接已断开，指令未发送。");
@@ -455,6 +459,7 @@ export function HudApp() {
         setDispatchError("连接已断开，指令未发送。");
         return;
       }
+      pushDialogue("user", text);
       if (isManualText) {
         setInput("");
       }
@@ -466,7 +471,7 @@ export function HudApp() {
         setHasPendingStart(true);
       }
     },
-    [clearCaptionNotice, clearToast, collapseHud, expandHud, stopSpeech, submitSteer],
+    [clearToast, collapseHud, expandHud, pushDialogue, stopSpeech, submitSteer],
   );
 
   const stopTaskCore = useCallback(
@@ -476,8 +481,6 @@ export function HudApp() {
       clearPendingStart();
       stopSpeech();
       clearPendingConfirmTimer();
-      clearCaptionNotice();
-      lastOverlayCaptionRef.current = null;
       window.myskyDesktop?.sendOverlayEvent?.({ type: "overlay.reset" });
       setNotice((prev) => (prev?.kind === "ask" || prev?.kind === "error" ? null : prev));
       return Boolean(
@@ -487,7 +490,7 @@ export function HudApp() {
         ),
       );
     },
-    [clearCaptionNotice, clearPendingConfirmTimer, clearPendingStart, stopSpeech],
+    [clearPendingConfirmTimer, clearPendingStart, stopSpeech],
   );
 
   const statusActive = Boolean(status?.active);
@@ -516,6 +519,7 @@ export function HudApp() {
     setInput,
     setDispatchError,
     setNotice,
+    onUserUtterance: (text) => pushDialogue("user", text),
   });
 
   const {
@@ -593,6 +597,16 @@ export function HudApp() {
   const isCollapsedActive = !isOpen && hasCollapsedActive;
   const nativeAvCapability = formatNativeAvCapability(status);
   const hasCapabilityBadge = Boolean(nativeAvCapability) && !confirmReq;
+  const showDialogue = Boolean(
+    !confirmReq && !dialogueDismissed && (voiceActive || dialogue.length > 0),
+  );
+
+  useEffect(() => {
+    if (voiceActive && !prevVoiceActiveRef.current) {
+      setDialogueDismissed(false);
+    }
+    prevVoiceActiveRef.current = voiceActive;
+  }, [voiceActive]);
 
   const syncLayout = useCallback(() => {
     const desktop = window.myskyDesktop;
@@ -610,6 +624,7 @@ export function HudApp() {
       isCollapsedActive,
       measuredHeight,
       hasCapabilityBadge,
+      hasDialogueSheet: showDialogue,
     });
     const prev = lastLayoutRef.current;
     if (
@@ -661,6 +676,7 @@ export function HudApp() {
     hasCapabilityBadge,
     isCollapsedActive,
     isOpen,
+    showDialogue,
   ]);
 
   useLayoutEffect(() => {
@@ -673,6 +689,9 @@ export function HudApp() {
     voiceHint,
     toastText,
     dispatchError,
+    dialogue.length,
+    showDialogue,
+    livePartial,
     status?.state,
     status?.barge_in,
     status?.action_format,
@@ -784,8 +803,6 @@ export function HudApp() {
               lastStatusVersionRef.current = null;
               clearPendingStart();
               clearConfirmUi();
-              clearCaptionNotice();
-              lastOverlayCaptionRef.current = null;
               window.myskyDesktop?.sendOverlayEvent?.({ type: "overlay.reset" });
               teardownAudio({ graceful: false });
               setStatus(null);
@@ -868,28 +885,22 @@ export function HudApp() {
             setNotice(item);
             const friendly =
               humanizeNoticeText(item.text, { ok: item.ok, kind: item.kind }) || item.text;
+            const entryTone: DialogueTone =
+              item.kind === "ask"
+                ? "ask"
+                : item.kind === "done"
+                  ? "done"
+                  : item.kind === "error" || item.ok === false
+                    ? "error"
+                    : "action";
+            pushDialogue("assistant", friendly, { tone: entryTone, step: item.step });
             if (item.kind === "ask") {
-              if (captionNoticeTimerRef.current !== null) {
-                window.clearTimeout(captionNoticeTimerRef.current);
-                captionNoticeTimerRef.current = null;
-              }
-              setCaptionNotice(item);
               expandHud();
               speakNotice(friendly);
             } else if (item.kind === "done") {
-              if (captionNoticeTimerRef.current !== null) {
-                window.clearTimeout(captionNoticeTimerRef.current);
-                captionNoticeTimerRef.current = null;
-              }
-              setCaptionNotice(item);
-              captionNoticeTimerRef.current = window.setTimeout(() => {
-                captionNoticeTimerRef.current = null;
-                setCaptionNotice((prev) => (prev?.id === item.id ? null : prev));
-              }, 4200);
               showToast(friendly.slice(0, 36), 3200, { tone: "info" });
               speakNotice(friendly);
             } else if (item.kind === "error") {
-              clearCaptionNotice();
               showToast(friendly.slice(0, 42), 3600, { tone: "error" });
             } else if (item.kind === "action" && item.ok === false) {
               showToast(friendly.slice(0, 36), 3200, { tone: "error" });
@@ -934,8 +945,6 @@ export function HudApp() {
       offToggleVoice?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
-      if (captionNoticeTimerRef.current !== null) window.clearTimeout(captionNoticeTimerRef.current);
-      lastOverlayCaptionRef.current = null;
       window.myskyDesktop?.sendOverlayEvent?.({ type: "overlay.reset" });
       clearShrinkTimer();
       clearExpandRaf();
@@ -950,7 +959,6 @@ export function HudApp() {
   }, [
     applyHudStatus,
     cleanupVoice,
-    clearCaptionNotice,
     clearDomFocusTimer,
     clearExpandRaf,
     clearPendingConfirmTimer,
@@ -958,6 +966,7 @@ export function HudApp() {
     clearShrinkTimer,
     expandHud,
     hasLiveCapture,
+    pushDialogue,
     scheduleDomFocus,
     showToast,
     speakNotice,
@@ -1120,49 +1129,6 @@ export function HudApp() {
       (!showNoticeSheet || toastText !== noticeText),
   );
   const micDisabled = !connected || (!voiceActive && settings?.voice_channel === "off");
-  const captionNoticeText = captionNotice
-    ? humanizeNoticeText(captionNotice.text, {
-        ok: captionNotice.ok,
-        kind: captionNotice.kind,
-      }) || captionNotice.text
-    : "";
-
-  useEffect(() => {
-    const sendOverlay = window.myskyDesktop?.sendOverlayEvent;
-    if (!sendOverlay) return;
-    const nextCaption = deriveOverlayCaption({
-      voiceActive,
-      voicePhase,
-      isBargeIn,
-      audioLevel,
-      livePartial,
-      lastRecognized,
-      voiceHint,
-      notice: captionNotice,
-      noticeText: captionNoticeText,
-      confirmOpen: Boolean(confirmReq),
-    });
-    if (overlayCaptionsEqual(lastOverlayCaptionRef.current, nextCaption)) {
-      return;
-    }
-    lastOverlayCaptionRef.current = nextCaption;
-    if (nextCaption) {
-      sendOverlay({ type: "caption.update", caption: nextCaption });
-    } else {
-      sendOverlay({ type: "caption.clear" });
-    }
-  }, [
-    audioLevel,
-    captionNotice,
-    captionNoticeText,
-    confirmReq,
-    isBargeIn,
-    lastRecognized,
-    livePartial,
-    voiceActive,
-    voiceHint,
-    voicePhase,
-  ]);
 
   return (
     <div className="ms-stage" onContextMenu={openMenu}>
@@ -1191,7 +1157,6 @@ export function HudApp() {
           onDismissNotice={() => {
             setNotice(null);
             clearToast();
-            clearCaptionNotice();
           }}
           showExpandedToast={showExpandedToast}
           toastText={toastText}
@@ -1203,6 +1168,15 @@ export function HudApp() {
           micOn={micOn}
           audioLevel={audioLevel}
           expandedVoiceText={expandedVoiceText}
+          showDialogue={showDialogue}
+          dialogue={dialogue}
+          livePartial={livePartial}
+          statusActive={Boolean(status?.active)}
+          onDismissDialogue={() => setDialogueDismissed(true)}
+          onClearDialogue={() => {
+            setDialogue([]);
+            if (!voiceActive) setDialogueDismissed(true);
+          }}
         />
 
         <HudPill
@@ -1240,6 +1214,7 @@ export function HudApp() {
             collapseHud();
           }}
           onExpandCollapsed={() => {
+            if (dialogue.length > 0) setDialogueDismissed(false);
             expandHud({
               focus: true,
               afterOpen: () => {

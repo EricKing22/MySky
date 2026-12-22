@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LevelBars } from "../hud/Glyphs";
 import type {
   OverlayActionKind,
-  OverlayCaptionPayload,
   OverlayEvent,
   OverlayScrollDirection,
 } from "../shared/types";
@@ -50,7 +48,6 @@ export function OverlayApp() {
     errorFlash: false,
   });
   const [effects, setEffects] = useState<TransientEffect[]>([]);
-  const [caption, setCaption] = useState<OverlayCaptionPayload | null>(null);
 
   const effectSeqRef = useRef(0);
   const pointerRef = useRef(pointer);
@@ -116,7 +113,6 @@ export function OverlayApp() {
     effectTimersRef.current.clear();
     setPointer((prev) => (prev.visible ? { ...prev, visible: false, errorFlash: false } : prev));
     setEffects([]);
-    setCaption(null);
   }, [clearDragGlideTimer, clearErrorFlashTimer, clearPointerTimer]);
 
   const handleOverlayEvent = useCallback(
@@ -125,16 +121,6 @@ export function OverlayApp() {
 
       if (ev.type === "overlay.reset") {
         resetAll();
-        return;
-      }
-
-      if (ev.type === "caption.clear") {
-        setCaption(null);
-        return;
-      }
-
-      if (ev.type === "caption.update") {
-        setCaption(ev.caption);
         return;
       }
 
@@ -318,21 +304,6 @@ export function OverlayApp() {
           </div>
         )}
       </div>
-
-      {/* Bottom-center live voice & AI subtitle platter */}
-      {caption && (
-        <div className="ms-ov-caption-anchor">
-          <div className={`ms-ov-caption tone-${caption.tone}`}>
-            {caption.showWave && (
-              <span className="ms-ov-caption-wave">
-                <LevelBars level={caption.audioLevel} connecting={caption.connecting} />
-              </span>
-            )}
-            <span className="ms-ov-caption-tag">{caption.tag}</span>
-            <span className="ms-ov-caption-text">{caption.text}</span>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,12 +1,9 @@
 import type {
-  NoticeItem,
   OverlayActionKind,
-  OverlayCaptionPayload,
   OverlayEvent,
   OverlayScrollDirection,
   TraceEvent,
 } from "../shared/types";
-import type { VoiceActivityPhase } from "../hud/hudHelpers";
 
 export const OVERLAY_COORD_MAX = 1000;
 export const OVERLAY_POINTER_IDLE_MS = 3200;
@@ -191,105 +188,4 @@ export function extractOverlayActionFromTrace(ev: TraceEvent): OverlayEvent | nu
     label: formatOverlayActionLabel(actionKind, { keys }),
     step: typeof ev.step === "number" ? ev.step : undefined,
   };
-}
-
-/**
- * Compute the bottom-center screen caption state from live voice activity and agent notices.
- * Returns `null` when idle/silent so the overlay never clutters the desktop.
- */
-export function deriveOverlayCaption(params: {
-  voiceActive: boolean;
-  voicePhase: VoiceActivityPhase;
-  isBargeIn: boolean;
-  audioLevel: number;
-  livePartial: string;
-  lastRecognized: string;
-  voiceHint: string;
-  notice: NoticeItem | null;
-  noticeText: string;
-  confirmOpen: boolean;
-}): OverlayCaptionPayload | null {
-  if (params.confirmOpen) return null;
-
-  const partial = params.livePartial.trim();
-  const recognized = params.lastRecognized.trim();
-  const level = Number.isFinite(params.audioLevel)
-    ? Math.max(0, Math.min(1, params.audioLevel))
-    : 0;
-
-  if (params.isBargeIn) {
-    return {
-      tone: "barge_in",
-      tag: "打断纠偏",
-      text: partial || params.voiceHint.trim() || "请直接说新指令…",
-      showWave: params.voiceActive,
-      audioLevel: level,
-      connecting: params.voicePhase === "connecting",
-    };
-  }
-
-  if (params.voiceActive && partial) {
-    return {
-      tone: "speaking",
-      tag: "语音输入",
-      text: partial,
-      showWave: true,
-      audioLevel: level,
-      connecting: false,
-    };
-  }
-
-  if (params.voiceActive && params.voicePhase === "speaking") {
-    return {
-      tone: "speaking",
-      tag: "收音中",
-      text: params.voiceHint.trim() || "正在识别语音…",
-      showWave: true,
-      audioLevel: level,
-      connecting: false,
-    };
-  }
-
-  if (recognized) {
-    return {
-      tone: "recognized",
-      tag: "已识别",
-      text: recognized,
-      showWave: false,
-      audioLevel: 0,
-      connecting: false,
-    };
-  }
-
-  if (params.notice && (params.notice.kind === "ask" || params.notice.kind === "done")) {
-    const clean = (params.noticeText || params.notice.text || "").trim();
-    if (clean) {
-      return {
-        tone: params.notice.kind === "ask" ? "ask" : "done",
-        tag: params.notice.kind === "ask" ? "AI 提问" : "已完成",
-        text: clean,
-        showWave: false,
-        audioLevel: 0,
-        connecting: false,
-      };
-    }
-  }
-
-  return null;
-}
-
-export function overlayCaptionsEqual(
-  a: OverlayCaptionPayload | null,
-  b: OverlayCaptionPayload | null,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.tone === b.tone &&
-    a.tag === b.tag &&
-    a.text === b.text &&
-    a.showWave === b.showWave &&
-    a.connecting === b.connecting &&
-    Math.abs(a.audioLevel - b.audioLevel) < 0.015
-  );
 }
