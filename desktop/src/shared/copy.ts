@@ -148,7 +148,10 @@ export function humanizeNoticeText(
   if (/^(?:duplex_silent_no_progress|noop_without_progress)$/i.test(text)) {
     return "模型未返回可执行操作，任务未完成，请重试或换种说法。";
   }
-  if (/^(?:noop_settled|duplex_silent_gate)$/i.test(text)) {
+  if (/^wait_without_progress$/i.test(text)) {
+    return "画面持续无变化，已自动停止等待。";
+  }
+  if (/^(?:noop_settled|wait_settled|duplex_silent_gate)$/i.test(text)) {
     return isErrorNotice
       ? "模型未返回可执行操作，任务未完成，请重试或换种说法。"
       : "画面已稳定，操作完成";

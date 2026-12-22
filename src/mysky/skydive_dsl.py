@@ -48,6 +48,7 @@ from .protocol import (
     NormCoord,
     ProtocolError,
     clamp_scroll,
+    format_platform_os_label,
     normalize_key_name,
     parse_canonical_hotkey,
     sanitize_ax_tree_for_prompt,
@@ -230,6 +231,13 @@ SKYDIVE_17_SYSTEM_PROMPT = (
     "on macOS; `hold ctrl` -> `press t` -> `release` on Linux) or focus the address bar "
     "(`cmd+l` / `ctrl+l`), then type the `https://...` URL and `press enter`. If no browser "
     "is visible, open Chrome/Safari first or launch the `https://...` URL directly via Spotlight.\n"
+    "Shortcuts by OS (CRITICAL): on macOS (darwin), ALWAYS use `cmd` (NEVER `ctrl`) for "
+    "browser/app shortcuts (`cmd+t` new tab, `cmd+l` address bar, `cmd+a` select all, "
+    "`cmd+c`/`cmd+v` copy/paste, `cmd+w` close tab); on Linux/Windows, use `ctrl`.\n"
+    "Completion (CRITICAL): Check the current screenshot and recent commands before acting. "
+    "Once the user's goal is visibly complete on screen (e.g. the requested app or website "
+    "is already open, or the requested action succeeded), IMMEDIATELY output `stop` — do NOT "
+    "repeat `sleep`/`wait` or redundant actions on an already-settled screen.\n"
     "Rules: Emit ONE atomic action per turn (do not chain click/hotkey and text in one turn; "
     "focus first, then type on the next turn). Always `move X,Y` before `click` or `drag`. "
     "Key combos use `hold <MOD>` -> `press <KEY>` -> `release`. Always `release` every "
@@ -1447,8 +1455,11 @@ def build_skydive_user_prompt(
         f"Step: {step}",
         f"Foreground window: {window_title or 'unknown'}",
     ]
-    if platform_os:
-        lines.append(f"Target OS: {platform_os}")
+    os_label = format_platform_os_label(platform_os)
+    if os_label == "macOS":
+        lines.append("Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)")
+    elif os_label:
+        lines.append(f"Target OS: {os_label}")
     if steering:
         lines.append(f"[Live user steering]: {steering}")
     if extra_instructions:
@@ -1477,8 +1488,9 @@ def build_skydive_user_prompt(
             )
         else:
             lines.append(
-                "Verify Recent commands against the full Goal: if any requested step is still "
-                "pending, emit the next Skydive-17 command(s) now instead of stopping."
+                "Verify Recent commands against the full Goal: if the goal is already visibly "
+                "complete on the current screen, IMMEDIATELY emit `stop` (do NOT emit "
+                "`sleep`/`wait`). Otherwise emit the next Skydive-17 command(s) now."
             )
     lines.append("Respond with Skydive-17 command line(s) only.")
     return "\n".join(lines)

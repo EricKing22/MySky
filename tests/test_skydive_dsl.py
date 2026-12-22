@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from mysky.protocol import ActionKind, DesktopAction, NormCoord, ProtocolError
@@ -722,3 +724,360 @@ def test_standalone_release_maps_to_noop_and_keeps_invalid_release_combos_closed
     for bad in ("release extra", "hold cmd\nrelease", "move 500,500\nclick\nrelease"):
         with pytest.raises(ProtocolError):
             parse_skydive_to_desktop_action(bad)
+
+
+def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> None:
+    """Issues #20 & #21: darwin->macOS normalization, cmd reinforcement, and stop completion rule."""
+    from mysky.config import DuplexSettings
+    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.protocol import format_platform_os_label
+    from mysky.providers.base import TurnContext
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    assert format_platform_os_label("darwin") == "macOS"
+    assert format_platform_os_label("Darwin") == "macOS"
+    assert format_platform_os_label("macos") == "macOS"
+    assert format_platform_os_label("linux") == "Linux"
+    assert format_platform_os_label("win32") == "Windows"
+    assert format_platform_os_label("") == ""
+
+    assert "{" not in SKYDIVE_17_SYSTEM_PROMPT and "}" not in SKYDIVE_17_SYSTEM_PROMPT
+    assert "Shortcuts by OS (CRITICAL):" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "ALWAYS use `cmd` (NEVER `ctrl`)" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "Completion (CRITICAL):" in SKYDIVE_17_SYSTEM_PROMPT
+    assert "IMMEDIATELY output `stop`" in SKYDIVE_17_SYSTEM_PROMPT
+
+    u_darwin = build_skydive_user_prompt(
+        goal="用chrome打开小红书",
+        step=1,
+        window_title="New Tab - Google Chrome",
+        platform_os="darwin",
+        has_progress=False,
+    )
+    assert "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)" in u_darwin
+    assert "Target OS: darwin" not in u_darwin
+
+    u_progress = build_skydive_user_prompt(
+        goal="打开chrome",
+        step=2,
+        window_title="New Tab - Google Chrome",
+        platform_os="darwin",
+        has_progress=True,
+    )
+    assert "IMMEDIATELY emit `stop`" in u_progress
+
+    planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", mode="single", action_format="skydive_17")
+    )
+    frame = VirtualDesktopRuntime().capture_frame(2)
+    delta = planner._format_delta_turn(
+        TurnContext(
+            session_id="s-20-21",
+            revision=1,
+            step=2,
+            goal="打开chrome",
+            frame=frame,
+            platform_os="darwin",
+            history=({"kind": "open_app", "app": "Chrome", "ok": True},),
+        ),
+        "打开chrome",
+        last_goal="打开chrome",
+        has_speech=False,
+    )
+    assert "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)" in delta
+    assert "emit `stop` immediately" in delta
+    assert "{" not in delta and "}" not in delta
+
+    # Active live steering must not append completion stop/done reminder in delta turn.
+    delta_steered = planner._format_delta_turn(
+        TurnContext(
+            session_id="s-20-21",
+            revision=1,
+            step=2,
+            goal="打开chrome",
+            frame=frame,
+            platform_os="darwin",
+            steering_text="点右上角设置",
+            history=({"kind": "open_app", "app": "Chrome", "ok": True},),
+        ),
+        "打开chrome",
+        last_goal="打开chrome",
+        has_speech=False,
+    )
+    assert "emit `stop` immediately" not in delta_steered
+
+    # Dual-mode full user turn must not instruct JSON {"action":"done"} (which conflicts with dual contract).
+    dual_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", mode="dual", action_format="json")
+    )
+    dual_turn = dual_planner._format_user_turn(
+        TurnContext(
+            session_id="s-dual",
+            revision=1,
+            step=2,
+            goal="打开chrome",
+            frame=frame,
+            platform_os="darwin",
+            duplex_mode="dual",
+            history=({"kind": "click", "x": 500, "y": 500, "ok": True},),
+        ),
+        "打开chrome",
+        mode="dual",
+    )
+    assert '{"action":"done"}' not in dual_turn
+    assert "<|silent|>" in dual_turn
+
+    # Session trace telemetry classifies wait_without_progress alongside noop_without_progress.
+    from mysky.ui_server import _classify_end_reason_code
+
+    assert (
+        _classify_end_reason_code(
+            completed=False, has_ask=False, raw_reason="wait_without_progress"
+        )
+        == "no_progress"
+    )
+
+
+@pytest.mark.asyncio
+async def test_issue21_static_wait_convergence_and_default_takeover_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #21 static-screen WAIT settles cleanly; mouse movement is not intercepted by default."""
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import AppSettings, SafetySettings
+    from mysky.gateway.server import create_gateway_app
+    from mysky.providers.mock import ScriptedPlanner
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+    from mysky.ui_server import UiSettings
+
+    # 1. Default settings disable mouse-takeover interception on both CLI and UI; opt-in still works.
+    monkeypatch.delenv("MYSKY_TAKEOVER_PX", raising=False)
+    default_cfg = AppSettings.from_env()
+    assert default_cfg.safety.takeover_mouse_threshold_px == 0
+    default_ui = UiSettings()
+    assert default_ui.takeover_guard is False
+    assert default_ui.to_app_settings(default_cfg).safety.takeover_mouse_threshold_px == 0
+    assert (
+        UiSettings(takeover_guard=True)
+        .to_app_settings(default_cfg)
+        .safety.takeover_mouse_threshold_px
+        == 40
+    )
+    monkeypatch.setenv("MYSKY_TAKEOVER_PX", "40")
+    assert SafetySettings.from_env().takeover_mouse_threshold_px == 40
+    assert UiSettings.from_app_settings(AppSettings.from_env()).takeover_guard is True
+
+    # 2. Moving the mouse 500px mid-run does NOT block clicks under default settings.
+    class _MovingPointerRuntime(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self._reads = 0
+
+        def pointer_position(self) -> tuple[int, int]:
+            self._reads += 1
+            return (100 + self._reads * 250, 100)
+
+    cfg_auto = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=12))
+    assert cfg_auto.safety.takeover_mouse_threshold_px == 0
+    app_move = create_gateway_app(
+        cfg_auto,
+        planner=ScriptedPlanner(
+            [
+                DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                DesktopAction(kind=ActionKind.DONE, reason="clicked"),
+            ]
+        ),
+    )
+    srv = uvicorn.Server(uvicorn.Config(app_move, host="127.0.0.1", port=0, log_level="error"))
+    srv_task = asyncio.create_task(srv.serve())
+    while not srv.started:
+        await asyncio.sleep(0.02)
+    try:
+        port = srv.servers[0].sockets[0].getsockname()[1]
+        rt_move = _MovingPointerRuntime()
+        res_move = await MySkyController(rt_move, cfg_auto).run_goal(
+            "Click CONFIRM", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+        )
+        assert res_move.completed is True
+        assert rt_move.buttons[0].clicked_count == 1
+    finally:
+        srv.should_exit = True
+        await srv_task
+
+    # 3. Static-screen consecutive WAITs settle cleanly (with progress -> wait_settled; without -> wait_without_progress).
+    for has_mutating, expected_ok, expected_reason in (
+        (True, True, "wait_settled"),
+        (False, False, "wait_without_progress"),
+    ):
+        actions = (
+            [DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))]
+            if has_mutating
+            else []
+        ) + [DesktopAction(kind=ActionKind.WAIT, duration_ms=10)] * 8
+        app_wait = create_gateway_app(cfg_auto, planner=ScriptedPlanner(actions))
+        srv_w = uvicorn.Server(
+            uvicorn.Config(app_wait, host="127.0.0.1", port=0, log_level="error")
+        )
+        task_w = asyncio.create_task(srv_w.serve())
+        while not srv_w.started:
+            await asyncio.sleep(0.02)
+        try:
+            port_w = srv_w.servers[0].sockets[0].getsockname()[1]
+            res_w = await MySkyController(VirtualDesktopRuntime(), cfg_auto).run_goal(
+                "Wait loop", gateway_url=f"ws://127.0.0.1:{port_w}/ws/session"
+            )
+            assert res_w.completed is expected_ok
+            assert res_w.reason == expected_reason
+            assert res_w.steps == (4 if has_mutating else 3)
+        finally:
+            srv_w.should_exit = True
+            await task_w
+
+    # 4. Changing frames during WAIT (real loading animation) do NOT trigger premature static-wait settle.
+    class _LoadingRuntime(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self._frame_idx = 0
+
+        def capture_image(self) -> Any:
+            self._frame_idx += 1
+            self.alert_banner = f"Loading step {self._frame_idx}..."
+            return super().capture_image()
+
+    actions_loading = [DesktopAction(kind=ActionKind.WAIT, duration_ms=10)] * 4 + [
+        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+        DesktopAction(kind=ActionKind.DONE, reason="loaded"),
+    ]
+    app_load = create_gateway_app(cfg_auto, planner=ScriptedPlanner(actions_loading))
+    srv_l = uvicorn.Server(uvicorn.Config(app_load, host="127.0.0.1", port=0, log_level="error"))
+    task_l = asyncio.create_task(srv_l.serve())
+    while not srv_l.started:
+        await asyncio.sleep(0.02)
+    try:
+        port_l = srv_l.servers[0].sockets[0].getsockname()[1]
+        rt_l = _LoadingRuntime()
+        res_l = await MySkyController(rt_l, cfg_auto).run_goal(
+            "Wait for load", gateway_url=f"ws://127.0.0.1:{port_l}/ws/session"
+        )
+        assert res_l.completed is True
+        assert res_l.reason == "loaded"
+        assert rt_l.buttons[0].clicked_count == 1
+    finally:
+        srv_l.should_exit = True
+        await task_l
+
+
+@pytest.mark.asyncio
+async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> None:
+    """Mid-wait screen change / prefetched proposal and pure barge-in resume reset static WAIT."""
+    import asyncio
+    import json
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController, _GoalLoopState, _RunToken
+    from mysky.config import AppSettings, SafetySettings
+    from mysky.gateway.server import create_gateway_app
+    from mysky.protocol import ExecutionReceipt
+    from mysky.providers.mock import ScriptedPlanner
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+    from mysky.safety import SafetyGuard
+
+    # 1. Unit checks for _handle_noop_outcome mid-wait signals (prefetch, stream/passive change, heartbeat WAIT).
+    rt = VirtualDesktopRuntime()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=12))
+    ctrl = MySkyController(rt, cfg)
+    f1 = rt.capture_frame(1)
+    rt.alert_banner = "Loaded!"
+    f2 = rt.capture_frame(2)
+    wait_act = DesktopAction(kind=ActionKind.WAIT, duration_ms=1000)
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+    ok_receipt = ExecutionReceipt(action_id="a-3", ok=True, detail="waited")
+
+    def _state_after_two_waits() -> _GoalLoopState:
+        tok = _RunToken(1, asyncio.get_running_loop())
+        st = _GoalLoopState(
+            goal="g", token=tok, guard=SafetyGuard(cfg.safety), platform_os="darwin"
+        )
+        st.consecutive_static_waits = 2
+        st.last_static_wait_digest = f1.digest
+        st.last_pushed_digest = f1.digest
+        return st
+
+    # 1a) Prefetched CLICK on new frame f2 must NOT settle; resets counter cleanly.
+    st_pf = _state_after_two_waits()
+    st_pf.last_pushed_digest = f2.digest
+    st_pf.prefetched_proposal = (f2, "a-4", click_act)
+    assert ctrl._handle_noop_outcome(st_pf, 3, wait_act, ok_receipt, frame_digest=f1.digest) is None
+    assert st_pf.consecutive_static_waits == 0
+    assert st_pf.prefetched_proposal is not None
+
+    # 1b) Mid-wait stream / silent frame update (no prefetch) must NOT settle; resets counter cleanly.
+    st_stream = _state_after_two_waits()
+    st_stream.last_pushed_digest = f2.digest
+    st_stream.wait_screen_changed = True
+    assert (
+        ctrl._handle_noop_outcome(st_stream, 3, wait_act, ok_receipt, frame_digest=f1.digest)
+        is None
+    )
+    assert st_stream.consecutive_static_waits == 0
+
+    # 1c) Same-digest heartbeat WAIT prefetch STILL settles at step 3 (no infinite static loop).
+    st_hb = _state_after_two_waits()
+    st_hb.prefetched_proposal = (f1, "a-4", wait_act)
+    settled = ctrl._handle_noop_outcome(st_hb, 3, wait_act, ok_receipt, frame_digest=f1.digest)
+    assert settled is not None
+    assert settled.reason == "wait_without_progress"
+
+    # 2. Pure barge_in() -> resume_after_barge_in() without steer resets static-WAIT counter.
+    rt_b = VirtualDesktopRuntime()
+    ack_ev = asyncio.Event()
+    wait_short = DesktopAction(kind=ActionKind.WAIT, duration_ms=20)
+    planner = ScriptedPlanner(
+        [
+            wait_short,
+            wait_short,
+            wait_short,
+            click_act,
+            DesktopAction(kind=ActionKind.DONE, reason="ok"),
+        ]
+    )
+    app_b = create_gateway_app(cfg, planner=planner)
+
+    async def _tap(scope: Any, receive: Any, send: Any) -> None:
+        async def _send(msg: Any) -> None:
+            if msg.get("text") and json.loads(msg["text"]).get("type") == "goal.barge_in.ack":
+                ack_ev.set()
+            await send(msg)
+
+        await app_b(scope, receive, _send)
+
+    ctrl_b: MySkyController
+
+    def _on_step(step: int, _act: DesktopAction, _rec: ExecutionReceipt) -> None:
+        if step == 2:
+            ctrl_b.barge_in()
+
+    ctrl_b = MySkyController(rt_b, cfg, on_step=_on_step)
+    srv_b = uvicorn.Server(uvicorn.Config(_tap, host="127.0.0.1", port=0, log_level="error"))
+    srv_task = asyncio.create_task(srv_b.serve())
+    while not srv_b.started:
+        await asyncio.sleep(0.02)
+    try:
+        port_b = srv_b.servers[0].sockets[0].getsockname()[1]
+        run_task = asyncio.create_task(
+            ctrl_b.run_goal("Click CONFIRM", gateway_url=f"ws://127.0.0.1:{port_b}/ws/session")
+        )
+        await asyncio.wait_for(ack_ev.wait(), timeout=5.0)
+        assert ctrl_b.resume_after_barge_in() is True
+        res_b = await asyncio.wait_for(run_task, timeout=8.0)
+        assert res_b.completed is True
+        assert res_b.reason == "ok"
+        assert rt_b.buttons[0].clicked_count == 1
+    finally:
+        srv_b.should_exit = True
+        await srv_task

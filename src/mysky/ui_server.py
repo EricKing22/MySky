@@ -305,7 +305,7 @@ class UiSettings(BaseModel):
     voice_auto_send: bool = True
     voice_tts: bool = False
     safety_mode: SafetyMode = "supervised"
-    takeover_guard: bool = True
+    takeover_guard: bool = False
     record_session: bool = False
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
     gateway_auth_token: str = ""
@@ -333,6 +333,7 @@ class UiSettings(BaseModel):
         return cls(
             duplex_mode=cfg.duplex.mode,
             safety_mode=cfg.safety.mode,
+            takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
             gateway_url=cfg.gateway_url,
             gateway_auth_token=token,
             auth_token_source="env" if token else "none",
@@ -363,7 +364,15 @@ class UiSettings(BaseModel):
         """Merge user preferences into a typed `AppSettings` for controller runs."""
         from dataclasses import replace
 
-        takeover_px = base.safety.takeover_mouse_threshold_px if self.takeover_guard else 100_000
+        takeover_px = (
+            (
+                base.safety.takeover_mouse_threshold_px
+                if base.safety.takeover_mouse_threshold_px > 0
+                else 40
+            )
+            if self.takeover_guard
+            else 0
+        )
         return replace(
             base,
             gateway=replace(
@@ -658,7 +667,7 @@ def _classify_end_reason_code(*, completed: bool, has_ask: bool, raw_reason: str
         return "blocked"
     if "loop guard" in low:
         return "loop_guard"
-    if low in {"duplex_silent_no_progress", "noop_without_progress"}:
+    if low in {"duplex_silent_no_progress", "noop_without_progress", "wait_without_progress"}:
         return "no_progress"
     if low.startswith("gateway_error"):
         return "gateway_error"

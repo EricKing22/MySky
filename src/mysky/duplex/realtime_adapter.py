@@ -25,6 +25,7 @@ from ..protocol import (
     FrameRecord,
     NormCoord,
     ProtocolError,
+    format_platform_os_label,
     parse_action_payload,
     sanitize_ax_tree_for_prompt,
 )
@@ -182,6 +183,15 @@ def _format_duplex_ax_tree(ax_tree: str, *, skydive_17: bool) -> str:
         return ""
     header = SKYDIVE_AX_TREE_HEADER if skydive_17 else DEFAULT_AX_TREE_HEADER
     return f"{header}\n{cleaned}"
+
+
+def _format_target_os_line(platform_os: str) -> str:
+    label = format_platform_os_label(platform_os)
+    if not label:
+        return ""
+    if label == "macOS":
+        return "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)"
+    return f"Target OS: {label}"
 
 
 def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
@@ -481,8 +491,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
             f"Step: {ctx.step}",
             f"Foreground window: {ctx.frame.window_title or 'unknown'}",
         ]
-        if ctx.platform_os:
-            lines.append(f"Target OS: {ctx.platform_os}")
+        os_line = _format_target_os_line(ctx.platform_os)
+        if os_line:
+            lines.append(os_line)
         if steering:
             lines.append(f"[Live user steering]: {steering}")
             lines.append(
@@ -511,11 +522,18 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     "goal. Do NOT output <|silent|>. If the target app or website is not visible "
                     "on screen, use open_app (canonical macOS app name or https://... URL)."
                 )
+            elif effective_mode == "single":
+                lines.append(
+                    "Verify Recent receipts against the full Goal: if the goal is already visibly "
+                    'complete on screen, emit {"action":"done"} immediately instead of repeating '
+                    "wait; otherwise execute the next step now."
+                )
             else:
                 lines.append(
                     "Verify Recent receipts against the full Goal: if any requested step (such "
                     "as typing text, pressing Enter, scrolling, or clicking a result) is still "
-                    "pending, execute the next step now instead of stopping."
+                    "pending, output the next concise action instruction; if the goal is already "
+                    "visibly complete on screen, output <|silent|>."
                 )
         return "\n".join(lines)
 
@@ -539,6 +557,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
             lines.append(f"Goal: {effective_goal}")
         lines.append(f"Step: {ctx.step}")
         lines.append(f"Foreground window: {ctx.frame.window_title or 'unknown'}")
+        os_line = _format_target_os_line(ctx.platform_os)
+        if os_line:
+            lines.append(os_line)
         if steering:
             lines.append(f"[Live user steering]: {steering}")
             lines.append(
@@ -561,6 +582,17 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 )
             else:
                 lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
+        if not steering and (ctx.history or ctx.step >= 2):
+            if self._uses_skydive_17(effective_mode):
+                lines.append(
+                    "If the goal is already visibly complete on screen, emit `stop` immediately "
+                    "(do NOT repeat `sleep`/`wait`)."
+                )
+            elif effective_mode == "single":
+                lines.append(
+                    "If the goal is already visibly complete on screen, emit "
+                    '{"action":"done"} immediately instead of repeating wait.'
+                )
         return "\n".join(lines)
 
     async def _send_aura_inputs(
