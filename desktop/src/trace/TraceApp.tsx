@@ -196,34 +196,44 @@ export function TraceApp() {
   useEffect(() => {
     let disposed = false;
     let client: MySkyHudClient | null = null;
-    let hasConnectedOnce = false;
+    let syncedOnce = false;
+    let syncGen = 0;
+    let bufferedDuringSync: TraceEvent[] = [];
 
-    async function fetchAndMergeTraces(httpBase: string, uiToken: string, isInitial: boolean) {
+    async function syncTracesSnapshot(httpBase: string, uiToken: string) {
+      const gen = ++syncGen;
+      bufferedDuringSync = [];
       try {
         const res = await fetch(`${httpBase}/api/traces`, {
           headers: buildUiAuthHeaders(uiToken),
         });
-        if (res.ok && !disposed) {
+        if (res.ok && !disposed && gen === syncGen) {
           const data = (await res.json()) as { events?: TraceEvent[]; status?: HudStatus };
-          if (Array.isArray(data.events)) {
-            if (isInitial) {
-              const maxId = data.events.reduce((acc, item) => Math.max(acc, item.id), 0);
-              initialMaxEventIdRef.current = maxId;
-            }
-            setEvents((prev) => mergeTraceEvents(prev, data.events || []));
-          } else if (isInitial) {
-            initialMaxEventIdRef.current = 0;
+          const serverEvents = Array.isArray(data.events)
+            ? [...data.events].sort((a, b) => a.id - b.id).slice(-250)
+            : [];
+          if (!syncedOnce) {
+            initialMaxEventIdRef.current = serverEvents.reduce(
+              (acc, item) => Math.max(acc, item.id),
+              0,
+            );
+            syncedOnce = true;
           }
+          const liveDelta = bufferedDuringSync;
+          bufferedDuringSync = [];
+          setEvents(mergeTraceEvents(serverEvents, liveDelta));
           if (data.status) {
             setStatus(data.status);
           }
-        } else if (isInitial && !disposed) {
+        } else if (!syncedOnce && !disposed) {
           initialMaxEventIdRef.current = 0;
+          syncedOnce = true;
         }
       } catch {
-        // Ignore transient fetch errors; WS reconnect will reconcile.
-        if (isInitial && !disposed) {
+        // Ignore transient fetch errors; next WS connect will reconcile.
+        if (!syncedOnce && !disposed) {
           initialMaxEventIdRef.current = 0;
+          syncedOnce = true;
         }
       }
     }
@@ -239,7 +249,7 @@ export function TraceApp() {
       httpRef.current = httpBase;
       tokenRef.current = uiToken;
 
-      await fetchAndMergeTraces(httpBase, uiToken, true);
+      await syncTracesSnapshot(httpBase, uiToken);
       if (disposed) return;
 
       client = new MySkyHudClient(
@@ -250,10 +260,7 @@ export function TraceApp() {
             if (disposed) return;
             setConnected(ok);
             if (ok) {
-              if (hasConnectedOnce) {
-                void fetchAndMergeTraces(httpBase, uiToken, false);
-              }
-              hasConnectedOnce = true;
+              void syncTracesSnapshot(httpBase, uiToken);
             }
           },
           onSnapshot: (st, s) => {
@@ -273,10 +280,13 @@ export function TraceApp() {
           onNotice: () => undefined,
           onTraceEvent: (ev) => {
             if (disposed) return;
+            bufferedDuringSync.push(ev);
             setEvents((prev) => mergeTraceEvents(prev, [ev]));
           },
           onTraceCleared: () => {
             if (!disposed) {
+              syncGen += 1;
+              bufferedDuringSync = [];
               initialMaxEventIdRef.current = 0;
               setEvents([]);
             }

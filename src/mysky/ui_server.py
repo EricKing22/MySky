@@ -858,6 +858,7 @@ class UiControlHub:
         self._trace_lock = threading.Lock()
         self._trace_seq: int = 0
         self._latest_trace_run_id: int = 0
+        self._latest_trace_owner: str = ""
         self._latest_trace_lines: list[str] = []
         self._latest_trace_path = self._store.state_dir / "latest_trace.jsonl"
         self._latest_trace_lock_path = self._store.state_dir / ".latest_trace.lock"
@@ -867,29 +868,59 @@ class UiControlHub:
         return self._latest_trace_path
 
     @contextlib.contextmanager
-    def _trace_file_lock(self) -> Iterator[None]:
+    def _trace_file_lock(self) -> Iterator[int | None]:
         self._latest_trace_path.parent.mkdir(parents=True, exist_ok=True)
         _chmod_best_effort(self._latest_trace_path.parent, 0o700)
-        if fcntl is None:
-            yield
-            return
         fd = os.open(str(self._latest_trace_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         _chmod_best_effort(self._latest_trace_lock_path, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                yield
+                yield fd
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
-    def _write_latest_trace_atomic(self, lines: list[str]) -> None:
+    @staticmethod
+    def _read_lock_owner(fd: int | None) -> str:
+        if fd is None:
+            return ""
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 128)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks).decode("ascii", errors="ignore").strip()
+
+    @staticmethod
+    def _write_lock_owner(fd: int | None, owner: str) -> None:
+        if fd is None:
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        if owner:
+            os.write(fd, owner.encode("ascii"))
+        os.fsync(fd)
+
+    def _write_latest_trace_atomic(
+        self, lines: list[str], *, owner: str, claim_ownership: bool
+    ) -> bool:
         payload = "".join(lines)
         tmp_path = self._latest_trace_path.parent / (
             f".latest_trace.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         )
-        with self._trace_file_lock():
+        with self._trace_file_lock() as lock_fd:
+            if not claim_ownership and (
+                not owner
+                or self._read_lock_owner(lock_fd) != owner
+                or not self._latest_trace_path.exists()
+            ):
+                return False
             fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 _chmod_best_effort(tmp_path, 0o600)
@@ -899,10 +930,13 @@ class UiControlHub:
                     os.fsync(fh.fileno())
                 os.replace(tmp_path, self._latest_trace_path)
                 _chmod_best_effort(self._latest_trace_path, 0o600)
+                if claim_ownership:
+                    self._write_lock_owner(lock_fd, owner)
             except BaseException:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
                 raise
+        return True
 
     def _persist_trace_locked(self, entry: dict[str, Any]) -> None:
         if not self._trace_verbose:
@@ -910,15 +944,25 @@ class UiControlHub:
         kind = entry.get("kind")
         run_id = int(entry.get("run_id") or 0)
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        if kind == "run.start":
+        claim = kind == "run.start"
+        if claim:
             self._latest_trace_run_id = run_id
+            self._latest_trace_owner = secrets.token_hex(12)
             self._latest_trace_lines = [line]
-        elif run_id and run_id == self._latest_trace_run_id:
+        elif run_id and run_id == self._latest_trace_run_id and self._latest_trace_owner:
             self._latest_trace_lines.append(line)
         else:
             return
         with contextlib.suppress(OSError):
-            self._write_latest_trace_atomic(self._latest_trace_lines)
+            wrote = self._write_latest_trace_atomic(
+                self._latest_trace_lines,
+                owner=self._latest_trace_owner,
+                claim_ownership=claim,
+            )
+            if not wrote:
+                self._latest_trace_run_id = 0
+                self._latest_trace_owner = ""
+                self._latest_trace_lines.clear()
 
     def traces_list(self) -> list[dict[str, Any]]:
         with self._trace_lock:
@@ -960,11 +1004,13 @@ class UiControlHub:
 
     async def clear_traces(self) -> None:
         with self._trace_lock:
-            if self._latest_trace_path.exists():
-                with self._trace_file_lock():
+            if self._latest_trace_path.exists() or self._latest_trace_lock_path.exists():
+                with self._trace_file_lock() as lock_fd:
                     self._latest_trace_path.unlink(missing_ok=True)
+                    self._write_lock_owner(lock_fd, "")
             self._traces.clear()
             self._latest_trace_run_id = 0
+            self._latest_trace_owner = ""
             self._latest_trace_lines.clear()
         await self.broadcast({"type": "trace.cleared"})
 
@@ -1120,11 +1166,42 @@ class UiControlHub:
             status_payload["external_asr_configured"] = self._cached_external_asr_configured
         return status_payload
 
+    def observer_status_dict(self) -> dict[str, Any]:
+        """Minimal redacted status for read-only trace observers (no goal or gateway URL)."""
+        return {
+            "active": self._state != "idle",
+            "duplex_mode": self._store.get().duplex_mode,
+        }
+
+    def observer_settings_dict(self) -> dict[str, Any]:
+        """Minimal redacted settings for read-only trace observers."""
+        return {
+            "duplex_mode": self._store.get().duplex_mode,
+        }
+
+    def _observer_payload(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        mtype = payload.get("type")
+        if mtype in {"trace.event", "trace.cleared"}:
+            return payload
+        if mtype == "status":
+            return {"type": "status", "status": self.observer_status_dict()}
+        if mtype == "settings.updated":
+            return {"type": "settings.updated", "settings": self.observer_settings_dict()}
+        return None
+
     async def register(self, ws: Any, *, observer: bool = False) -> None:
         if observer:
             self._observers.add(ws)
-        else:
-            self._clients.add(ws)
+            await self._send_safe(
+                ws,
+                {
+                    "type": "snapshot",
+                    "status": self.observer_status_dict(),
+                    "settings": self.observer_settings_dict(),
+                },
+            )
+            return
+        self._clients.add(ws)
         await self._send_safe(
             ws,
             {
@@ -1150,9 +1227,14 @@ class UiControlHub:
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         dead: list[Any] = []
-        for ws in list(self._clients | self._observers):
+        for ws in list(self._clients):
             if not await self._send_safe(ws, payload):
                 dead.append(ws)
+        obs_payload = self._observer_payload(payload)
+        if obs_payload is not None:
+            for ws in list(self._observers):
+                if not await self._send_safe(ws, obs_payload):
+                    dead.append(ws)
         for ws in dead:
             self.unregister(ws)
 
@@ -1928,7 +2010,7 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
 
     @app.get("/api/traces")
     async def api_get_traces() -> dict[str, Any]:
-        return {"events": ctx.hub.traces_list(), "status": ctx.hub.status_dict()}
+        return {"events": ctx.hub.traces_list(), "status": ctx.hub.observer_status_dict()}
 
     @app.delete("/api/traces")
     async def api_clear_traces() -> Response:

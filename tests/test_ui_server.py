@@ -2129,6 +2129,15 @@ async def test_ui_trace_privacy_default_and_opt_in_atomic_persistence(
             act = ev.get("action")
             if isinstance(act, dict):
                 assert "text" not in act
+        # GET /api/traces must also keep status minimal (no goal or gateway_url).
+        default_client = TestClient(default_app)
+        default_headers = {UI_TOKEN_HEADER: default_app.state.mysky_ui_token}
+        api_res = default_client.get("/api/traces", headers=default_headers)
+        assert api_res.status_code == 200
+        api_body = api_res.json()
+        assert set(api_body["status"].keys()) == {"active", "duplex_mode"}
+        assert "Secret goal marker XYZ" not in json.dumps(api_body, ensure_ascii=False)
+        assert f":{gw_port}" not in json.dumps(api_body, ensure_ascii=False)
         await default_hub.close()
 
         # 2) Explicit opt-in (trace_verbose=True): atomic per-run replacement + truthful DELETE failure.
@@ -2205,10 +2214,41 @@ async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
     assert obs_ws in hub._observers
     assert obs_ws not in hub._clients
 
-    # Both control and observer receive broadcast events.
-    await hub.record_trace_async({"kind": "run.start", "run_id": 1})
+    # Both control and observer receive trace events, but observer NEVER gets goal/notice/gateway_url.
+    hub._goal = "Private goal secret"
+    await hub.broadcast({"type": "status", "status": hub.status_dict()})
+    await hub.broadcast({"type": "notice", "kind": "action", "text": "typed secret text", "ok": True})
+    await hub.record_trace_async({"kind": "run.start", "run_id": 1, "goal": "Private goal secret"})
     assert any(m.get("type") == "trace.event" for m in obs_ws.sent)
     assert any(m.get("type") == "trace.event" for m in hud_ws.sent)
+    assert not any(m.get("type") == "notice" for m in obs_ws.sent)
+    obs_dump = json.dumps(obs_ws.sent, ensure_ascii=False)
+    assert "Private goal secret" not in obs_dump
+    assert "typed secret text" not in obs_dump
+    assert "gateway_url" not in obs_dump
+
+    # Two verbose hubs sharing a state_dir: stale Hub A cannot overwrite Hub B's run or recreate cleared file.
+    shared_dir = tmp_path / "shared_trace_owners"
+    app_a = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True)
+    app_b = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=shared_dir, trace_verbose=True)
+    hub_a = app_a.state.mysky_ui_hub
+    hub_b = app_b.state.mysky_ui_hub
+    shared_file = shared_dir / "latest_trace.jsonl"
+
+    await hub_a.record_trace_async({"kind": "run.start", "run_id": 1, "goal": "Goal A"})
+    await hub_b.record_trace_async({"kind": "run.start", "run_id": 1, "goal": "Goal B"})
+    await hub_a.record_trace_async({"kind": "step.result", "run_id": 1, "step": 1, "ok": True})
+    lines_after_b = [json.loads(ln) for ln in shared_file.read_text(encoding="utf-8").splitlines()]
+    assert len(lines_after_b) == 1
+    assert lines_after_b[0]["goal"] == "Goal B"
+
+    await hub_a.record_trace_async({"kind": "run.start", "run_id": 2, "goal": "Goal A2"})
+    await hub_b.clear_traces()
+    assert not shared_file.exists()
+    await hub_a.record_trace_async({"kind": "step.result", "run_id": 2, "step": 1, "ok": True})
+    assert not shared_file.exists()
+    await hub_a.close()
+    await hub_b.close()
 
     # Disconnecting the HUD control client MUST cancel active work even while observer remains connected.
     cancelled = asyncio.Event()
