@@ -1,0 +1,547 @@
+:root {
+  color-scheme: dark;
+  --bg: rgba(18, 20, 26, 0.965);
+  --surface: rgba(255, 255, 255, 0.045);
+  --surface-strong: rgba(255, 255, 255, 0.085);
+  --border: rgba(255, 255, 255, 0.1);
+  --text: #f4f6fa;
+  --muted: rgba(255, 255, 255, 0.62);
+  --dim: rgba(255, 255, 255, 0.42);
+  --green: #34d399;
+  --blue: #60a5fa;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: transparent;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.trace-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(110% 42% at 50% 0%, rgba(255, 255, 255, 0.06) 0%, transparent 65%),
+    var(--bg);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.trace-header {
+  height: 46px;
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+  flex-shrink: 0;
+}
+
+.trace-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dim);
+  flex-shrink: 0;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-reveal) var(--ms-ease-quart);
+}
+
+.trace-dot.ok {
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.42);
+}
+
+.trace-dot.running {
+  background: var(--blue);
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.72);
+  animation: traceDotBreath 2s ease-in-out infinite;
+}
+
+.trace-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.trace-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.trace-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring),
+    opacity var(--ms-dur-micro) ease;
+}
+
+.trace-btn:hover:not(:disabled) {
+  background: var(--surface-strong);
+  color: var(--text);
+}
+
+.trace-btn:active:not(:disabled) {
+  transform: scale(0.95);
+  transition-duration: var(--ms-dur-press);
+}
+
+.trace-btn:focus-visible,
+.trace-jump-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(147, 197, 253, 0.42);
+}
+
+.trace-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.trace-btn.active {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.34);
+  color: #dbeafe;
+}
+
+.trace-btn.copied {
+  background: rgba(52, 211, 153, 0.18);
+  border-color: rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+  animation: traceCopySettle 280ms var(--ms-ease-spring);
+}
+
+.trace-btn.win {
+  width: 26px;
+  padding: 0;
+  font-size: 13px;
+}
+
+.trace-body-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.trace-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.trace-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 100%;
+  padding: 12px 14px 20px;
+}
+
+/* Smooth glide-in/glide-out jump button (outside scroll flow -> zero scroll jitter) */
+.trace-jump-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 5;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  background: rgba(22, 26, 36, 0.95);
+  color: #dbeafe;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 6px 16px rgba(0, 0, 0, 0.36);
+  opacity: 0;
+  transform: translateY(8px) scale(0.95);
+  pointer-events: none;
+  transition:
+    opacity var(--ms-dur-reveal) var(--ms-ease-out),
+    transform var(--ms-dur-reveal) var(--ms-ease-out),
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+.trace-jump-btn.is-visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.trace-jump-btn.is-visible:hover {
+  background: rgba(34, 42, 58, 0.98);
+  border-color: rgba(147, 197, 253, 0.68);
+  color: #ffffff;
+  transform: translateY(-1px) scale(1);
+}
+
+.trace-jump-btn.is-visible:active {
+  transform: translateY(0) scale(0.95);
+  transition-duration: var(--ms-dur-press);
+}
+
+.trace-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 28px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.trace-empty strong {
+  color: var(--text);
+  font-size: 14px;
+}
+
+.run-card {
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  transition: border-color var(--ms-dur-reveal) var(--ms-ease-quart);
+}
+
+.run-card.is-running {
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+/* Compositor-only entry animation for newly streamed runs (preserves exact layout height) */
+.run-card.is-fresh {
+  animation: traceCardEnter var(--ms-dur-reveal) var(--ms-ease-quart) both;
+}
+
+.run-head {
+  padding: 10px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.run-goal-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.run-goal {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.run-meta {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+.pill.running {
+  background: rgba(96, 165, 250, 0.16);
+  color: #93c5fd;
+}
+
+.pill.running::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #93c5fd;
+  flex-shrink: 0;
+  animation: tracePillPulse 1.8s ease-in-out infinite;
+}
+
+.pill.ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+.pill.warn {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+}
+
+.pill.err {
+  background: rgba(255, 107, 99, 0.18);
+  color: #fca5a5;
+}
+
+.pill.neutral {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--muted);
+}
+
+.step-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.step-row {
+  position: relative;
+  padding: 9px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.step-row:first-child {
+  border-top: none;
+}
+
+/* Compositor-only entry + brief exponential-decay arrival tint (zero height mutation) */
+.step-row.is-fresh {
+  animation: traceRowEnter var(--ms-dur-reveal) var(--ms-ease-quart) both;
+}
+
+.step-row.is-fresh::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(96, 165, 250, 0.12) 0%, transparent 55%);
+  animation: traceArrivalFade var(--ms-dur-pulse) var(--ms-ease-quart) both;
+}
+
+.step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.step-num {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.step-kind {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(96, 165, 250, 0.16);
+  color: #bfdbfe;
+}
+
+.step-kind.terminal {
+  background: rgba(52, 211, 153, 0.16);
+  color: #a7f3d0;
+}
+
+.step-kind.noop {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+}
+
+.step-kind.error {
+  background: rgba(255, 107, 99, 0.18);
+  color: #fca5a5;
+}
+
+.step-model {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.step-win {
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.step-json {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+
+.step-receipt {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  word-break: break-word;
+}
+
+.step-receipt.err {
+  color: #fca5a5;
+}
+
+.step-receipt code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.run-foot {
+  padding: 8px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.run-foot.err {
+  color: #fca5a5;
+}
+
+@keyframes traceDotBreath {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 6px rgba(96, 165, 250, 0.56);
+  }
+  50% {
+    opacity: 0.62;
+    box-shadow: 0 0 11px rgba(96, 165, 250, 0.84);
+  }
+}
+
+@keyframes tracePillPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+@keyframes traceCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes traceRowEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes traceArrivalFade {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes traceCopySettle {
+  0% {
+    transform: scale(0.95);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-dot.running,
+  .pill.running::before,
+  .run-card.is-fresh,
+  .step-row.is-fresh,
+  .step-row.is-fresh::after,
+  .trace-btn.copied {
+    animation: none;
+  }
+  .trace-jump-btn,
+  .trace-btn,
+  .pill,
+  .run-card {
+    transition-duration: 1ms;
+  }
+}

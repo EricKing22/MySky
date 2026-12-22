@@ -8,7 +8,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const electron = require("electron");
 
-const { app, BrowserWindow, Menu, ipcMain, screen } = electron;
+const { app, BrowserWindow, Menu, clipboard, ipcMain, screen } = electron;
 const dialog = electron.dialog;
 const globalShortcut = electron.globalShortcut;
 const session = electron.session;
@@ -23,8 +23,10 @@ const DATA_DIR = ENV_DATA_DIR
   : path.join(PROJECT_ROOT, ".electron-data");
 
 const MARGIN_EDGE = 20;
-const CAPSULE_W = 148;
-const CAPSULE_H = 52;
+const CAPSULE_W = 96;
+const CAPSULE_H = 50;
+const HUD_CANVAS_W = 392;
+const HUD_CANVAS_H = 300;
 const UI_TOKEN_HEADER = "x-mysky-ui-token";
 
 try {
@@ -39,13 +41,19 @@ app.setPath("sessionData", DATA_DIR);
 const shell = {
   hud: null,
   settings: null,
+  trace: null,
   daemonChild: null,
   daemonOrigin: "",
   daemonWs: "",
   uiToken: "",
   runtimeKind: "desktop",
   pinned: true,
+  tracePinned: true,
   expanded: false,
+  hudFixedCanvas: false,
+  hudIgnoreMouse: false,
+  hudContentW: CAPSULE_W,
+  hudContentH: CAPSULE_H,
   stoleAppFocus: false,
   clientFocusEpoch: 0,
   anchorRight: 0,
@@ -278,33 +286,167 @@ function isAuthorizedIpc(event, expectedWin) {
 }
 
 function isAnyShellWindow(event) {
-  return isAuthorizedIpc(event, shell.hud) || isAuthorizedIpc(event, shell.settings);
+  return (
+    isAuthorizedIpc(event, shell.hud) ||
+    isAuthorizedIpc(event, shell.settings) ||
+    isAuthorizedIpc(event, shell.trace)
+  );
+}
+
+function hudWorkAreaForMove(rawRight, rawBottom, visibleW, visibleH, dx, dy) {
+  const centerX = Math.round(rawRight - visibleW / 2);
+  const centerY = Math.round(rawBottom - visibleH / 2);
+  const probeX = dx > 0 ? Math.round(rawRight) : dx < 0 ? Math.round(rawRight - visibleW) : centerX;
+  const probeY =
+    dy > 0 ? Math.round(rawBottom) : dy < 0 ? Math.round(rawBottom - visibleH) : centerY;
+  if (typeof screen.getDisplayNearestPoint === "function") {
+    const nearest = screen.getDisplayNearestPoint({ x: probeX, y: probeY });
+    if (nearest && nearest.workArea) return nearest.workArea;
+  }
+  return currentWorkArea();
+}
+
+function clampAnchorInDisplays(rawRight, rawBottom, visibleW, visibleH, area) {
+  const displays = typeof screen.getAllDisplays === "function" ? screen.getAllDisplays() : [];
+  const otherWorkAreas = [];
+  for (const disp of displays) {
+    const wa = disp && disp.workArea;
+    if (!wa) continue;
+    if (wa.x === area.x && wa.y === area.y && wa.width === area.width && wa.height === area.height) {
+      continue;
+    }
+    otherWorkAreas.push(wa);
+  }
+
+  // Step 1: clamp vertical motion; only cross a top/bottom seam where the adjacent
+  // display actually spans the capsule's horizontal footprint.
+  const rawLeft = rawRight - visibleW;
+  let topNeighbor = null;
+  let bottomNeighbor = null;
+  for (const wa of otherWorkAreas) {
+    const fitsX = rawLeft >= wa.x + 8 && rawRight <= wa.x + wa.width - 8;
+    if (!fitsX) continue;
+    if (Math.abs(wa.y + wa.height - area.y) <= 2) topNeighbor = wa;
+    if (Math.abs(wa.y - (area.y + area.height)) <= 2) bottomNeighbor = wa;
+  }
+  const minBottom = topNeighbor ? topNeighbor.y + 8 + visibleH : area.y + 8 + visibleH;
+  const maxBottom = bottomNeighbor ? bottomNeighbor.y + bottomNeighbor.height - 8 : area.y + area.height - 8;
+  const nextBottom = clampNumber(Math.round(rawBottom), minBottom, maxBottom);
+
+  // If vertical motion crossed into a vertical neighbor, evaluate horizontal seams against it.
+  let activeArea = area;
+  if (topNeighbor && nextBottom - visibleH < area.y) {
+    activeArea = topNeighbor;
+  } else if (bottomNeighbor && nextBottom > area.y + area.height) {
+    activeArea = bottomNeighbor;
+  }
+
+  // Step 2: clamp horizontal motion; only cross a left/right seam where the adjacent
+  // display actually spans the capsule's clamped vertical footprint.
+  const nextTop = nextBottom - visibleH;
+  let leftNeighbor = null;
+  let rightNeighbor = null;
+  for (const disp of displays) {
+    const wa = disp && disp.workArea;
+    if (!wa) continue;
+    if (
+      wa.x === activeArea.x &&
+      wa.y === activeArea.y &&
+      wa.width === activeArea.width &&
+      wa.height === activeArea.height
+    ) {
+      continue;
+    }
+    const fitsY = nextTop >= wa.y + 8 && nextBottom <= wa.y + wa.height - 8;
+    if (!fitsY) continue;
+    if (Math.abs(wa.x + wa.width - activeArea.x) <= 2) leftNeighbor = wa;
+    if (Math.abs(wa.x - (activeArea.x + activeArea.width)) <= 2) rightNeighbor = wa;
+  }
+  const minRight = leftNeighbor ? leftNeighbor.x + 8 + visibleW : activeArea.x + 8 + visibleW;
+  const maxRight = rightNeighbor
+    ? rightNeighbor.x + rightNeighbor.width - 8
+    : activeArea.x + activeArea.width - 8;
+  const nextRight = clampNumber(Math.round(rawRight), minRight, maxRight);
+
+  return { right: nextRight, bottom: nextBottom };
 }
 
 function currentWorkArea() {
-  const display =
-    shell.hud && !shell.hud.isDestroyed()
-      ? screen.getDisplayMatching(shell.hud.getBounds())
-      : screen.getPrimaryDisplay();
-  return display.workArea;
+  if (shell.hud && !shell.hud.isDestroyed() && typeof shell.hud.getBounds === "function") {
+    const b = shell.hud.getBounds();
+    if (shell.hudFixedCanvas) {
+      const vw = Math.min(b.width, shell.hudContentW || CAPSULE_W);
+      const vh = Math.min(b.height, shell.hudContentH || CAPSULE_H);
+      return screen.getDisplayMatching({
+        x: b.x + b.width - vw,
+        y: b.y + b.height - vh,
+        width: vw,
+        height: vh,
+      }).workArea;
+    }
+    return screen.getDisplayMatching(b).workArea;
+  }
+  return screen.getPrimaryDisplay().workArea;
+}
+
+function applyHudIgnoreMouse(ignore, opts) {
+  const next = Boolean(ignore);
+  if (!shell.hud || shell.hud.isDestroyed() || !shell.hudFixedCanvas) {
+    shell.hudIgnoreMouse = false;
+    return;
+  }
+  const force = Boolean(opts && opts.force);
+  if (!force && shell.hudIgnoreMouse === next) return;
+  shell.hudIgnoreMouse = next;
+  if (typeof shell.hud.setIgnoreMouseEvents === "function") {
+    if (next) {
+      shell.hud.setIgnoreMouseEvents(true, { forward: true });
+    } else {
+      shell.hud.setIgnoreMouseEvents(false);
+    }
+  }
 }
 
 function placeHudAnchored(width, height) {
   if (!shell.hud || shell.hud.isDestroyed()) return;
   const area = currentWorkArea();
-  const targetW = clampNumber(Math.round(width), 96, Math.min(460, area.width - 24));
-  const targetH = clampNumber(Math.round(height), 40, Math.min(440, area.height - 24));
-  const left = clampNumber(
-    Math.round(shell.anchorRight - targetW),
-    area.x + 8,
-    area.x + area.width - targetW - 8,
+  const maxW = Math.max(CAPSULE_W, Math.min(460, area.width - 24));
+  const maxH = Math.max(CAPSULE_H, Math.min(440, area.height - 24));
+  const visibleW = clampNumber(Math.round(width), CAPSULE_W, maxW);
+  const visibleH = clampNumber(Math.round(height), CAPSULE_H, maxH);
+  shell.hudContentW = visibleW;
+  shell.hudContentH = visibleH;
+  const minW = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_W, maxW) : CAPSULE_W;
+  const minH = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
+  const targetW = clampNumber(Math.max(visibleW, minW), minW, maxW);
+  const targetH = clampNumber(Math.max(visibleH, minH), minH, maxH);
+  const clampedRight = clampNumber(
+    Math.round(shell.anchorRight),
+    area.x + 8 + visibleW,
+    area.x + area.width - 8,
   );
-  const top = clampNumber(
-    Math.round(shell.anchorBottom - targetH),
-    area.y + 8,
-    area.y + area.height - targetH - 8,
+  const clampedBottom = clampNumber(
+    Math.round(shell.anchorBottom),
+    area.y + 8 + visibleH,
+    area.y + area.height - 8,
   );
-  shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+  const left = clampedRight - targetW;
+  const top = clampedBottom - targetH;
+  if (typeof shell.hud.getBounds === "function") {
+    const cur = shell.hud.getBounds();
+    if (
+      cur &&
+      cur.x === left &&
+      cur.y === top &&
+      cur.width === targetW &&
+      cur.height === targetH
+    ) {
+      return;
+    }
+  }
+  if (typeof shell.hud.setBounds === "function") {
+    shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+  }
 }
 
 function applyPinState(nextPinned) {
@@ -318,12 +460,26 @@ function createHudWindow() {
   const area = screen.getPrimaryDisplay().workArea;
   shell.anchorRight = area.x + area.width - MARGIN_EDGE;
   shell.anchorBottom = area.y + area.height - MARGIN_EDGE;
+  shell.clientFocusEpoch = 0;
+  shell.expanded = false;
+  shell.hudFixedCanvas = false;
+  shell.hudIgnoreMouse = false;
+  shell.hudContentW = CAPSULE_W;
+  shell.hudContentH = CAPSULE_H;
+
+  const protoHasClickThrough =
+    process.platform === "darwin" &&
+    typeof BrowserWindow.prototype?.setIgnoreMouseEvents === "function";
+  const maxW = Math.max(CAPSULE_W, Math.min(460, area.width - 24));
+  const maxH = Math.max(CAPSULE_H, Math.min(440, area.height - 24));
+  const initialW = protoHasClickThrough ? Math.min(HUD_CANVAS_W, maxW) : CAPSULE_W;
+  const initialH = protoHasClickThrough ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
 
   const win = new BrowserWindow({
-    width: CAPSULE_W,
-    height: CAPSULE_H,
-    x: shell.anchorRight - CAPSULE_W,
-    y: shell.anchorBottom - CAPSULE_H,
+    width: initialW,
+    height: initialH,
+    x: clampNumber(shell.anchorRight - initialW, area.x + 8, area.x + area.width - initialW - 8),
+    y: clampNumber(shell.anchorBottom - initialH, area.y + 8, area.y + area.height - initialH - 8),
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -359,13 +515,28 @@ function createHudWindow() {
   lockWindowNavigation(win);
 
   win.once("ready-to-show", () => {
-    if (!win.isDestroyed()) win.showInactive();
+    if (!win.isDestroyed()) {
+      win.showInactive();
+      if (shell.hudFixedCanvas) {
+        applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+      }
+    }
   });
   win.on("closed", () => {
     shell.hud = null;
+    shell.hudFixedCanvas = false;
+    shell.hudIgnoreMouse = false;
   });
 
   shell.hud = win;
+  shell.hudFixedCanvas =
+    process.platform === "darwin" && typeof win.setIgnoreMouseEvents === "function";
+  if (shell.hudFixedCanvas) {
+    if (!protoHasClickThrough) {
+      placeHudAnchored(HUD_CANVAS_W, HUD_CANVAS_H);
+    }
+    applyHudIgnoreMouse(true, { force: true });
+  }
   win.loadURL(`${shell.daemonOrigin}/hud.html`);
 }
 
@@ -419,6 +590,89 @@ function openPreferencesWindow() {
   win.loadURL(`${shell.daemonOrigin}/settings.html`);
 }
 
+function applyTracePinState(nextPinned) {
+  shell.tracePinned = Boolean(nextPinned);
+  if (shell.trace && !shell.trace.isDestroyed() && typeof shell.trace.setAlwaysOnTop === "function") {
+    shell.trace.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
+  }
+}
+
+function showTraceWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  if (
+    process.platform === "darwin" &&
+    shell.tracePinned &&
+    typeof win.showInactive === "function"
+  ) {
+    win.showInactive();
+    return;
+  }
+  win.show();
+  win.focus();
+}
+
+function openTraceWindow() {
+  if (shell.trace && !shell.trace.isDestroyed()) {
+    if (typeof shell.trace.isMinimized === "function" && shell.trace.isMinimized()) {
+      shell.trace.restore();
+    }
+    showTraceWindow(shell.trace);
+    return;
+  }
+
+  const area = currentWorkArea();
+  const width = Math.min(480, Math.max(400, area.width - 80));
+  const height = Math.min(600, Math.max(400, area.height - 96));
+  const win = new BrowserWindow({
+    width,
+    height,
+    minWidth: 400,
+    minHeight: 340,
+    x: area.x + area.width - width - 20,
+    y: area.y + 44,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: true,
+    resizable: true,
+    alwaysOnTop: shell.tracePinned,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_ENTRY,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+  if (typeof win.setContentProtection === "function") {
+    win.setContentProtection(true);
+  }
+  if (typeof win.setAlwaysOnTop === "function") {
+    win.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
+  }
+  lockWindowNavigation(win);
+  win.once("ready-to-show", () => {
+    showTraceWindow(win);
+  });
+  win.on("close", (ev) => {
+    if (!shell.shuttingDown) {
+      ev.preventDefault();
+      win.hide();
+    }
+  });
+  win.on("closed", () => {
+    shell.trace = null;
+  });
+
+  shell.trace = win;
+  win.loadURL(`${shell.daemonOrigin}/trace.html`);
+}
+
 function configurePermissions() {
   if (!session || !session.defaultSession) return;
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
@@ -448,31 +702,127 @@ function registerEmergencyShortcut() {
   }
 }
 
-function releaseHudFocus() {
+function releaseHudFocus(opts) {
   if (!shell.hud || shell.hud.isDestroyed()) return;
+  const yieldToExternal = Boolean(opts && typeof opts === "object" && opts.yieldToExternal);
   const wasFocused = Boolean(
     shell.stoleAppFocus ||
-      (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()),
+      (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()) ||
+      (shell.trace &&
+        !shell.trace.isDestroyed() &&
+        typeof shell.trace.isFocused === "function" &&
+        shell.trace.isFocused()),
   );
-  if (typeof shell.hud.blur === "function") shell.hud.blur();
+  const settingsVisible = Boolean(
+    shell.settings &&
+      !shell.settings.isDestroyed() &&
+      typeof shell.settings.isVisible === "function" &&
+      shell.settings.isVisible(),
+  );
+  const willHideDarwinApp = Boolean(
+    !shell.expanded &&
+      process.platform === "darwin" &&
+      wasFocused &&
+      (yieldToExternal || !settingsVisible) &&
+      typeof app.hide === "function",
+  );
+  const willFocusSettings = Boolean(
+    !shell.expanded &&
+      process.platform === "darwin" &&
+      wasFocused &&
+      !yieldToExternal &&
+      settingsVisible &&
+      shell.settings &&
+      !shell.settings.isDestroyed() &&
+      typeof shell.settings.focus === "function",
+  );
+  // On macOS, BrowserWindow.blur() on a transparent always-on-top HUD triggers AppKit's
+  // order-out shrink/fade animation (visible ~20ms twitch right after collapse). Skip
+  // hud.blur() on darwin whenever setFocusable(false) + app.hide() or focusing Settings
+  // already yields focus cleanly without ordering out the floating HUD window.
+  const canYieldWithoutDarwinBlur = Boolean(
+    process.platform === "darwin" &&
+      !shell.expanded &&
+      (!wasFocused || willHideDarwinApp || willFocusSettings),
+  );
+  if (!canYieldWithoutDarwinBlur && typeof shell.hud.blur === "function") {
+    shell.hud.blur();
+  }
   if (!shell.expanded) {
     if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(false);
     if (process.platform === "darwin" && wasFocused) {
       shell.stoleAppFocus = false;
-      const settingsVisible = Boolean(
-        shell.settings &&
-          !shell.settings.isDestroyed() &&
-          typeof shell.settings.isVisible === "function" &&
-          shell.settings.isVisible(),
-      );
-      if (!settingsVisible && typeof app.hide === "function") {
+      if (willHideDarwinApp) {
+        const traceVisible = Boolean(
+          shell.trace &&
+            !shell.trace.isDestroyed() &&
+            typeof shell.trace.isVisible === "function" &&
+            shell.trace.isVisible(),
+        );
         app.hide();
         if (typeof shell.hud.showInactive === "function") {
           shell.hud.showInactive();
         }
+        if (shell.hudFixedCanvas) {
+          applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+        }
+        if (
+          traceVisible &&
+          shell.tracePinned &&
+          shell.trace &&
+          !shell.trace.isDestroyed() &&
+          typeof shell.trace.showInactive === "function"
+        ) {
+          shell.trace.showInactive();
+        }
+      } else if (willFocusSettings) {
+        shell.settings.focus();
       }
     }
   }
+}
+
+function focusHudWindow(opts) {
+  if (!shell.hud || shell.hud.isDestroyed()) return;
+  if (opts && typeof opts === "object" && typeof opts.epoch === "number") {
+    shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, opts.epoch);
+  }
+  shell.expanded = true;
+  if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(true);
+  if (process.platform === "darwin" && typeof app.focus === "function") {
+    app.focus({ steal: true });
+    shell.stoleAppFocus = true;
+  }
+  if (typeof shell.hud.show === "function") shell.hud.show();
+  if (typeof shell.hud.focus === "function") shell.hud.focus();
+  if (shell.hud.webContents && typeof shell.hud.webContents.focus === "function") {
+    shell.hud.webContents.focus();
+  }
+}
+
+function applyHudLayout(layout) {
+  if (!shell.hud || shell.hud.isDestroyed() || !layout || typeof layout !== "object") {
+    return false;
+  }
+  const hasEpoch = typeof layout.epoch === "number";
+  if (hasEpoch && layout.epoch < (shell.clientFocusEpoch || 0)) {
+    return false;
+  }
+  if (hasEpoch) {
+    shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, layout.epoch);
+  }
+  const nextExpanded = Boolean(layout.expanded);
+  shell.expanded = nextExpanded;
+  if (nextExpanded && typeof shell.hud.setFocusable === "function") {
+    shell.hud.setFocusable(true);
+  }
+  placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
+  if (nextExpanded && layout.focus) {
+    focusHudWindow({ epoch: layout.epoch });
+  } else if (!nextExpanded && layout.releaseFocus !== false) {
+    releaseHudFocus({ yieldToExternal: Boolean(layout.yieldToExternal) });
+  }
+  return true;
 }
 
 function registerIpcEndpoints() {
@@ -489,20 +839,35 @@ function registerIpcEndpoints() {
     };
   });
 
+  ipcMain.handle("shell:copy-text", (event, rawText) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      return false;
+    }
+    clipboard.writeText(String(rawText ?? ""));
+    return true;
+  });
+
   ipcMain.on("hud:set-layout", (event, layout) => {
     if (!isAuthorizedIpc(event, shell.hud) || !layout || typeof layout !== "object") {
       event.returnValue = false;
       return;
     }
-    shell.expanded = Boolean(layout.expanded);
-    if (shell.expanded) {
-      shell.hud.setFocusable(true);
+    event.returnValue = applyHudLayout(layout);
+  });
+
+  ipcMain.handle("hud:set-layout-async", (event, layout) => {
+    if (!isAuthorizedIpc(event, shell.hud) || !layout || typeof layout !== "object") {
+      return false;
     }
-    placeHudAnchored(Number(layout.width) || CAPSULE_W, Number(layout.height) || CAPSULE_H);
-    if (!shell.expanded) {
-      releaseHudFocus();
-    }
-    event.returnValue = true;
+    return applyHudLayout(layout);
+  });
+
+  ipcMain.on("hud:set-ignore-mouse", (event, ignore) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    applyHudIgnoreMouse(Boolean(ignore));
   });
 
   ipcMain.on("hud:move-by", (event, delta) => {
@@ -510,38 +875,28 @@ function registerIpcEndpoints() {
     const dx = Number(delta.dx) || 0;
     const dy = Number(delta.dy) || 0;
     const bounds = shell.hud.getBounds();
-    const area = currentWorkArea();
-    const nextX = clampNumber(
-      Math.round(bounds.x + dx),
-      area.x + 6,
-      area.x + area.width - bounds.width - 6,
-    );
-    const nextY = clampNumber(
-      Math.round(bounds.y + dy),
-      area.y + 6,
-      area.y + area.height - bounds.height - 6,
-    );
+    const rawRight = bounds.x + bounds.width + dx;
+    const rawBottom = bounds.y + bounds.height + dy;
+    const visibleW = shell.hudFixedCanvas
+      ? Math.min(bounds.width, shell.hudContentW || CAPSULE_W)
+      : bounds.width;
+    const visibleH = shell.hudFixedCanvas
+      ? Math.min(bounds.height, shell.hudContentH || CAPSULE_H)
+      : bounds.height;
+    const area = hudWorkAreaForMove(rawRight, rawBottom, visibleW, visibleH, dx, dy);
+    const clamped = clampAnchorInDisplays(rawRight, rawBottom, visibleW, visibleH, area);
+    const nextRight = clamped.right;
+    const nextBottom = clamped.bottom;
+    const nextX = nextRight - bounds.width;
+    const nextY = nextBottom - bounds.height;
     shell.hud.setPosition(nextX, nextY, false);
-    shell.anchorRight = nextX + bounds.width;
-    shell.anchorBottom = nextY + bounds.height;
+    shell.anchorRight = nextRight;
+    shell.anchorBottom = nextBottom;
   });
 
   ipcMain.on("hud:focus", (event, opts) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
-    if (opts && typeof opts === "object" && typeof opts.epoch === "number") {
-      shell.clientFocusEpoch = Math.max(shell.clientFocusEpoch || 0, opts.epoch);
-    }
-    shell.expanded = true;
-    shell.hud.setFocusable(true);
-    if (process.platform === "darwin" && typeof app.focus === "function") {
-      app.focus({ steal: true });
-      shell.stoleAppFocus = true;
-    }
-    shell.hud.show();
-    shell.hud.focus();
-    if (shell.hud.webContents && typeof shell.hud.webContents.focus === "function") {
-      shell.hud.webContents.focus();
-    }
+    focusHudWindow(opts);
   });
 
   ipcMain.on("hud:release-focus", (event, opts) => {
@@ -559,7 +914,9 @@ function registerIpcEndpoints() {
       return;
     }
     shell.expanded = false;
-    releaseHudFocus();
+    releaseHudFocus({
+      yieldToExternal: Boolean(opts && typeof opts === "object" && opts.yieldToExternal),
+    });
   });
 
   ipcMain.on("hud:show-menu", (event, state) => {
@@ -589,6 +946,10 @@ function registerIpcEndpoints() {
       },
       { type: "separator" },
       {
+        label: "模型返回日志…",
+        click: () => openTraceWindow(),
+      },
+      {
         label: "偏好设置…",
         click: () => openPreferencesWindow(),
       },
@@ -601,7 +962,32 @@ function registerIpcEndpoints() {
         },
       },
     );
-    Menu.buildFromTemplate(items).popup({ window: shell.hud });
+    Menu.buildFromTemplate(items).popup({
+      window: shell.hud,
+      callback: () => {
+        if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
+        let payload = { inside: false, clientX: -1, clientY: -1 };
+        if (
+          typeof screen.getCursorScreenPoint === "function" &&
+          typeof shell.hud.getBounds === "function"
+        ) {
+          const pt = screen.getCursorScreenPoint();
+          const b = shell.hud.getBounds();
+          const inside =
+            pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
+          payload = { inside, clientX: pt.x - b.x, clientY: pt.y - b.y };
+        }
+        if (!payload.inside) {
+          applyHudIgnoreMouse(true);
+        }
+        shell.hud.webContents?.send("hud:sync-mouse-passthrough", payload);
+      },
+    });
+  });
+
+  ipcMain.on("hud:open-trace", (event) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    openTraceWindow();
   });
 
   ipcMain.on("settings:close", (event) => {
@@ -612,6 +998,24 @@ function registerIpcEndpoints() {
   ipcMain.on("settings:minimize", (event) => {
     if (!isAuthorizedIpc(event, shell.settings)) return;
     shell.settings.minimize();
+  });
+
+  ipcMain.on("trace:close", (event) => {
+    if (!isAuthorizedIpc(event, shell.trace)) return;
+    shell.trace.hide();
+  });
+
+  ipcMain.on("trace:minimize", (event) => {
+    if (!isAuthorizedIpc(event, shell.trace)) return;
+    shell.trace.minimize();
+  });
+
+  ipcMain.handle("trace:set-pinned", (event, nextPinned) => {
+    if (!isAuthorizedIpc(event, shell.trace)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    applyTracePinState(nextPinned);
+    return shell.tracePinned;
   });
 }
 

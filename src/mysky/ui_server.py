@@ -705,6 +705,111 @@ class _SessionRecorder:
         )
 
 
+_SAFE_TRACE_ACTION_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "x",
+        "y",
+        "end_x",
+        "end_y",
+        "delta_x",
+        "delta_y",
+        "keys",
+        "duration_ms",
+        "replace",
+        "risk",
+        "enter",
+    }
+)
+_SAFE_TRACE_REASONS: frozenset[str] = frozenset({"skydive_stop", "duplex_silent_gate"})
+_SAFE_TRACE_KEYS_BASE: frozenset[str] = frozenset(
+    {
+        "kind",
+        "run_id",
+        "step",
+        "action_id",
+        "model",
+        "model_latency_ms",
+        "work_mode",
+        "window_app",
+        "ok",
+        "blocked",
+        "denied",
+        "exec_latency_ms",
+        "completed",
+        "steps",
+        "elapsed_ms",
+    }
+)
+
+
+def _trace_verbose_enabled() -> bool:
+    return os.environ.get("MYSKY_TRACE_VERBOSE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sanitize_trace_action(raw_action: Any, *, verbose: bool) -> dict[str, Any] | None:
+    if not isinstance(raw_action, dict):
+        return None
+    if verbose:
+        return dict(raw_action)
+    clean: dict[str, Any] = {
+        k: raw_action[k]
+        for k in _SAFE_TRACE_ACTION_KEYS
+        if k in raw_action and raw_action[k] is not None
+    }
+    raw_text = raw_action.get("text")
+    if isinstance(raw_text, str) and raw_text:
+        clean["text_len"] = len(raw_text)
+    raw_reason = raw_action.get("reason")
+    if isinstance(raw_reason, str) and raw_reason in _SAFE_TRACE_REASONS:
+        clean["reason"] = raw_reason
+    return clean
+
+
+def _sanitize_trace_detail(event: dict[str, Any]) -> str | None:
+    detail = event.get("detail")
+    if not isinstance(detail, str) or not detail:
+        return None
+    if event.get("kind") == "step.error":
+        return "gateway_error"
+    if event.get("denied"):
+        return "denied"
+    if event.get("blocked"):
+        return "blocked"
+    if event.get("ok") is False:
+        return "error"
+    if detail in _SAFE_TRACE_REASONS:
+        return detail
+    return "ok"
+
+
+def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, Any]:
+    if verbose:
+        clean = {k: v for k, v in event.items() if k != "reason_code"}
+        if "action" in clean:
+            sanitized_act = _sanitize_trace_action(clean["action"], verbose=True)
+            if sanitized_act is not None:
+                clean["action"] = sanitized_act
+            else:
+                clean.pop("action", None)
+        return clean
+
+    clean = {k: event[k] for k in _SAFE_TRACE_KEYS_BASE if k in event and event[k] is not None}
+    if "action" in event:
+        sanitized_act = _sanitize_trace_action(event["action"], verbose=False)
+        if sanitized_act is not None:
+            clean["action"] = sanitized_act
+    safe_detail = _sanitize_trace_detail(event)
+    if safe_detail is not None:
+        clean["detail"] = safe_detail
+    reason_code = event.get("reason_code")
+    if isinstance(reason_code, str) and reason_code:
+        clean["reason"] = reason_code
+    elif isinstance(event.get("reason"), str) and event["reason"] in _SAFE_TRACE_REASONS:
+        clean["reason"] = event["reason"]
+    return clean
+
+
 class UiControlHub:
     """Coordinates active controller execution, HUD WebSocket clients, and confirmations."""
 
@@ -715,12 +820,17 @@ class UiControlHub:
         *,
         virtual_runtime: bool = False,
         runtime_factory: Callable[[], DesktopRuntime] | None = None,
+        trace_verbose: bool | None = None,
     ) -> None:
         self._base_settings = base_settings
         self._store = store
         self._virtual_runtime = virtual_runtime
         self._runtime_factory = runtime_factory
+        self._trace_verbose = (
+            _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
+        )
         self._clients: set[Any] = set()
+        self._observers: set[Any] = set()
         self._task: asyncio.Task[None] | None = None
         self._ready_event: asyncio.Event | None = None
         self._controller: MySkyController | None = None
@@ -741,6 +851,165 @@ class UiControlHub:
         self._cached_native_audio_stream: bool = False
         self._cached_video_stream_fps: float = 0.0
         self._cached_external_asr_configured: bool | None = None
+        self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=250)
+        self._trace_lock = threading.Lock()
+        self._trace_seq: int = 0
+        self._latest_trace_run_id: int = 0
+        self._latest_trace_owner: str = ""
+        self._latest_trace_lines: list[str] = []
+        self._latest_trace_path = self._store.state_dir / "latest_trace.jsonl"
+        self._latest_trace_lock_path = self._store.state_dir / ".latest_trace.lock"
+
+    @property
+    def latest_trace_path(self) -> pathlib.Path:
+        return self._latest_trace_path
+
+    @contextlib.contextmanager
+    def _trace_file_lock(self) -> Iterator[int | None]:
+        self._latest_trace_path.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_best_effort(self._latest_trace_path.parent, 0o700)
+        fd = os.open(str(self._latest_trace_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        _chmod_best_effort(self._latest_trace_lock_path, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield fd
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _read_lock_owner(fd: int | None) -> str:
+        if fd is None:
+            return ""
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 128)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks).decode("ascii", errors="ignore").strip()
+
+    @staticmethod
+    def _write_lock_owner(fd: int | None, owner: str) -> None:
+        if fd is None:
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        if owner:
+            os.write(fd, owner.encode("ascii"))
+        os.fsync(fd)
+
+    def _write_latest_trace_atomic(
+        self, lines: list[str], *, owner: str, claim_ownership: bool
+    ) -> bool:
+        payload = "".join(lines)
+        tmp_path = self._latest_trace_path.parent / (
+            f".latest_trace.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        )
+        with self._trace_file_lock() as lock_fd:
+            if not claim_ownership and (
+                not owner
+                or self._read_lock_owner(lock_fd) != owner
+                or not self._latest_trace_path.exists()
+            ):
+                return False
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                _chmod_best_effort(tmp_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, self._latest_trace_path)
+                _chmod_best_effort(self._latest_trace_path, 0o600)
+                if claim_ownership:
+                    self._write_lock_owner(lock_fd, owner)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
+        return True
+
+    def _persist_trace_locked(self, entry: dict[str, Any]) -> None:
+        if not self._trace_verbose:
+            return
+        kind = entry.get("kind")
+        run_id = int(entry.get("run_id") or 0)
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        claim = kind == "run.start"
+        if claim:
+            self._latest_trace_run_id = run_id
+            self._latest_trace_owner = secrets.token_hex(12)
+            self._latest_trace_lines = [line]
+        elif run_id and run_id == self._latest_trace_run_id and self._latest_trace_owner:
+            self._latest_trace_lines.append(line)
+        else:
+            return
+        with contextlib.suppress(OSError):
+            wrote = self._write_latest_trace_atomic(
+                self._latest_trace_lines,
+                owner=self._latest_trace_owner,
+                claim_ownership=claim,
+            )
+            if not wrote:
+                self._latest_trace_run_id = 0
+                self._latest_trace_owner = ""
+                self._latest_trace_lines.clear()
+
+    def traces_list(self) -> list[dict[str, Any]]:
+        with self._trace_lock:
+            return list(self._traces)
+
+    def _append_trace(self, event: dict[str, Any]) -> dict[str, Any]:
+        sanitized = _sanitize_trace_event(event, verbose=self._trace_verbose)
+        with self._trace_lock:
+            self._trace_seq += 1
+            entry: dict[str, Any] = {
+                "id": self._trace_seq,
+                "ts_ms": int(time.time() * 1000),
+                **sanitized,
+            }
+            self._traces.append(entry)
+            self._persist_trace_locked(entry)
+            return entry
+
+    def record_trace_sync(
+        self,
+        event: dict[str, Any],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> dict[str, Any]:
+        entry = self._append_trace(event)
+        payload = {"type": "trace.event", "event": entry}
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                asyncio.run_coroutine_threadsafe(self.broadcast(payload), loop)
+        else:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self.broadcast(payload))
+        return entry
+
+    async def record_trace_async(self, event: dict[str, Any]) -> dict[str, Any]:
+        entry = self._append_trace(event)
+        await self.broadcast({"type": "trace.event", "event": entry})
+        return entry
+
+    async def clear_traces(self) -> None:
+        with self._trace_lock:
+            if self._latest_trace_path.exists() or self._latest_trace_lock_path.exists():
+                with self._trace_file_lock() as lock_fd:
+                    self._latest_trace_path.unlink(missing_ok=True)
+                    self._write_lock_owner(lock_fd, "")
+            self._traces.clear()
+            self._latest_trace_run_id = 0
+            self._latest_trace_owner = ""
+            self._latest_trace_lines.clear()
+        await self.broadcast({"type": "trace.cleared"})
 
     @property
     def audio_settings(self) -> AudioSettings:
@@ -893,7 +1162,38 @@ class UiControlHub:
             status_payload["external_asr_configured"] = self._cached_external_asr_configured
         return status_payload
 
-    async def register(self, ws: Any) -> None:
+    def observer_status_dict(self) -> dict[str, Any]:
+        """Minimal redacted status for read-only trace observers (no goal or gateway URL)."""
+        return {
+            "active": self._state != "idle",
+        }
+
+    def observer_settings_dict(self) -> dict[str, Any]:
+        """Minimal redacted settings for read-only trace observers."""
+        return {}
+
+    def _observer_payload(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        mtype = payload.get("type")
+        if mtype in {"trace.event", "trace.cleared"}:
+            return payload
+        if mtype == "status":
+            return {"type": "status", "status": self.observer_status_dict()}
+        if mtype == "settings.updated":
+            return {"type": "settings.updated", "settings": self.observer_settings_dict()}
+        return None
+
+    async def register(self, ws: Any, *, observer: bool = False) -> None:
+        if observer:
+            self._observers.add(ws)
+            await self._send_safe(
+                ws,
+                {
+                    "type": "snapshot",
+                    "status": self.observer_status_dict(),
+                    "settings": self.observer_settings_dict(),
+                },
+            )
+            return
         self._clients.add(ws)
         await self._send_safe(
             ws,
@@ -905,9 +1205,10 @@ class UiControlHub:
         )
 
     def unregister(self, ws: Any) -> None:
-        was_present = ws in self._clients
+        was_control = ws in self._clients
         self._clients.discard(ws)
-        if was_present and not self._clients and (self._task is not None or self._state != "idle"):
+        self._observers.discard(ws)
+        if was_control and not self._clients and (self._task is not None or self._state != "idle"):
             self._invalidate_active_sync()
 
     async def _send_safe(self, ws: Any, payload: dict[str, Any]) -> bool:
@@ -922,6 +1223,11 @@ class UiControlHub:
         for ws in list(self._clients):
             if not await self._send_safe(ws, payload):
                 dead.append(ws)
+        obs_payload = self._observer_payload(payload)
+        if obs_payload is not None:
+            for ws in list(self._observers):
+                if not await self._send_safe(ws, obs_payload):
+                    dead.append(ws)
         for ws in dead:
             self.unregister(ws)
 
@@ -1205,6 +1511,20 @@ class UiControlHub:
                         }
                     )
 
+        def _on_trace(ev: dict[str, Any]) -> None:
+            self.record_trace_sync({"run_id": run_id, **ev}, loop=loop)
+
+        self.record_trace_sync(
+            {
+                "kind": "run.start",
+                "run_id": run_id,
+                "goal": clean_goal,
+                "work_mode": ui_cfg.work_mode,
+                "gateway_url": ui_cfg.gateway_url,
+            },
+            loop=loop,
+        )
+
         controller = MySkyController(
             self._make_runtime(),
             app_cfg,
@@ -1213,6 +1533,7 @@ class UiControlHub:
             on_barge_in_change=_on_barge_in_change,
             on_transcript=_on_transcript,
             on_capabilities_change=_on_capabilities_change,
+            on_trace=_on_trace,
         )
         ready_event = asyncio.Event()
         task = asyncio.create_task(
@@ -1362,23 +1683,7 @@ class UiControlHub:
                 {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
             )
 
-    async def _finalize_worker_run(
-        self,
-        run_id: int,
-        recorder: _SessionRecorder | None,
-        *,
-        completed: bool,
-        steps: int,
-        reason_code: str,
-    ) -> None:
-        if recorder is not None:
-            with contextlib.suppress(OSError):
-                recorder.end(
-                    run_id=run_id,
-                    completed=completed,
-                    steps=steps,
-                    reason_code=reason_code,
-                )
+    async def _finalize_worker_run(self, run_id: int) -> None:
         if run_id != self._run_id:
             return
         denied = self._deny_pending_confirm_sync()
@@ -1409,6 +1714,9 @@ class UiControlHub:
         end_completed = False
         end_steps = 0
         end_reason = "cancelled"
+        end_reason_detail = "cancelled"
+        outcome_locked = False
+        t_run_start = time.perf_counter()
         try:
             if prev_task is not None and not prev_task.done():
                 with contextlib.suppress(BaseException):
@@ -1419,34 +1727,64 @@ class UiControlHub:
             summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
             end_completed = summary.completed
             end_steps = summary.steps
+            end_reason_detail = summary.reason or ("done" if summary.completed else "failed")
             end_reason = _classify_end_reason_code(
                 completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
             )
+            outcome_locked = True
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.end(
+                        run_id=run_id,
+                        completed=end_completed,
+                        steps=end_steps,
+                        reason_code=end_reason,
+                    )
             if run_id == self._run_id:
                 await self._broadcast_run_outcome(summary, last_ask)
         except asyncio.CancelledError:
-            controller.cancel()
-            end_reason = "cancelled"
+            if not outcome_locked:
+                controller.cancel()
+                end_completed = False
+                end_reason = "cancelled"
+                end_reason_detail = "cancelled"
             raise
         except Exception as exc:
-            end_reason = f"error:{type(exc).__name__}"
-            if run_id == self._run_id:
-                await self.broadcast(
+            if not outcome_locked:
+                end_completed = False
+                end_reason = f"error:{type(exc).__name__}"
+                end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
+                if run_id == self._run_id:
+                    await self.broadcast(
+                        {
+                            "type": "notice",
+                            "kind": "error",
+                            "text": f"执行连接异常：{type(exc).__name__}",
+                            "ok": False,
+                        }
+                    )
+        finally:
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.end(
+                        run_id=run_id,
+                        completed=end_completed,
+                        steps=end_steps,
+                        reason_code=end_reason,
+                    )
+            with contextlib.suppress(Exception):
+                await self.record_trace_async(
                     {
-                        "type": "notice",
-                        "kind": "error",
-                        "text": f"执行连接异常：{type(exc).__name__}",
-                        "ok": False,
+                        "kind": "run.end",
+                        "run_id": run_id,
+                        "completed": end_completed,
+                        "steps": end_steps,
+                        "reason": end_reason_detail,
+                        "reason_code": end_reason,
+                        "elapsed_ms": round((time.perf_counter() - t_run_start) * 1000.0, 1),
                     }
                 )
-        finally:
-            await self._finalize_worker_run(
-                run_id,
-                recorder,
-                completed=end_completed,
-                steps=end_steps,
-                reason_code=end_reason,
-            )
+            await self._finalize_worker_run(run_id)
 
     async def close(self) -> None:
         await self.stop_goal("shutdown")
@@ -1655,6 +1993,20 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     async def api_status() -> dict[str, Any]:
         return ctx.hub.status_dict()
 
+    @app.get("/api/traces")
+    async def api_get_traces() -> dict[str, Any]:
+        return {"events": ctx.hub.traces_list(), "status": ctx.hub.observer_status_dict()}
+
+    @app.delete("/api/traces")
+    async def api_clear_traces() -> Response:
+        try:
+            await ctx.hub.clear_traces()
+        except OSError:
+            return JSONResponse(
+                {"ok": False, "error": "failed_to_clear_trace_file"}, status_code=500
+            )
+        return JSONResponse({"ok": True})
+
     @app.post("/api/stop")
     async def api_stop() -> dict[str, Any]:
         stopped = await ctx.hub.stop_goal("emergency_stop")
@@ -1734,8 +2086,9 @@ async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:
     if not ok:
         await ws.close(code=code)
         return
+    is_observer = ws.query_params.get("role", "").strip().lower() == "observer"
     await ws.accept(subprotocol=subprotocol)
-    await ctx.hub.register(ws)
+    await ctx.hub.register(ws, observer=is_observer)
     try:
         while True:
             raw = await ws.receive_text()
@@ -1744,6 +2097,10 @@ async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:
             except ValueError:
                 continue
             if not isinstance(msg, dict):
+                continue
+            if is_observer:
+                if msg.get("type") == "ping":
+                    await ctx.hub._send_safe(ws, {"type": "pong"})
                 continue
             await _handle_hud_ws_message(ws, ctx, msg)
     except WebSocketDisconnect:
@@ -2121,6 +2478,10 @@ def _register_static_routes(app: FastAPI, dist_dir: pathlib.Path) -> None:
     async def ui_settings_page() -> Response:
         return _serve_page(dist_dir, "settings.html")
 
+    @app.get("/trace.html", response_class=HTMLResponse)
+    async def ui_trace_page() -> Response:
+        return _serve_page(dist_dir, "trace.html")
+
     @app.get("/assets/{asset_path:path}")
     async def ui_assets(asset_path: str) -> Response:
         target = _safe_dist_file(dist_dir, f"assets/{asset_path}")
@@ -2137,6 +2498,7 @@ def create_ui_app(
     state_dir: pathlib.Path | None = None,
     dist_dir: pathlib.Path | None = None,
     ui_token: str | None = None,
+    trace_verbose: bool | None = None,
 ) -> FastAPI:
     """Create the local FastAPI + WebSocket UI daemon app for the MySky desktop shell."""
     base_cfg = settings or AppSettings.from_env()
@@ -2155,6 +2517,7 @@ def create_ui_app(
         store,
         virtual_runtime=virtual_runtime,
         runtime_factory=runtime_factory,
+        trace_verbose=trace_verbose,
     )
     ctx = _UiAppContext(
         store=store,

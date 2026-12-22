@@ -1,4 +1,4 @@
-import type { ConfirmRequest, EngineState, HudLayout, HudStatus } from "../shared/types";
+import type { ConfirmRequest, EngineState, HudLayout, HudStatus, NoticeItem } from "../shared/types";
 
 export const MAX_UTTERANCE_CHUNKS = 8;
 export const MAX_UTTERANCE_CHARS = 1200;
@@ -20,6 +20,31 @@ export type HudKeyAction =
   | "none";
 
 export type HudMood = "offline" | "confirm" | "listening" | "waiting" | "running" | "idle";
+
+export type HudVisualTone =
+  | "offline"
+  | "confirm"
+  | "barge_in"
+  | "listening"
+  | "waiting"
+  | "running"
+  | "error"
+  | "done"
+  | "idle";
+
+/**
+ * Shared HUD motion timing invariants (kept in lockstep with `shared/motion.css`
+ * and `hud/styles.css`). `collapseMs` must remain strictly below `windowShrinkDelayMs`
+ * so the Electron window never clips the capsule mid-collapse.
+ */
+export const HUD_MOTION_TIMINGS = Object.freeze({
+  expandMs: 255,
+  collapseMs: 205,
+  windowShrinkDelayMs: 220,
+  bodyRevealDelayMs: 52,
+});
+
+export const LEVEL_BAR_WEIGHTS: readonly number[] = [0.52, 0.88, 1.0, 0.78, 0.46];
 
 export type SpeechStartAction = "barge_in" | "listen";
 
@@ -346,6 +371,72 @@ export function deriveHudMood(params: {
   return "idle";
 }
 
+/**
+ * Pure visual atmosphere classifier built on top of the HUD state machine.
+ * Preserves `deriveHudMood` compatibility while distinguishing `barge_in`,
+ * transient completion (`done`), and idle/dispatch `error` cues for subtle
+ * rim lighting and indicator motion.
+ */
+export function deriveHudVisualTone(params: {
+  connected: boolean;
+  confirmReq: ConfirmRequest | null;
+  voiceActive: boolean;
+  engineState: EngineState;
+  status: HudStatus | null;
+  hasPendingStart: boolean;
+  bargeInActive?: boolean;
+  dispatchError?: string;
+  noticeKind?: NoticeItem["kind"] | null;
+  toastText?: string;
+  toastTone?: "info" | "warn" | "error";
+}): HudVisualTone {
+  if (!params.connected) return "offline";
+  if (params.confirmReq) return "confirm";
+  if (params.status?.active && (params.status?.barge_in || params.bargeInActive)) {
+    return "barge_in";
+  }
+  if (params.voiceActive) return "listening";
+  if (params.engineState === "waiting_user") return "waiting";
+  if (params.status?.active || params.hasPendingStart) return "running";
+  const hasErrorToast = Boolean(params.toastText) && params.toastTone === "error";
+  if (Boolean(params.dispatchError) || hasErrorToast || params.noticeKind === "error") {
+    return "error";
+  }
+  if (params.noticeKind === "done" && Boolean(params.toastText) && params.toastTone !== "error") {
+    return "done";
+  }
+  return "idle";
+}
+
+/**
+ * Asymmetric exponential attack/decay smoother for live microphone levels.
+ * Fast attack keeps voice onset crisp; exponential decay lets bars settle smoothly.
+ */
+export function smoothAudioLevel(prev: number, rawLevel: number): number {
+  const safePrev = Number.isFinite(prev) ? Math.max(0, Math.min(1, prev)) : 0;
+  const normalized = Number.isFinite(rawLevel) ? Math.max(0, Math.min(1, rawLevel * 5.2)) : 0;
+  const shaped = normalized <= 0 ? 0 : Math.pow(normalized, 0.72);
+  const alpha = shaped >= safePrev ? 0.56 : 0.22;
+  const next = safePrev + (shaped - safePrev) * alpha;
+  return next < 0.005 ? 0 : Math.min(1, next);
+}
+
+/**
+ * Compute GPU-composited `scaleY` factors in `[0.24, 1]` for the 5-bar waveform.
+ */
+export function computeLevelBarScales(smoothedLevel: number, connecting: boolean): number[] {
+  if (connecting) {
+    return [0.34, 0.56, 0.72, 0.52, 0.32];
+  }
+  const safe = Number.isFinite(smoothedLevel) ? smoothedLevel : 0;
+  const energy = Math.max(0.14, Math.min(1, safe));
+  return LEVEL_BAR_WEIGHTS.map((weight, idx) => {
+    const organicSkew = 1 + (idx - 2) * 0.03 * energy;
+    const scale = 0.24 + energy * weight * organicSkew * 0.76;
+    return Number(Math.max(0.24, Math.min(1, scale)).toFixed(3));
+  });
+}
+
 export function deriveBriefText(params: {
   livePartial: string;
   toastText: string;
@@ -421,16 +512,54 @@ export function computeHudLayout(params: {
   isOpen: boolean;
   isCollapsedActive: boolean;
   measuredHeight: number;
+  hasCapabilityBadge?: boolean;
 }): HudLayout {
   if (params.isOpen) {
+    const minExpandedH = params.hasCapabilityBadge ? 90 : 58;
     return {
       expanded: true,
       width: 392,
-      height: Math.min(460, Math.max(56, params.measuredHeight + 12)),
+      height: Math.min(460, Math.max(minExpandedH, params.measuredHeight + 12)),
     };
   }
   if (params.isCollapsedActive) {
     return { expanded: false, width: 284, height: 50 };
   }
-  return { expanded: false, width: 92, height: 50 };
+  return { expanded: false, width: 96, height: 50 };
+}
+
+export interface HudInteractiveRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export const HUD_POINTER_HIT_PAD_PX = 4;
+
+/**
+ * Hit-test pointer coordinates against visible HUD surfaces (`.ms-pill`, `.ms-sheet`)
+ * for the fixed transparent macOS HUD canvas. Includes a tight 4px halo inside stage
+ * padding so rapid cursor entry disables click-through before mousedown lands.
+ */
+export function isPointInHudRegions(
+  clientX: number,
+  clientY: number,
+  rects: readonly HudInteractiveRect[],
+  padPx: number = HUD_POINTER_HIT_PAD_PX,
+): boolean {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  const pad = Number.isFinite(padPx) ? Math.max(0, padPx) : 0;
+  for (const r of rects) {
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    if (
+      clientX >= r.left - pad &&
+      clientX <= r.right + pad &&
+      clientY >= r.top - pad &&
+      clientY <= r.bottom + pad
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
