@@ -26,18 +26,24 @@ import {
 } from "../src/shared/client.ts";
 import {
   classifyHudKeyAction,
+  computeHudLayout,
+  computeLevelBarScales,
   decideSpeechStartAction,
   decideTextSubmitRoute,
   decideVoiceFinalRoute,
   deriveBriefText,
   deriveHudMood,
+  deriveHudVisualTone,
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
+  HUD_MOTION_TIMINGS,
+  isPointInHudRegions,
   joinUtteranceParts,
   mergeUtteranceChunk,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
+  smoothAudioLevel,
 } from "../src/hud/hudHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -159,6 +165,10 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
   assert.equal(
     humanizeNoticeText("Loop guard triggered: repeated annotate without progress"),
     "画面未变化，已自动停止重复标注。",
+  );
+  assert.equal(
+    humanizeNoticeText("Loop guard triggered: repeated hotkey (cmd+t) on unchanged screen"),
+    "画面未变化，已自动停止重复快捷键。",
   );
   assert.equal(
     humanizeNoticeText("app_not_found:try_canonical_name_or_https_url"),
@@ -484,10 +494,10 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   handlers["hud:release-focus"](ev, { epoch: 1 });
   handlers["hud:release-focus"](ev, { ifCollapsed: true, epoch: 2 });
   assert.deepEqual(trace, []);
-  // Immediate release with current/newer epoch yields macOS app focus cleanly.
+  // Immediate release with current/newer epoch yields macOS app focus cleanly
+  // without calling hud.blur() (which triggers macOS AppKit shrink/fade twitch).
   handlers["hud:release-focus"](ev, { epoch: 3 });
   assert.deepEqual(trace, [
-    ["hud.blur"],
     ["hud.setFocusable", false],
     ["app.hide"],
     ["hud.showInactive"],
@@ -501,6 +511,7 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
     "✓ 置顶悬浮",
     "开始录制本次会话",
     "separator",
+    "模型返回日志…",
     "偏好设置…",
     "separator",
     "退出 MySky",
@@ -1776,4 +1787,1025 @@ test("barge-in holdReason blocks teardown/noise resume for draft & error and iso
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
   }
+});
+
+test("computeHudLayout pre-accounts for capability badge height and hud:set-layout-async resizes before focusing", async () => {
+  assert.deepEqual(
+    computeHudLayout({ isOpen: false, isCollapsedActive: false, measuredHeight: 38 }),
+    { expanded: false, width: 96, height: 50 },
+  );
+  assert.deepEqual(
+    computeHudLayout({ isOpen: false, isCollapsedActive: true, measuredHeight: 38 }),
+    { expanded: false, width: 284, height: 50 },
+  );
+  assert.deepEqual(
+    computeHudLayout({
+      isOpen: true,
+      isCollapsedActive: false,
+      measuredHeight: 44,
+      hasCapabilityBadge: true,
+    }),
+    { expanded: true, width: 392, height: 90 },
+  );
+
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  let boot;
+  let hudWin = null;
+  let bounds = { x: 1164, y: 650, width: 96, height: 50 };
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
+      getDisplayMatching: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: { buildFromTemplate: () => ({ popup() {} }) },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor() {
+        hudWin = this;
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push(["wc.focus"]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      getBounds() {
+        return { ...bounds };
+      }
+      setBounds(next) {
+        bounds = { ...next };
+        trace.push(["hud.setBounds", next.width, next.height]);
+      }
+      setFocusable(v) {
+        trace.push(["hud.setFocusable", v]);
+      }
+      show() {
+        trace.push(["hud.show"]);
+      }
+      showInactive() {
+        trace.push(["hud.showInactive"]);
+      }
+      focus() {
+        trace.push(["hud.focus"]);
+      }
+      blur() {
+        trace.push(["hud.blur"]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once() {}
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  trace.length = 0;
+
+  // Expanding resizes bounds FIRST, then steals focus atomically.
+  const okExpand = handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    focus: true,
+    epoch: 2,
+  });
+  assert.equal(okExpand, true);
+  const setBoundsIdx = trace.findIndex((t) => t[0] === "hud.setBounds");
+  const focusIdx = trace.findIndex((t) => t[0] === "app.focus");
+  assert.ok(setBoundsIdx >= 0 && focusIdx > setBoundsIdx);
+
+  // Identical bounds are deduplicated (zero redundant setBounds).
+  trace.length = 0;
+  handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    epoch: 2,
+  });
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+
+  // Stale epoch collapse is ignored.
+  trace.length = 0;
+  const stale = handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 1,
+  });
+  assert.equal(stale, false);
+  assert.deepEqual(trace, []);
+
+  // Current epoch collapse shrinks bounds and yields macOS focus without hud.blur() twitch.
+  trace.length = 0;
+  const okCollapse = handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 3,
+  });
+  assert.equal(okCollapse, true);
+  assert.deepEqual(trace, [
+    ["hud.setBounds", 96, 50],
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+  ]);
+});
+
+test("deriveHudVisualTone covers all HUD atmosphere states with strict priority and no stale error/done bleed", () => {
+  const activeStatus = {
+    state: "running",
+    active: true,
+    goal: "打开浏览器",
+    step: 2,
+    runtime: "desktop",
+    gateway_url: "http://127.0.0.1:8000",
+    work_mode: "continuous",
+    confirmation: null,
+  };
+  const idleStatus = { ...activeStatus, state: "idle", active: false };
+  const confirmReq = { request_id: "req-1", describe: "click", reason: "risky" };
+
+  assert.equal(
+    deriveHudVisualTone({
+      connected: false,
+      confirmReq,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: true,
+    }),
+    "offline",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...activeStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...activeStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "barge_in",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+    }),
+    "listening",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "waiting_user",
+      status: { ...activeStatus, state: "waiting_user" },
+      hasPendingStart: false,
+    }),
+    "waiting",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+      noticeKind: "error",
+      toastText: "上一次错误",
+      toastTone: "error",
+    }),
+    "running",
+  );
+  // Idle error cues surface `error`; stale toastTone="error" with empty toastText must NOT stick.
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      dispatchError: "连接已断开",
+    }),
+    "error",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      toastText: "",
+      toastTone: "error",
+    }),
+    "idle",
+  );
+  // Fresh completion with active info toast surfaces `done`, then returns to `idle` once cleared.
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      noticeKind: "done",
+      toastText: "已完成",
+      toastTone: "info",
+    }),
+    "done",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      noticeKind: "done",
+      toastText: "",
+      toastTone: "info",
+    }),
+    "idle",
+  );
+});
+
+test("audio level damping uses fast attack / exponential decay and bounded 5-bar scales", () => {
+  // Fast attack vs slower exponential decay over equal magnitude jumps
+  const afterAttack = smoothAudioLevel(0, 0.2);
+  const afterDecay = smoothAudioLevel(1, 0);
+  assert.ok(afterAttack > 0.5, `expected fast attack > 0.5, got ${afterAttack}`);
+  assert.ok(afterDecay > 0.7 && afterDecay < 0.85, `expected smooth decay in (0.7,0.85), got ${afterDecay}`);
+
+  // Repeated silence converges cleanly to exact 0 without subnormal drift
+  let level = 0.9;
+  for (let i = 0; i < 40; i += 1) {
+    level = smoothAudioLevel(level, 0);
+  }
+  assert.equal(level, 0);
+
+  // Non-finite or out-of-range values clamp safely
+  assert.equal(smoothAudioLevel(Number.NaN, Number.POSITIVE_INFINITY), 0);
+  assert.ok(smoothAudioLevel(0.5, 10) <= 1);
+
+  const liveScales = computeLevelBarScales(0.85, false);
+  assert.equal(liveScales.length, 5);
+  for (const s of liveScales) {
+    assert.ok(Number.isFinite(s) && s >= 0.24 && s <= 1, `scale out of bounds: ${s}`);
+  }
+  assert.ok(liveScales[2] > liveScales[0] && liveScales[2] > liveScales[4]);
+
+  const connScales = computeLevelBarScales(0, true);
+  assert.equal(connScales.length, 5);
+  assert.ok(connScales[2] > connScales[0]);
+});
+
+test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-bar wiring hold", () => {
+  // Collapse transition must finish before Electron window bounds shrink timer fires.
+  assert.ok(HUD_MOTION_TIMINGS.collapseMs < HUD_MOTION_TIMINGS.windowShrinkDelayMs);
+  assert.ok(HUD_MOTION_TIMINGS.bodyRevealDelayMs < HUD_MOTION_TIMINGS.expandMs);
+
+  const readSrc = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
+  const motionCss = readSrc("../src/shared/motion.css");
+  const hudCss = readSrc("../src/hud/styles.css");
+  const traceCss = readSrc("../src/trace/styles.css");
+  const settingsCss = readSrc("../src/settings/styles.css");
+  const glyphsTsx = readSrc("../src/hud/Glyphs.tsx");
+
+  for (const token of [
+    "--ms-ease-quart",
+    "--ms-ease-out",
+    "--ms-ease-glide",
+    "--ms-ease-spring",
+    "--ms-dur-morph",
+    "--ms-dur-collapse",
+    "--ms-dur-pulse",
+  ]) {
+    assert.ok(motionCss.includes(token), `missing shared motion token: ${token}`);
+  }
+
+  for (const [name, css] of [
+    ["motion.css", motionCss],
+    ["hud/styles.css", hudCss],
+    ["trace/styles.css", traceCss],
+    ["settings/styles.css", settingsCss],
+  ]) {
+    assert.ok(
+      css.includes("@media (prefers-reduced-motion: reduce)"),
+      `${name} must declare prefers-reduced-motion fallback`,
+    );
+  }
+
+  for (const entry of ["../src/hud/main.tsx", "../src/trace/main.tsx", "../src/settings/main.tsx"]) {
+    assert.ok(readSrc(entry).includes('../shared/motion.css'), `${entry} must import shared/motion.css`);
+  }
+
+  // Regression guard: LevelBars must apply `.ms-wave-bar` so CSS styles & connecting waves take effect.
+  assert.ok(glyphsTsx.includes('className="ms-wave-bar"'));
+
+  // Regression guard: trace fresh-item keyframes must stay compositor-only (no height/max-height animation).
+  const cardKf = traceCss.match(/@keyframes traceCardEnter\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  const rowKf = traceCss.match(/@keyframes traceRowEnter\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(cardKf.length > 0 && rowKf.length > 0);
+  assert.equal(/height|margin|padding/.test(cardKf + rowKf), false);
+
+  // Regression guard: TraceApp connects as a read-only observer and checks disposed after fetch.
+  const traceTsx = readSrc("../src/trace/TraceApp.tsx");
+  assert.ok(traceTsx.includes("{ observer: true }"));
+  assert.ok(traceTsx.includes("await syncTracesSnapshot(httpBase, uiToken);\n      if (disposed) return;"));
+
+  // Regression guard: createHudWindow resets clientFocusEpoch so recreated HUD accepts epoch 1.
+  const mainCjs = readSrc("../electron/main.cjs");
+  assert.ok(mainCjs.includes("shell.clientFocusEpoch = 0;"));
+});
+
+test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and toggles click-through safely", async () => {
+  // 1) Pure pointer hit-test helper for interactive HUD regions.
+  const regions = [
+    { left: 310, top: 256, right: 386, bottom: 294 }, // compact pill
+    { left: 10, top: 180, right: 386, bottom: 248 }, // sheet
+    { left: 0, top: 0, right: 0, bottom: 0 }, // hidden empty rect
+  ];
+  assert.equal(isPointInHudRegions(350, 275, regions), true);
+  assert.equal(isPointInHudRegions(306, 275, regions), true); // inside 4px entry halo
+  assert.equal(isPointInHudRegions(305, 275, regions), false); // transparent canvas
+  assert.equal(isPointInHudRegions(120, 40, regions), false);
+  assert.equal(isPointInHudRegions(200, 210, regions), true); // inside sheet
+  assert.equal(isPointInHudRegions(Number.NaN, 275, regions), false);
+
+  // 2) Electron main.cjs on darwin with setIgnoreMouseEvents keeps fixed 392x300 canvas.
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  const winEvents = {};
+  let boot;
+  let hudWin = null;
+  let bounds = null;
+  let cursorPoint = { x: 100, y: 100 };
+  let menuCallback = null;
+  const sentMessages = [];
+  const displays = [
+    { workArea: { width: 1470, height: 855, x: 0, y: 25 } },
+    { workArea: { width: 1920, height: 1055, x: 1470, y: 25 } },
+  ];
+
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => displays[0],
+      getAllDisplays: () => displays,
+      getDisplayMatching: (rect) => {
+        const cx = rect.x + rect.width / 2;
+        const cy = rect.y + rect.height / 2;
+        let best = displays[0];
+        let bestDist = Infinity;
+        for (const d of displays) {
+          const wa = d.workArea;
+          const dx = cx < wa.x ? wa.x - cx : cx > wa.x + wa.width ? cx - (wa.x + wa.width) : 0;
+          const dy = cy < wa.y ? wa.y - cy : cy > wa.y + wa.height ? cy - (wa.y + wa.height) : 0;
+          const dist = dx * dx + dy * dy;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = d;
+          }
+        }
+        return best;
+      },
+      getDisplayNearestPoint: (pt) => {
+        let best = displays[0];
+        let bestDist = Infinity;
+        for (const d of displays) {
+          const wa = d.workArea;
+          const dx = pt.x < wa.x ? wa.x - pt.x : pt.x > wa.x + wa.width ? pt.x - (wa.x + wa.width) : 0;
+          const dy = pt.y < wa.y ? wa.y - pt.y : pt.y > wa.y + wa.height ? pt.y - (wa.y + wa.height) : 0;
+          const dist = dx * dx + dy * dy;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = d;
+          }
+        }
+        return best;
+      },
+      getCursorScreenPoint: () => ({ ...cursorPoint }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate: () => ({
+        popup(opts) {
+          menuCallback = opts?.callback ?? null;
+        },
+      }),
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        hudWin = this;
+        bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        this.webContents = {
+          mainFrame: {},
+          send(channel, payload) {
+            sentMessages.push([channel, payload]);
+          },
+          focus() {
+            trace.push(["wc.focus"]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      getBounds() {
+        return { ...bounds };
+      }
+      setBounds(next) {
+        bounds = { ...next };
+        trace.push(["hud.setBounds", next.x, next.y, next.width, next.height]);
+      }
+      setPosition(x, y) {
+        bounds = { ...bounds, x, y };
+        trace.push(["hud.setPosition", x, y]);
+      }
+      setIgnoreMouseEvents(ignore, opts) {
+        trace.push(["hud.setIgnoreMouseEvents", ignore, Boolean(opts?.forward)]);
+      }
+      setFocusable(v) {
+        trace.push(["hud.setFocusable", v]);
+      }
+      show() {
+        trace.push(["hud.show"]);
+      }
+      showInactive() {
+        trace.push(["hud.showInactive"]);
+      }
+      focus() {
+        trace.push(["hud.focus"]);
+      }
+      blur() {
+        trace.push(["hud.blur"]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once(evName, fn) {
+        winEvents[evName] = fn;
+      }
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  // Initial fixed canvas is anchored bottom-right at 392x300 with click-through enabled.
+  assert.deepEqual(bounds, { x: 1058, y: 560, width: 392, height: 300 });
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // ready-to-show shows inactive and re-asserts click-through.
+  trace.length = 0;
+  winEvents["ready-to-show"]?.();
+  assert.deepEqual(trace, [
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
+
+  // Unauthorized sender cannot toggle click-through.
+  trace.length = 0;
+  handlers["hud:set-ignore-mouse"](badEv, false);
+  assert.deepEqual(trace, []);
+
+  // Hovering pill disables click-through (deduplicated).
+  handlers["hud:set-ignore-mouse"](ev, false);
+  handlers["hud:set-ignore-mouse"](ev, false);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+
+  // Expanding makes ZERO setBounds calls while stealing focus cleanly.
+  trace.length = 0;
+  assert.equal(
+    handlers["hud:set-layout-async"](ev, {
+      expanded: true,
+      width: 392,
+      height: 90,
+      focus: true,
+      epoch: 1,
+    }),
+    true,
+  );
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+  assert.ok(trace.some((t) => t[0] === "app.focus"));
+
+  // Collapsing back to compact makes ZERO setBounds/blur calls and re-applies click-through after showInactive.
+  handlers["hud:set-ignore-mouse"](ev, true);
+  trace.length = 0;
+  assert.equal(
+    handlers["hud:set-layout-async"](ev, {
+      expanded: false,
+      width: 96,
+      height: 50,
+      releaseFocus: true,
+      epoch: 2,
+    }),
+    true,
+  );
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+  assert.deepEqual(trace, [
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
+
+  // Redundant release while unfocused on darwin also avoids hud.blur() shrink/fade twitch.
+  trace.length = 0;
+  handlers["hud:release-focus"](ev, { epoch: 2 });
+  assert.deepEqual(trace, [["hud.setFocusable", false]]);
+
+  // Native context menu dismissal restores click-through if cursor moved outside HUD bounds
+  // AND notifies renderer with live cursor coordinates (covering transparent-area dismissal too).
+  handlers["hud:set-ignore-mouse"](ev, false);
+  trace.length = 0;
+  sentMessages.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  cursorPoint = { x: 100, y: 100 };
+  menuCallback?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+    ["hud:sync-mouse-passthrough", { inside: false, clientX: -958, clientY: -460 }],
+  ]);
+
+  // Menu dismissed over transparent area inside HUD bounds forwards local coords to renderer for re-hit-test.
+  handlers["hud:set-ignore-mouse"](ev, false);
+  trace.length = 0;
+  sentMessages.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  cursorPoint = { x: bounds.x + 120, y: bounds.y + 40 };
+  menuCallback?.();
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+    ["hud:sync-mouse-passthrough", { inside: true, clientX: 120, clientY: 40 }],
+  ]);
+
+  // Dragging collapsed pill can reach top-left visible edge (x=8, y=33) instead of canvas-edge (318, 264).
+  handlers["hud:move-by"](ev, { dx: -2000, dy: -2000 });
+  assert.equal(bounds.x + bounds.width, 8 + 96);
+  assert.equal(bounds.y + bounds.height, 25 + 8 + 50);
+
+  // Expanding while parked at top-left clamps visible 392x90 panel completely inside workArea.
+  handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    focus: true,
+    epoch: 3,
+  });
+  assert.equal(bounds.x, 8);
+  assert.equal(bounds.y + bounds.height, 25 + 8 + 90);
+
+  // Collapsing returns to top-left parking spot cleanly, and dragging right crosses into Display 2.
+  handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 4,
+  });
+  assert.equal(bounds.x + bounds.width, 8 + 96);
+  handlers["hud:move-by"](ev, { dx: 1360, dy: 200 }); // near Display 1 right seam (1464)
+  handlers["hud:move-by"](ev, { dx: 20, dy: 0 }); // crosses seam into Display 2 smoothly
+  assert.ok(bounds.x + bounds.width > 1470, `expected anchorRight > 1470, got ${bounds.x + bounds.width}`);
+
+  // Regression: dragging down into taller Display 2's overhang below Display 1 and back left
+  // must stay inside Display 2 (never escape into off-screen dead zone under shorter Display 1).
+  const stepDrag = (targetRight, targetBottom) => {
+    for (let i = 0; i < 600; i += 1) {
+      const curR = bounds.x + bounds.width;
+      const curB = bounds.y + bounds.height;
+      const dx = Math.max(-8, Math.min(8, targetRight - curR));
+      const dy = Math.max(-8, Math.min(8, targetBottom - curB));
+      if (dx === 0 && dy === 0) break;
+      handlers["hud:move-by"](ev, { dx, dy });
+    }
+  };
+  stepDrag(1850, 835);
+  stepDrag(3382, 1040);
+  stepDrag(1470, 1040);
+  const visLeft = bounds.x + bounds.width - 96;
+  const visRight = bounds.x + bounds.width;
+  const visTop = bounds.y + bounds.height - 50;
+  const visBottom = bounds.y + bounds.height;
+  assert.ok(visLeft >= 1470 + 8 && visRight <= 3390 - 8, `expected x inside Display 2, got [${visLeft}..${visRight}]`);
+  assert.ok(visTop >= 25 + 8 && visBottom <= 1080 - 8, `expected y inside Display 2, got [${visTop}..${visBottom}]`);
+});
+
+test("macOS HUD release with Settings visible focuses Settings on ordinary collapse but yields to external target on task handoff", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  let boot;
+  let hudWin = null;
+  let settingsWin = null;
+  let lastMenuItems = [];
+
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getDisplayMatching: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getAllDisplays: () => [{ workArea: { width: 1470, height: 855, x: 0, y: 25 } }],
+      getDisplayNearestPoint: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        this._kind = !hudWin ? "hud" : "settings";
+        if (this._kind === "hud") hudWin = this;
+        else settingsWin = this;
+        this._visible = true;
+        this._bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width, height: opts.height };
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push([`${this._kind}.wc.focus`]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      isVisible() {
+        return this._visible;
+      }
+      isMinimized() {
+        return false;
+      }
+      getBounds() {
+        return { ...this._bounds };
+      }
+      setBounds(next) {
+        this._bounds = { ...next };
+      }
+      setIgnoreMouseEvents(ignore, opts) {
+        trace.push([`${this._kind}.setIgnoreMouseEvents`, ignore, Boolean(opts?.forward)]);
+      }
+      setFocusable(v) {
+        trace.push([`${this._kind}.setFocusable`, v]);
+      }
+      show() {
+        this._visible = true;
+        trace.push([`${this._kind}.show`]);
+      }
+      showInactive() {
+        this._visible = true;
+        trace.push([`${this._kind}.showInactive`]);
+      }
+      focus() {
+        trace.push([`${this._kind}.focus`]);
+      }
+      blur() {
+        trace.push([`${this._kind}.blur`]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once() {}
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  // Open Preferences window via HUD menu so settingsVisible === true.
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const prefItem = lastMenuItems.find((i) => i.label && i.label.includes("偏好设置"));
+  assert.ok(prefItem, "expected Preferences menu item");
+  prefItem.click();
+  assert.ok(settingsWin && settingsWin.isVisible());
+
+  // 1) Ordinary collapse (yieldToExternal omitted/false): keeps Settings open, focuses Settings, no app.hide(), no hud.blur().
+  handlers["hud:focus"](ev, { epoch: 1 });
+  trace.length = 0;
+  handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 2,
+  });
+  assert.deepEqual(trace, [
+    ["hud.setFocusable", false],
+    ["settings.focus"],
+  ]);
+
+  // 2) Task handoff (yieldToExternal: true, e.g. startGoal / steerGoal / confirm approval):
+  // MUST NOT focus Settings; MUST hide app and restore external target focus cleanly without hud.blur().
+  handlers["hud:focus"](ev, { epoch: 3 });
+  trace.length = 0;
+  const syncEv = { ...ev, returnValue: undefined };
+  handlers["hud:set-layout"](syncEv, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    yieldToExternal: true,
+    epoch: 4,
+  });
+  assert.equal(syncEv.returnValue, true);
+  assert.equal(trace.some((t) => t[0] === "settings.focus"), false);
+  assert.equal(trace.some((t) => t[0] === "hud.blur"), false);
+  assert.deepEqual(trace, [
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
 });

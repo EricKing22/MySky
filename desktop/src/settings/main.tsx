@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import "../shared/motion.css";
 import { SettingsApp } from "./SettingsApp";
 import "./styles.css";
 

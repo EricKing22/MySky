@@ -3,6 +3,7 @@ import type {
   ConfirmRequest,
   HudStatus,
   NoticeItem,
+  TraceEvent,
   UiSettings,
 } from "./types";
 
@@ -104,6 +105,8 @@ export interface HudClientCallbacks {
   onConfirmRequest: (req: ConfirmRequest | null, status?: HudStatus) => void;
   onConfirmResolved: (requestId: string, approved: boolean, status?: HudStatus) => void;
   onNotice: (item: NoticeItem) => void;
+  onTraceEvent?: (event: TraceEvent) => void;
+  onTraceCleared?: () => void;
 }
 
 export interface AudioFinalPayload {
@@ -346,6 +349,10 @@ export class AudioStreamHandle {
   }
 }
 
+export interface HudClientOptions {
+  observer?: boolean;
+}
+
 export class MySkyHudClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
@@ -358,9 +365,17 @@ export class MySkyHudClient {
   private readonly cb: HudClientCallbacks;
   private readonly uiToken: string;
 
-  constructor(httpBase: string, wsUrl: string, cb: HudClientCallbacks, uiToken = "") {
+  constructor(
+    httpBase: string,
+    wsUrl: string,
+    cb: HudClientCallbacks,
+    uiToken = "",
+    options: HudClientOptions = {},
+  ) {
     this.httpBase = httpBase;
-    this.wsUrl = wsUrl;
+    this.wsUrl = options.observer
+      ? `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}role=observer`
+      : wsUrl;
     this.cb = cb;
     this.uiToken = uiToken;
   }
@@ -495,6 +510,12 @@ export class MySkyHudClient {
           ok: msg.ok === undefined ? undefined : Boolean(msg.ok),
           step: typeof msg.step === "number" ? msg.step : undefined,
         });
+      } else if (mtype === "trace.event") {
+        if (msg.event && typeof msg.event === "object") {
+          this.cb.onTraceEvent?.(msg.event as TraceEvent);
+        }
+      } else if (mtype === "trace.cleared") {
+        this.cb.onTraceCleared?.();
       }
     };
 

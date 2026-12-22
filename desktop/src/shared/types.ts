@@ -102,6 +102,33 @@ export interface NoticeItem {
   step?: number;
 }
 
+export interface TraceEvent {
+  id: number;
+  ts_ms: number;
+  kind: "run.start" | "step.proposal" | "step.result" | "step.error" | "run.end";
+  run_id: number;
+  goal?: string;
+  work_mode?: WorkMode;
+  gateway_url?: string;
+  step?: number;
+  action_id?: string;
+  model?: string;
+  model_latency_ms?: number | null;
+  exec_latency_ms?: number | null;
+  action?: Record<string, unknown>;
+  window_app?: string;
+  window_title?: string;
+  ok?: boolean;
+  blocked?: boolean;
+  denied?: boolean;
+  detail?: string;
+  raw?: unknown;
+  completed?: boolean;
+  steps?: number;
+  reason?: string;
+  elapsed_ms?: number | null;
+}
+
 export interface ShellConfig {
   daemonHttp: string;
   daemonWs: string;
@@ -114,6 +141,10 @@ export interface HudLayout {
   expanded: boolean;
   width: number;
   height: number;
+  focus?: boolean;
+  releaseFocus?: boolean;
+  yieldToExternal?: boolean;
+  epoch?: number;
 }
 
 export interface HudMenuState {
@@ -123,15 +154,29 @@ export interface HudMenuState {
 
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
+  copyText?: (text: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
+  setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
+  setHudIgnoreMouse?: (ignore: boolean) => void;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
-  releaseFocus: (opts?: { ifCollapsed?: boolean; epoch?: number }) => void;
+  releaseFocus: (opts?: {
+    ifCollapsed?: boolean;
+    yieldToExternal?: boolean;
+    epoch?: number;
+  }) => void;
+  openTrace: () => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
+  closeTrace: () => void;
+  minimizeTrace: () => void;
+  setTracePinned: (pinned: boolean) => Promise<boolean>;
   onToggleRecording: (cb: () => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;
+  onSyncMousePassthrough?: (
+    cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void,
+  ) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
 }
 

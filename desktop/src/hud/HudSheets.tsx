@@ -55,7 +55,10 @@ export function HudSheets(props: HudSheetsProps) {
       {confirmReq && (
         <div className="ms-sheet confirm">
           <div className="ms-sheet-title">
-            需要确认 · {humanizeNoticeText(confirmReq.describe) || confirmReq.describe}
+            <span className="ms-confirm-dot" aria-hidden="true" />
+            <span>
+              需要确认 · {humanizeNoticeText(confirmReq.describe) || confirmReq.describe}
+            </span>
           </div>
           {confirmReq.reason && (
             <div className="ms-sheet-sub">{humanizeNoticeText(confirmReq.reason)}</div>

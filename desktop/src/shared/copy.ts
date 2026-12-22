@@ -173,6 +173,9 @@ export function humanizeNoticeText(
   if (/loop guard triggered:\s*repeated annotate\b/i.test(text)) {
     return "画面未变化，已自动停止重复标注。";
   }
+  if (/loop guard triggered:\s*repeated hotkey\b/i.test(text)) {
+    return "画面未变化，已自动停止重复快捷键。";
+  }
   if (/loop guard triggered|repeated identical clicks|repeated click/i.test(text)) {
     return "画面未变化，已自动停止重复点击。";
   }

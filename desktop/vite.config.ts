@@ -12,6 +12,7 @@ export default defineConfig({
       input: {
         hud: path.resolve(__dirname, "hud.html"),
         settings: path.resolve(__dirname, "settings.html"),
+        trace: path.resolve(__dirname, "trace.html"),
       },
     },
   },

@@ -185,19 +185,42 @@ function BrandMark() {
   );
 }
 
+function ChevronGlyph() {
+  return (
+    <svg
+      className="dev-chevron"
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M4.25 2.5 7.75 6l-3.5 3.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function SwitchRow({
   title,
   desc,
   checked,
   onChange,
+  className,
 }: {
   title: string;
   desc?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
+  className?: string;
 }) {
   return (
-    <label className="pref-row">
+    <label className={`pref-row${className ? ` ${className}` : ""}`}>
       <span className="pref-copy">
         <span className="pref-title">{title}</span>
         {desc && <span className="pref-desc">{desc}</span>}
@@ -226,6 +249,22 @@ function SettingsEditor({
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
+  const [devOpen, setDevOpen] = useState(false);
+  const devDrawerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!devOpen) return;
+    const timer = window.setTimeout(() => {
+      const reduced =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      devDrawerRef.current?.scrollIntoView({
+        behavior: reduced ? "auto" : "smooth",
+        block: "nearest",
+      });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [devOpen]);
 
   const savedRef = useRef(saved);
   const baseDraftRef = useRef(baseDraft);
@@ -489,6 +528,7 @@ function SettingsEditor({
               />
               {voiceEnabled && (
                 <SwitchRow
+                  className="conditional"
                   title="说完自动发送"
                   desc="关闭后转写文字会先填入输入框供确认"
                   checked={draft.voice_auto_send}
@@ -524,7 +564,7 @@ function SettingsEditor({
                 </select>
               </div>
               {draft.safety_mode === "supervised" && (
-                <div className="pref-row">
+                <div className="pref-row conditional">
                   <span className="pref-copy">
                     <span className="pref-title">高风险动作弹窗确认（已强制开启）</span>
                     <span className="pref-desc">
@@ -550,97 +590,125 @@ function SettingsEditor({
           </section>
 
           {/* 4. Developer / Connection Drawer (collapsed by default) */}
-          <details className="dev-drawer">
-            <summary>开发者与连接配置</summary>
-            <div className="dev-body">
-              <label className="field">
-                推理网关地址 (WebSocket，切换主机或降级协议时会自动清除旧令牌)
-                <input
-                  value={draft.gateway_url}
-                  placeholder="ws://127.0.0.1:8000/ws/session"
-                  onChange={(e) => update({ gateway_url: e.target.value })}
-                />
-              </label>
-              <label className="field">
-                <span>
-                  鉴权令牌 (Bearer Token)
-                  {showSavedTokenBadge && <small>已保存</small>}
-                  {draft.clear_auth_token && draftMatchesSavedOrigin && <small>保存后清除</small>}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={draft.gateway_auth_token}
-                  placeholder={
-                    showSavedTokenBadge
-                      ? "留空保留当前同源令牌"
-                      : saved.has_auth_token && !draftMatchesSavedOrigin
-                        ? "目标网关已变更，如需鉴权请重新输入"
-                        : "无需鉴权可留空"
-                  }
-                  onChange={(e) =>
-                    update({ gateway_auth_token: e.target.value, clear_auth_token: false })
-                  }
-                />
-              </label>
-              <div className="probe-row">
-                <button type="button" className="btn" onClick={() => void probe()}>
-                  {busy === "probe" ? "检测中…" : "测试连接"}
-                </button>
-                {showSavedTokenBadge && (
-                  <button
-                    type="button"
-                    className="btn subtle"
-                    onClick={() => update({ clear_auth_token: true, gateway_auth_token: "" })}
-                  >
-                    清除已存令牌
-                  </button>
-                )}
-                {probeMsg && (
-                  <span role="status" className={probeMsg.ok ? "ok" : "error"}>
-                    {probeMsg.text}
-                  </span>
-                )}
+          <section ref={devDrawerRef} className={`dev-drawer ${devOpen ? "open" : ""}`}>
+            <button
+              type="button"
+              className="dev-summary"
+              aria-expanded={devOpen}
+              aria-controls="mysky-dev-body"
+              onClick={() => setDevOpen((prev) => !prev)}
+            >
+              <ChevronGlyph />
+              <span>开发者与连接配置</span>
+            </button>
+            <div id="mysky-dev-body" className="dev-collapse" aria-hidden={!devOpen}>
+              <div className="dev-collapse-inner">
+                <fieldset className="dev-fieldset" disabled={!devOpen || Boolean(busy)}>
+                  <div className="dev-body">
+                    <label className="field">
+                      推理网关地址 (WebSocket，切换主机或降级协议时会自动清除旧令牌)
+                      <input
+                        value={draft.gateway_url}
+                        placeholder="ws://127.0.0.1:8000/ws/session"
+                        onChange={(e) => update({ gateway_url: e.target.value })}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>
+                        鉴权令牌 (Bearer Token)
+                        {showSavedTokenBadge && <small>已保存</small>}
+                        {draft.clear_auth_token && draftMatchesSavedOrigin && (
+                          <small>保存后清除</small>
+                        )}
+                      </span>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={draft.gateway_auth_token}
+                        placeholder={
+                          showSavedTokenBadge
+                            ? "留空保留当前同源令牌"
+                            : saved.has_auth_token && !draftMatchesSavedOrigin
+                              ? "目标网关已变更，如需鉴权请重新输入"
+                              : "无需鉴权可留空"
+                        }
+                        onChange={(e) =>
+                          update({ gateway_auth_token: e.target.value, clear_auth_token: false })
+                        }
+                      />
+                    </label>
+                    <div className="probe-row">
+                      <button type="button" className="btn" onClick={() => void probe()}>
+                        {busy === "probe" && <span className="btn-spinner" aria-hidden="true" />}
+                        <span>{busy === "probe" ? "检测中…" : "测试连接"}</span>
+                      </button>
+                      {showSavedTokenBadge && (
+                        <button
+                          type="button"
+                          className="btn subtle"
+                          onClick={() => update({ clear_auth_token: true, gateway_auth_token: "" })}
+                        >
+                          清除已存令牌
+                        </button>
+                      )}
+                      {probeMsg && (
+                        <span
+                          key={`${probeMsg.ok}-${probeMsg.text}`}
+                          role="status"
+                          className={`status-feedback ${probeMsg.ok ? "ok" : "error"}`}
+                        >
+                          <i aria-hidden="true" />
+                          <span>{probeMsg.text}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="field-grid">
+                      <label className="field">
+                        最大推帧速率 (FPS)
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0.5"
+                          max="15"
+                          value={draft.max_fps}
+                          onChange={(e) => update({ max_fps: e.target.value })}
+                        />
+                      </label>
+                      <label className="field">
+                        单任务最大步数
+                        <input
+                          type="number"
+                          min="1"
+                          max="100"
+                          value={draft.max_steps}
+                          onChange={(e) => update({ max_steps: e.target.value })}
+                        />
+                      </label>
+                    </div>
+                    <label className="field">
+                      受保护窗口关键词（英文逗号分隔）
+                      <input
+                        value={draft.protected_titles}
+                        placeholder="1password, bitwarden, keychain"
+                        onChange={(e) => update({ protected_titles: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                </fieldset>
               </div>
-              <div className="field-grid">
-                <label className="field">
-                  最大推帧速率 (FPS)
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0.5"
-                    max="15"
-                    value={draft.max_fps}
-                    onChange={(e) => update({ max_fps: e.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  单任务最大步数
-                  <input
-                    type="number"
-                    min="1"
-                    max="100"
-                    value={draft.max_steps}
-                    onChange={(e) => update({ max_steps: e.target.value })}
-                  />
-                </label>
-              </div>
-              <label className="field">
-                受保护窗口关键词（英文逗号分隔）
-                <input
-                  value={draft.protected_titles}
-                  placeholder="1password, bitwarden, keychain"
-                  onChange={(e) => update({ protected_titles: e.target.value })}
-                />
-              </label>
             </div>
-          </details>
+          </section>
         </fieldset>
       </main>
 
       <footer>
-        <span role="status" className={notice ? (notice.ok ? "ok" : "error") : ""}>
-          {notice?.text || (dirty ? "有未保存的更改" : "")}
+        <span
+          key={notice ? `${notice.ok}-${notice.text}` : dirty ? "dirty" : "clean"}
+          role="status"
+          className={`footer-status ${notice ? `status-feedback ${notice.ok ? "ok" : "error"}` : dirty ? "is-dirty" : ""}`}
+        >
+          {notice && <i aria-hidden="true" />}
+          <span>{notice?.text || (dirty ? "有未保存的更改" : "")}</span>
         </span>
         {dirty && (
           <button
@@ -658,7 +726,8 @@ function SettingsEditor({
           disabled={Boolean(busy) || !dirty}
           onClick={() => void save()}
         >
-          {busy === "save" ? "保存中…" : "保存"}
+          {busy === "save" && <span className="btn-spinner dark" aria-hidden="true" />}
+          <span>{busy === "save" ? "保存中…" : "保存"}</span>
         </button>
       </footer>
     </>
