@@ -198,7 +198,7 @@ export function TraceApp() {
     let client: MySkyHudClient | null = null;
     let syncedOnce = false;
     let syncGen = 0;
-    let bufferedDuringSync: TraceEvent[] = [];
+    let bufferedDuringSync: TraceEvent[] | null = null;
 
     async function syncTracesSnapshot(httpBase: string, uiToken: string) {
       const gen = ++syncGen;
@@ -207,8 +207,10 @@ export function TraceApp() {
         const res = await fetch(`${httpBase}/api/traces`, {
           headers: buildUiAuthHeaders(uiToken),
         });
-        if (res.ok && !disposed && gen === syncGen) {
+        if (disposed || gen !== syncGen) return;
+        if (res.ok) {
           const data = (await res.json()) as { events?: TraceEvent[]; status?: HudStatus };
+          if (disposed || gen !== syncGen) return;
           const serverEvents = Array.isArray(data.events)
             ? [...data.events].sort((a, b) => a.id - b.id).slice(-250)
             : [];
@@ -219,21 +221,25 @@ export function TraceApp() {
             );
             syncedOnce = true;
           }
-          const liveDelta = bufferedDuringSync;
-          bufferedDuringSync = [];
+          const liveDelta = bufferedDuringSync ?? [];
+          bufferedDuringSync = null;
           setEvents(mergeTraceEvents(serverEvents, liveDelta));
           if (data.status) {
             setStatus(data.status);
           }
-        } else if (!syncedOnce && !disposed) {
+        } else if (!syncedOnce) {
           initialMaxEventIdRef.current = 0;
           syncedOnce = true;
         }
       } catch {
         // Ignore transient fetch errors; next WS connect will reconcile.
-        if (!syncedOnce && !disposed) {
+        if (!syncedOnce && !disposed && gen === syncGen) {
           initialMaxEventIdRef.current = 0;
           syncedOnce = true;
+        }
+      } finally {
+        if (gen === syncGen) {
+          bufferedDuringSync = null;
         }
       }
     }
@@ -280,13 +286,18 @@ export function TraceApp() {
           onNotice: () => undefined,
           onTraceEvent: (ev) => {
             if (disposed) return;
-            bufferedDuringSync.push(ev);
+            if (bufferedDuringSync !== null) {
+              bufferedDuringSync.push(ev);
+              if (bufferedDuringSync.length > 250) {
+                bufferedDuringSync = bufferedDuringSync.slice(-250);
+              }
+            }
             setEvents((prev) => mergeTraceEvents(prev, [ev]));
           },
           onTraceCleared: () => {
             if (!disposed) {
               syncGen += 1;
-              bufferedDuringSync = [];
+              bufferedDuringSync = null;
               initialMaxEventIdRef.current = 0;
               setEvents([]);
             }
@@ -301,6 +312,8 @@ export function TraceApp() {
     void init();
     return () => {
       disposed = true;
+      syncGen += 1;
+      bufferedDuringSync = null;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
