@@ -18,6 +18,18 @@ SCROLL_DELTA_LIMIT = 20
 MAX_AX_TREE_CHARS = 16_000
 DEFAULT_AX_MAX_DEPTH: int = 26
 MAX_AX_MAX_DEPTH: int = 32
+DEFAULT_AX_TREE_HEADER = "Foreground UI accessibility tree (normalized [0,1000] centers):"
+_PROMPT_AX_CONTROL_MARKERS: tuple[tuple[str, str], ...] = (
+    ("<|im_start|>", "[im_start]"),
+    ("<|im_end|>", "[im_end]"),
+    ("<|endoftext|>", "[endoftext]"),
+    ("<|vision_start|>", "[vision_start]"),
+    ("<|vision_end|>", "[vision_end]"),
+    ("<|image_pad|>", "[image_pad]"),
+    ("<|video_pad|>", "[video_pad]"),
+    ("<|silent|>", "[silent]"),
+    ("<|respond|>", "[respond]"),
+)
 MODIFIER_KEYS: frozenset[str] = frozenset({"cmd", "ctrl", "alt", "shift"})
 
 # Closed set of wire-safe client rejection codes accepted in gateway session history.
@@ -154,6 +166,17 @@ def truncate_ax_tree(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
         if candidate:
             return candidate
     return clipped.rstrip()
+
+
+def sanitize_ax_tree_for_prompt(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Bound an AX tree for model prompts and neutralize reserved ChatML/duplex control markers."""
+    cleaned = truncate_ax_tree(raw, max_chars=max_chars)
+    if not cleaned:
+        return ""
+    for marker, replacement in _PROMPT_AX_CONTROL_MARKERS:
+        if marker in cleaned:
+            cleaned = cleaned.replace(marker, replacement)
+    return cleaned
 
 
 def parse_wire_ax_tree(raw: Any, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:

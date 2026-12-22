@@ -92,24 +92,13 @@ class VirtualDesktopRuntime(DesktopRuntime):
         _ = (max_depth, timeout_ms)
         if not frame.window_stable or not frame.window_readable or max_nodes <= 0 or max_chars <= 0:
             return ""
-        if self._is_frame_bundle_protected(
+        if self._is_frame_protected(
             frame,
             is_protected_title=is_protected_title,
             is_protected_bundle_id=is_protected_bundle_id,
+            extra_titles=(self.window_title,),
         ):
             return ""
-        if is_protected_title is not None:
-            for cand in (
-                frame.pre_window_app,
-                frame.pre_window_owner,
-                frame.pre_window_title,
-                frame.window_app,
-                frame.window_owner,
-                frame.window_title,
-                self.window_title,
-            ):
-                if cand and is_protected_title(cand):
-                    return ""
 
         bounds = (0, 0, self.width, self.height)
         lines: list[str] = []

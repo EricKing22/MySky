@@ -10,7 +10,12 @@ from typing import Any
 import httpx
 
 from ..config import ModelSettings
-from ..protocol import ProtocolError, parse_action_payload
+from ..protocol import (
+    DEFAULT_AX_TREE_HEADER,
+    ProtocolError,
+    parse_action_payload,
+    sanitize_ax_tree_for_prompt,
+)
 from .base import PlannerError, PlannerResult, TurnContext, VisionPlanner
 
 SYSTEM_PROMPT = (
@@ -75,7 +80,7 @@ class OpenAICompatPlanner(VisionPlanner):
 
     def build_request_body(self, ctx: TurnContext) -> dict[str, Any]:
         b64_img = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
-        ax_tree = (ctx.frame.ax_tree or "").strip()
+        ax_tree = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree)
         system_prompt = SYSTEM_PROMPT + AX_TREE_SYSTEM_ADDENDUM if ax_tree else SYSTEM_PROMPT
         user_lines = [
             f"Goal: {ctx.goal}",
@@ -90,9 +95,7 @@ class OpenAICompatPlanner(VisionPlanner):
         if ctx.extra_instructions:
             user_lines.append(f"Constraints: {ctx.extra_instructions}")
         if ax_tree:
-            user_lines.append(
-                f"Foreground UI accessibility tree (normalized [0,1000] centers):\n{ax_tree}"
-            )
+            user_lines.append(f"{DEFAULT_AX_TREE_HEADER}\n{ax_tree}")
         if ctx.history:
             compact_hist = json.dumps(list(ctx.history[-6:]), ensure_ascii=False)
             user_lines.append(f"Recent actions & receipts: {compact_hist}")

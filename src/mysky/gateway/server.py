@@ -8,6 +8,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -89,18 +90,18 @@ _VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"
 
 
 def _sanitize_json_utf8(obj: Any) -> Any:
-    """Ensure validation error payloads never crash JSONResponse with lone UTF-16 surrogates."""
+    """Ensure validation error payloads never crash JSONResponse with lone surrogates or non-finite floats."""
     if isinstance(obj, str):
         return obj.encode("utf-8", errors="replace").decode("utf-8")
     if isinstance(obj, dict):
         return {str(_sanitize_json_utf8(k)): _sanitize_json_utf8(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json_utf8(item) for item in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, list | tuple):
         return [_sanitize_json_utf8(item) for item in obj]
     if isinstance(obj, bytes):
         return obj.decode("utf-8", errors="replace")
-    if isinstance(obj, int | float | bool) or obj is None:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else str(obj)
+    if isinstance(obj, int | bool) or obj is None:
         return obj
     return _sanitize_json_utf8(str(obj))
 

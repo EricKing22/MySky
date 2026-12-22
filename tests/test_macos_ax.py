@@ -197,9 +197,6 @@ class _FakeAXProvider:
             return AttrResult(value="", ok=False, missing=True)
         return AttrResult(value=node.placeholder, ok=True, missing=False)
 
-    def placeholder(self, node: _FakeNode) -> str:
-        return self.placeholder_status(node).value
-
     def static_value_text(self, node: _FakeNode) -> str:
         self.attr_reads.append((id(node), "AXValue"))
         return node.value_text
@@ -497,77 +494,39 @@ def test_ax_collector_prunes_clamped_sliver_controls_and_preserves_redlines() ->
         assert forbidden not in tree
     assert tree.count("secure_field ") == 1
 
-    # Ghost controls scan children strictly for security metadata without reading labels/AXValue.
-    for ghost_ctrl in (ghost_submit_btn, ghost_reset_btn, ghost_link, ghost_nested_child_btn):
+    # Ghost controls prune directly in 1 visit (unified with off-screen coarse pruning):
+    # zero label/AXValue reads and zero AXChildren/AXVisibleChildren queries.
+    for ghost_ctrl in (ghost_submit_btn, ghost_reset_btn, ghost_link):
         ghost_reads = {attr for nid, attr in prov.attr_reads if nid == id(ghost_ctrl)}
-        assert ghost_reads.isdisjoint({"AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue"})
-    for suppressed_text in (
+        assert ghost_reads.isdisjoint(
+            {
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXValue",
+                "AXChildren",
+                "AXVisibleChildren",
+            }
+        )
+    for pruned_child in (
+        ghost_nested_child_btn,
+        ghost_nested_secure,
         ghost_submit_text,
         ghost_nested_child_text,
         ghost_reset_text,
         ghost_link_text,
     ):
-        text_reads = {attr for nid, attr in prov.attr_reads if nid == id(suppressed_text)}
-        assert text_reads.isdisjoint(
-            {
-                "AXValue",
-                "AXTitle",
-                "AXDescription",
-                "AXPlaceholderValue",
-                "AXChildren",
-                "AXVisibleChildren",
-            }
-        )
+        assert not any(nid == id(pruned_child) for nid, _ in prov.attr_reads)
 
-    # Both visible, 1px clamped, and nested-in-sliver AXSecureTextField respect privacy redlines.
-    for sec_node in (visible_secure, sliver_secure, ghost_nested_secure):
+    # Both visible and 1px clamped AXSecureTextField respect privacy redlines.
+    for sec_node in (visible_secure, sliver_secure):
         sec_reads = {attr for nid, attr in prov.attr_reads if nid == id(sec_node)}
         assert sec_reads.isdisjoint(
             {"AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue", "AXChildren"}
         )
 
-    # Protected overlay nested inside a clamped AXLink (heights 60..1px) MUST still abort the
-    # entire tree so sibling text ("UNDERLAY-431") is never leaked.
-    for height in (60.0, 12.0, 4.0, 3.9, 2.0, 1.0):
-        nested_dialog = _FakeNode(
-            role="AXDialog",
-            title="Confirm",
-            description="1Password Unlock",
-            frame=(150.0, 150.0, 300.0, 160.0),
-        )
-        nested_link = _FakeNode(
-            role="AXLink",
-            title="Open Account",
-            frame=(100.0, 100.0, 200.0, height),
-            children=[nested_dialog],
-        )
-        underlay_text = _FakeNode(
-            role="AXStaticText",
-            value_text="UNDERLAY-431",
-            frame=(170.0, 185.0, 185.0, 24.0),
-        )
-        height_win = _FakeNode(
-            role="AXWindow",
-            title="Video Feed",
-            window_id=773,
-            frame=(0.0, 0.0, 1000.0, 1000.0),
-            children=[underlay_text, nested_link],
-        )
-        prov_height = _FakeAXProvider(root_win=height_win, supports_wid=True)
-        out_height = extract_ax_tree_from_provider(
-            prov_height,
-            pid=773,
-            screen_bounds=(0, 0, 1000, 1000),
-            expected_window_id=773,
-            expected_window_title="Video Feed",
-            is_protected_title=guard.is_protected_window,
-        )
-        assert out_height == "", f"expected whole-tree abort for height={height}"
-        assert "UNDERLAY-431" not in out_height
-        assert prov_height.live_handles == {}
-
-    # Protected overlay redline STILL aborts whole tree when dialog itself is a 1px sliver,
-    # nested inside a 0x0 AXGroup, or multi-level nested inside a 1px AXButton -> AXGroup.
+    # Protected overlay redline STILL aborts whole tree when dialog itself is a 1px sliver
+    # or nested inside a 0x0 / 1px non-concrete AXGroup container.
     for prot_child in (
         _FakeNode(
             role="AXDialog",
@@ -587,21 +546,14 @@ def test_ax_collector_prunes_clamped_sliver_controls_and_preserves_redlines() ->
             ],
         ),
         _FakeNode(
-            role="AXButton",
-            title="Clamped Wrapper Button",
+            role="AXGroup",
             frame=(409.0, 474.3, 120.0, 1.0),
             children=[
                 _FakeNode(
-                    role="AXGroup",
-                    frame=(0.0, 0.0, 0.0, 0.0),
-                    children=[
-                        _FakeNode(
-                            role="AXDialog",
-                            title="Confirm",
-                            description="1Password Unlock",
-                            frame=(200.0, 200.0, 320.0, 180.0),
-                        )
-                    ],
+                    role="AXDialog",
+                    title="Confirm",
+                    description="1Password Unlock",
+                    frame=(200.0, 200.0, 320.0, 180.0),
                 )
             ],
         ),
@@ -629,12 +581,12 @@ def test_ax_collector_prunes_clamped_sliver_controls_and_preserves_redlines() ->
 
 
 @pytest.mark.parametrize("frame_mode", ("ax_frame", "pos_size"))
-@pytest.mark.parametrize("dialog_mode", ("protected", "ipc_error", "benign_sliver_only"))
-def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zero_leaks(
+@pytest.mark.parametrize("sibling_dialog", ("none", "protected", "ipc_error"))
+def test_ctypes_sliver_control_direct_prune_and_sibling_dialog_abort_zero_leaks(
     frame_mode: str,
-    dialog_mode: str,
+    sibling_dialog: str,
 ) -> None:
-    """Clamped sliver controls scan nested dialogs via AXFrame and AXPosition+AXSize with 0 CF leaks."""
+    """Clamped sliver controls prune directly via AXFrame and AXPosition+AXSize with 0 CF leaks."""
     guard = SafetyGuard(SafetySettings())
     type_ids = {"str": 1, "arr": 2, "bool": 3, "num": 4, "elem": 5, "val": 6}
     objects: dict[int, tuple[str, Any]] = {}
@@ -675,34 +627,10 @@ def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zer
             "AXChildren": ("arr", [child_text]),
         },
     )
-    sliver_children: list[int] = [child_btn]
-    if dialog_mode == "protected":
-        dialog_elem = alloc(
-            "elem",
-            {
-                "AXRole": ("str", "AXDialog"),
-                "AXTitle": ("str", "Confirm"),
-                "AXDescription": ("str", "1Password Unlock"),
-                "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
-            },
-        )
-        sliver_children.append(dialog_elem)
-    elif dialog_mode == "ipc_error":
-        dialog_elem = alloc(
-            "elem",
-            {
-                "AXRole": ("str", "AXDialog"),
-                "AXTitle": ("str", "Confirm"),
-                "AXDescription": ("err", -25204),
-                "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
-            },
-        )
-        sliver_children.append(dialog_elem)
-
     sliver_attrs: dict[str, tuple[str, Any]] = {
         "AXRole": ("str", "AXLink"),
         "AXTitle": ("str", "Open Account"),
-        "AXChildren": ("arr", sliver_children),
+        "AXChildren": ("arr", [child_btn]),
     }
     if frame_mode == "ax_frame":
         sliver_attrs["AXFrame"] = ("rect", (100.0, 100.0, 200.0, 1.5))
@@ -711,13 +639,39 @@ def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zer
         sliver_attrs["AXSize"] = ("size", (200.0, 1.5))
     sliver_link = alloc("elem", sliver_attrs)
 
+    win_children: list[int] = [underlay, sliver_link]
+    if sibling_dialog == "protected":
+        win_children.append(
+            alloc(
+                "elem",
+                {
+                    "AXRole": ("str", "AXDialog"),
+                    "AXTitle": ("str", "Confirm"),
+                    "AXDescription": ("str", "1Password Unlock"),
+                    "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
+                },
+            )
+        )
+    elif sibling_dialog == "ipc_error":
+        win_children.append(
+            alloc(
+                "elem",
+                {
+                    "AXRole": ("str", "AXDialog"),
+                    "AXTitle": ("str", "Confirm"),
+                    "AXDescription": ("err", -25204),
+                    "AXFrame": ("rect", (150.0, 150.0, 300.0, 160.0)),
+                },
+            )
+        )
+
     root_win = alloc(
         "elem",
         {
             "AXRole": ("str", "AXWindow"),
             "AXTitle": ("str", "Video Feed"),
             "AXFrame": ("rect", (0.0, 0.0, 1000.0, 1000.0)),
-            "AXChildren": ("arr", [underlay, sliver_link]),
+            "AXChildren": ("arr", win_children),
         },
     )
     win_ids[root_win] = 881
@@ -855,42 +809,26 @@ def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zer
         is_protected_title=guard.is_protected_window,
     )
 
-    if dialog_mode in {"protected", "ipc_error"}:
-        assert tree == "", f"expected abort for {frame_mode}/{dialog_mode}"
+    if sibling_dialog in {"protected", "ipc_error"}:
+        assert tree == "", f"expected abort for {frame_mode}/{sibling_dialog}"
         assert "UNDERLAY-CTYPES" not in tree
     else:
         assert 'text "UNDERLAY-CTYPES"' in tree
-        for suppressed in ("Open Account", "SliverChildButton", "SliverChildText"):
-            assert suppressed not in tree
-        # In suppress_emit=True mode, child_btn NEVER reads labels/AXValue/flags, and leaf
-        # child_text NEVER reads frame/label/AXValue/flags.
-        btn_reads = {attr for ptr, attr in copied_attrs if ptr == child_btn}
-        assert btn_reads.isdisjoint(
+        for pruned in ("Open Account", "SliverChildButton", "SliverChildText"):
+            assert pruned not in tree
+        # Sliver link prunes in 1 visit: zero label/children reads and zero descendant visits.
+        sliver_reads = {attr for ptr, attr in copied_attrs if ptr == sliver_link}
+        assert sliver_reads.isdisjoint(
             {
                 "AXTitle",
                 "AXDescription",
                 "AXPlaceholderValue",
                 "AXValue",
-                "AXFocused",
-                "AXSelected",
-                "AXEnabled",
+                "AXChildren",
+                "AXVisibleChildren",
             }
         )
-        text_reads = {attr for ptr, attr in copied_attrs if ptr == child_text}
-        assert text_reads.isdisjoint(
-            {
-                "AXFrame",
-                "AXPosition",
-                "AXSize",
-                "AXTitle",
-                "AXDescription",
-                "AXPlaceholderValue",
-                "AXValue",
-                "AXFocused",
-                "AXSelected",
-                "AXEnabled",
-            }
-        )
+        assert not any(ptr in {child_btn, child_text} for ptr, _ in copied_attrs)
 
     # Verify zero CoreFoundation leaks across all frame/dialog modes.
     cached_ptrs = set(provider._attr_cache.values())
@@ -903,13 +841,17 @@ def test_ctypes_sliver_control_nested_dialog_aborts_on_both_frame_paths_with_zer
             assert rc == 0, f"CF leak on transient {ptr} ({objects[ptr]}): {rc}"
 
 
-def test_sliver_popup_button_prunes_offscreen_menu_without_starving_sheet() -> None:
-    """Off-screen menus under clamped controls are pruned in 1 visit so protected sheets never starve."""
+def test_sliver_popup_button_direct_prune_preserves_sibling_sheet_and_avoids_douban_wipeout() -> (
+    None
+):
+    """Direct sliver pruning keeps sibling protected sheets reachable AND avoids Douban-style empty wipeout."""
     guard = SafetyGuard(SafetySettings())
 
-    for count in (675, 676, 800):
-        for height in (1.0, 3.9, 4.0):
-            for position in ("after", "inside", "before", "public"):
+    # 1. Both off-screen AND on-screen 800-item menus under a 1px/3.9px AXPopUpButton prune in
+    #    1 visit so trailing sibling AXSheet("Keychain Access") is NEVER starved.
+    for menu_y in (1025.0, 200.0):
+        for height in (1.0, 3.9):
+            for position in ("after", "before", "public"):
                 underlay = _FakeNode(
                     role="AXStaticText",
                     value_text="UNDERLAY-431",
@@ -920,23 +862,23 @@ def test_sliver_popup_button_prunes_offscreen_menu_without_starving_sheet() -> N
                     title="Keychain Access" if position != "public" else "Options",
                     frame=(150.0, 150.0, 300.0, 160.0),
                 )
-                menu = _FakeNode(role="AXMenu", frame=(50.0, 1025.0, 240.0, 480.0))
+                menu = _FakeNode(role="AXMenu", frame=(50.0, menu_y, 240.0, 480.0))
                 for k in range(20):
-                    sub = _FakeNode(role="AXMenu", frame=(290.0, 1025.0 + 24.0 * k, 240.0, 850.0))
+                    sub = _FakeNode(role="AXMenu", frame=(290.0, menu_y + 10.0 * k, 240.0, 400.0))
                     menu.children.append(
                         _FakeNode(
                             role="AXMenuItem",
                             title=f"Group {k}",
-                            frame=(50.0, 1025.0 + 24.0 * k, 240.0, 24.0),
+                            frame=(50.0, menu_y + 10.0 * k, 240.0, 24.0),
                             children=[sub],
                         )
                     )
-                    for j in range(k, count, 20):
+                    for j in range(k, 800, 20):
                         sub.children.append(
                             _FakeNode(
                                 role="AXMenuItem",
                                 title=f"Item {j}",
-                                frame=(290.0, 1025.0 + 24.0 * (k + j // 20), 240.0, 24.0),
+                                frame=(290.0, menu_y + 10.0 * (j % 40), 240.0, 24.0),
                             )
                         )
                 trigger = _FakeNode(
@@ -945,13 +887,23 @@ def test_sliver_popup_button_prunes_offscreen_menu_without_starving_sheet() -> N
                     frame=(50.0, 1000.0 - height, 95.0, 24.0),
                     children=[menu],
                 )
-                if position == "before":
-                    children = [underlay, popup, trigger]
-                elif position == "inside":
-                    trigger.children.append(popup)
-                    children = [underlay, trigger]
-                else:
-                    children = [underlay, trigger, popup]
+                toolbar = _FakeNode(
+                    role="AXToolbar",
+                    frame=(25.0, 30.0, 940.0, 65.0),
+                    children=[
+                        _FakeNode(
+                            role="AXButton",
+                            title=f"Tool {i}",
+                            frame=(35.0 + i * 25.0, 40.0, 20.0, 20.0),
+                        )
+                        for i in range(32)
+                    ],
+                )
+                children = (
+                    [underlay, popup, trigger, toolbar]
+                    if position == "before"
+                    else [underlay, trigger, toolbar, popup]
+                )
                 win = _FakeNode(
                     role="AXWindow",
                     title="Public",
@@ -970,130 +922,96 @@ def test_sliver_popup_button_prunes_offscreen_menu_without_starving_sheet() -> N
                 )
                 assert prov.live_handles == {}
                 visits = sum(attr == "AXRole" for _, attr in prov.attr_reads)
-                assert visits <= 10, f"expected off-screen menu pruned early, got visits={visits}"
+                assert visits <= 45, f"expected sliver menu pruned in 1 visit, got visits={visits}"
                 assert "Keychain Access" not in tree
+                assert "Choose item" not in tree
                 assert "Group 0" not in tree and "Item 0" not in tree
                 if position != "public":
-                    assert tree == "", f"expected abort for {(count, height, position)}"
+                    assert tree == "", f"expected abort for {(menu_y, height, position)}"
                     assert "UNDERLAY-431" not in tree
                 else:
                     assert 'text "UNDERLAY-431"' in tree
+                    assert 'button "Tool 0"' in tree
                     assert not tree.endswith("(truncated)")
-                    if height >= 4.0:
-                        assert 'popup_button "Choose item"' in tree
-                    else:
-                        assert "Choose item" not in tree
 
-
-def test_sliver_onscreen_hidden_menu_budget_fails_closed_normal_truncates() -> None:
-    """On-screen hidden scan exhausting budget/timeout fails closed; normal 120-node pages truncate."""
-    guard = SafetyGuard(SafetySettings())
-
-    # 1. On-screen 800-item menu under a 1px AXPopUpButton cannot be off-screen pruned, hits the
-    #    720-visit budget during suppressed security scan, and MUST fail closed ("" + 0 leaks).
-    underlay = _FakeNode(
-        role="AXStaticText",
-        value_text="UNDERLAY-ONSCREEN",
-        frame=(170.0, 185.0, 185.0, 24.0),
+    # 2. Douban-style dense web page (R8-P1-1): 1px clamped links/buttons + >720 layout groups
+    #    hitting max_visited or timeout_ms MUST preserve already-collected visible controls
+    #    with "... (truncated)" instead of wiping out the entire AX tree.
+    visible_search = _FakeNode(
+        role="AXTextField",
+        subrole="AXSearchField",
+        placeholder="搜索电影、电视剧、综艺、影人",
+        frame=(180.0, 48.0, 360.0, 32.0),
     )
-    onscreen_menu = _FakeNode(role="AXMenu", frame=(50.0, 200.0, 240.0, 480.0))
-    for k in range(20):
-        sub = _FakeNode(role="AXMenu", frame=(290.0, 200.0 + 10.0 * k, 240.0, 400.0))
-        onscreen_menu.children.append(
-            _FakeNode(
-                role="AXMenuItem",
-                title=f"OnscreenGroup {k}",
-                frame=(50.0, 200.0 + 10.0 * k, 240.0, 24.0),
-                children=[sub],
-            )
-        )
-        for j in range(k, 800, 20):
-            sub.children.append(
+    sliver_cards = [
+        _FakeNode(
+            role="AXLink",
+            title=f"EdgeCard {i}",
+            frame=(20.0 + i * 30.0, 999.0, 80.0, 24.0),
+            children=[
                 _FakeNode(
-                    role="AXMenuItem",
-                    title=f"OnscreenItem {j}",
-                    frame=(290.0, 200.0 + 10.0 * (j % 40), 240.0, 24.0),
+                    role="AXStaticText",
+                    value_text=f"EdgeTitle {i}",
+                    frame=(20.0 + i * 30.0, 960.0, 80.0, 20.0),
                 )
-            )
-    sliver_trigger = _FakeNode(
-        role="AXPopUpButton",
-        title="Dense Menu",
-        frame=(50.0, 999.0, 95.0, 24.0),
-        children=[onscreen_menu],
-    )
-    protected_sheet = _FakeNode(
-        role="AXSheet",
-        title="Keychain Access",
-        frame=(150.0, 150.0, 300.0, 160.0),
-    )
-    win_onscreen = _FakeNode(
+                for _ in range(10)
+            ],
+        )
+        for i in range(12)
+    ]
+    dense_layout_groups = [
+        _FakeNode(
+            role="AXGroup",
+            frame=(0.0, 0.0, 1000.0, 1000.0),
+            children=[
+                _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0)) for _ in range(40)
+            ],
+        )
+        for _ in range(20)
+    ]
+    douban_win = _FakeNode(
         role="AXWindow",
-        title="Dense App",
-        window_id=883,
+        title="豆瓣电影 - Google Chrome",
+        window_id=894,
         frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[underlay, sliver_trigger, protected_sheet],
+        children=[visible_search, *sliver_cards, *dense_layout_groups],
     )
-    prov_onscreen = _FakeAXProvider(root_win=win_onscreen, supports_wid=True)
-    out_onscreen = extract_ax_tree_from_provider(
-        prov_onscreen,
-        pid=883,
+    prov_douban = _FakeAXProvider(root_win=douban_win, supports_wid=True)
+    out_douban = extract_ax_tree_from_provider(
+        prov_douban,
+        pid=894,
         screen_bounds=(0, 0, 1000, 1000),
-        expected_window_id=883,
-        expected_window_title="Dense App",
+        expected_window_id=894,
+        expected_window_title="豆瓣电影",
         is_protected_title=guard.is_protected_window,
     )
-    assert out_onscreen == ""
-    assert "UNDERLAY-ONSCREEN" not in out_onscreen
-    assert prov_onscreen.live_handles == {}
+    assert prov_douban.live_handles == {}
+    assert 'search_field "搜索电影、电视剧、综艺、影人"' in out_douban
+    assert out_douban.endswith("... (truncated)")
+    assert "EdgeCard 0" not in out_douban and "EdgeTitle 0" not in out_douban
 
-    # 2. Timeout triggered mid-scan inside a suppressed sliver subtree also fails closed ("").
-    timeout_child_group = _FakeNode(
-        role="AXGroup",
-        frame=(100.0, 100.0, 200.0, 200.0),
-        children=[
-            _FakeNode(
-                role="AXButton",
-                title="Child",
-                frame=(120.0, 120.0, 80.0, 24.0),
-            )
-        ],
-    )
-    timeout_trigger = _FakeNode(
-        role="AXButton",
-        title="Slow Sliver",
-        frame=(50.0, 999.0, 95.0, 24.0),
-        children=[timeout_child_group],
-    )
-    win_timeout = _FakeNode(
-        role="AXWindow",
-        title="Timeout App",
-        window_id=884,
-        frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[underlay, timeout_trigger],
-    )
-    prov_timeout = _FakeAXProvider(root_win=win_timeout, supports_wid=True)
-    # Expire deadline only after underlay has emitted and traversal reaches timeout_child_group.
-    out_timeout = extract_ax_tree_from_provider(
-        prov_timeout,
-        pid=884,
+    # Same Douban page hitting timeout_ms also keeps visible controls + "... (truncated)".
+    prov_douban_to = _FakeAXProvider(root_win=douban_win, supports_wid=True)
+    out_douban_to = extract_ax_tree_from_provider(
+        prov_douban_to,
+        pid=894,
         screen_bounds=(0, 0, 1000, 1000),
-        expected_window_id=884,
-        expected_window_title="Timeout App",
+        expected_window_id=894,
+        expected_window_title="豆瓣电影",
         timeout_ms=80,
         is_protected_title=guard.is_protected_window,
         clock=lambda: (
             1.0
-            if any(nid == id(timeout_child_group) for nid, _ in prov_timeout.attr_reads)
+            if any(nid == id(dense_layout_groups[0]) for nid, _ in prov_douban_to.attr_reads)
             else 0.0
         ),
     )
-    assert any(nid == id(underlay) and attr == "AXValue" for nid, attr in prov_timeout.attr_reads)
-    assert any(nid == id(timeout_child_group) for nid, _ in prov_timeout.attr_reads)
-    assert out_timeout == ""
-    assert prov_timeout.live_handles == {}
+    assert prov_douban_to.live_handles == {}
+    assert 'search_field "搜索电影、电视剧、综艺、影人"' in out_douban_to
+    assert out_douban_to.endswith("... (truncated)")
+    assert "EdgeCard 0" not in out_douban_to
 
-    # 3. Normal 130-button visible page (never entering suppress_emit) caps at max_nodes=120
-    #    with "... (truncated)" cleanly instead of aborting.
+    # 3. Normal 130-button visible page caps at max_nodes=120 with "... (truncated)".
     groups = [
         _FakeNode(
             role="AXGroup",
@@ -1132,216 +1050,6 @@ def test_sliver_onscreen_hidden_menu_budget_fails_closed_normal_truncates() -> N
     assert '[e1] button "B0"' in out_normal
     assert '[e120] button "B119"' in out_normal
     assert 'button "B120"' not in out_normal
-
-
-def test_suppressed_scan_followed_by_normal_visit_or_time_exhaustion_fails_closed() -> None:
-    """Any visit-cap or timeout truncation after a suppressed scan aborts; benign pages still emit."""
-    guard = SafetyGuard(SafetySettings())
-
-    # 1. 1px trigger with 643..675 on-screen menu items ends hidden scan before 720 visits, then
-    #    a normal 32-button toolbar exhausts remaining visits before a trailing AXSheet.
-    for count in (643, 650, 660, 675):
-        underlay = _FakeNode(
-            role="AXStaticText",
-            value_text="EARLY-CAPTION-273",
-            frame=(170.0, 185.0, 185.0, 24.0),
-        )
-        menu = _FakeNode(role="AXMenu", frame=(140.0, 230.0, 300.0, 375.0))
-        for k in range(20):
-            sub = _FakeNode(role="AXMenu", frame=(140.0, 230.0, 300.0, 375.0))
-            menu.children.append(
-                _FakeNode(
-                    role="AXMenuItem",
-                    title="Group",
-                    frame=(180.0, 230.0 + 18.0 * k, 120.0, 17.0),
-                    children=[sub],
-                )
-            )
-            for j in range(k, count, 20):
-                sub.children.append(
-                    _FakeNode(
-                        role="AXMenuItem",
-                        title=f"Meta {j}",
-                        frame=(310.0, 200.0 + 17.0 * (j // 20), 110.0, 16.0),
-                    )
-                )
-        trigger = _FakeNode(
-            role="AXPopUpButton",
-            title="CHOOSE",
-            frame=(50.0, 999.0, 95.0, 24.0),
-            children=[menu],
-        )
-        toolbar = _FakeNode(
-            role="AXToolbar",
-            frame=(25.0, 30.0, 940.0, 65.0),
-            children=[
-                _FakeNode(
-                    role="AXButton",
-                    title=f"Tool {i}",
-                    frame=(35.0 + i * 25.0, 40.0, 20.0, 20.0),
-                )
-                for i in range(32)
-            ],
-        )
-        sheet = _FakeNode(
-            role="AXSheet",
-            title="Keychain Access",
-            frame=(150.0, 150.0, 300.0, 160.0),
-        )
-        win = _FakeNode(
-            role="AXWindow",
-            title="Public",
-            window_id=890,
-            frame=(0.0, 0.0, 1000.0, 1000.0),
-            children=[underlay, trigger, toolbar, sheet],
-        )
-        prov = _FakeAXProvider(root_win=win, supports_wid=True)
-        out = extract_ax_tree_from_provider(
-            prov,
-            pid=890,
-            screen_bounds=(0, 0, 1000, 1000),
-            expected_window_id=890,
-            expected_window_title="Public",
-            is_protected_title=guard.is_protected_window,
-        )
-        assert out == "", f"expected whole-frame abort for count={count}"
-        assert "EARLY-CAPTION-273" not in out
-        assert "Tool 0" not in out
-        assert prov.live_handles == {}
-
-    # 2. After a suppressed scan completes, a timeout on a subsequent normal button fails closed.
-    underlay_t = _FakeNode(
-        role="AXStaticText",
-        value_text="EARLY-TIMEOUT-99",
-        frame=(170.0, 185.0, 185.0, 24.0),
-    )
-    small_sliver = _FakeNode(
-        role="AXButton",
-        title="Sliver",
-        frame=(50.0, 999.0, 95.0, 24.0),
-        children=[
-            _FakeNode(
-                role="AXStaticText",
-                value_text="HiddenText",
-                frame=(60.0, 960.0, 80.0, 20.0),
-            )
-        ],
-    )
-    later_normal_btn = _FakeNode(
-        role="AXButton",
-        title="Normal Later",
-        frame=(100.0, 100.0, 120.0, 32.0),
-    )
-    win_t = _FakeNode(
-        role="AXWindow",
-        title="Later Timeout",
-        window_id=891,
-        frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[underlay_t, small_sliver, later_normal_btn],
-    )
-    prov_t = _FakeAXProvider(root_win=win_t, supports_wid=True)
-    out_t = extract_ax_tree_from_provider(
-        prov_t,
-        pid=891,
-        screen_bounds=(0, 0, 1000, 1000),
-        expected_window_id=891,
-        expected_window_title="Later Timeout",
-        timeout_ms=80,
-        is_protected_title=guard.is_protected_window,
-        clock=lambda: (
-            1.0 if any(nid == id(later_normal_btn) for nid, _ in prov_t.attr_reads) else 0.0
-        ),
-    )
-    assert any(nid == id(later_normal_btn) for nid, _ in prov_t.attr_reads)
-    assert out_t == ""
-    assert prov_t.live_handles == {}
-
-    # 3. Control A: 1px button (2 benign children) + 150 normal visible buttons hitting max_nodes=120
-    #    (visits << 720, not timed out) STILL emits 120 buttons + "... (truncated)".
-    benign_sliver = _FakeNode(
-        role="AXButton",
-        title="GhostSubmit",
-        frame=(50.0, 999.0, 95.0, 24.0),
-        children=[
-            _FakeNode(role="AXStaticText", value_text="GhostA", frame=(60.0, 960.0, 60.0, 20.0)),
-            _FakeNode(role="AXStaticText", value_text="GhostB", frame=(60.0, 940.0, 60.0, 20.0)),
-        ],
-    )
-    normal_groups = [
-        _FakeNode(
-            role="AXGroup",
-            frame=(0.0, 0.0, 1000.0, 1000.0),
-            children=[
-                _FakeNode(
-                    role="AXButton",
-                    title=f"Item {g * 38 + i}",
-                    frame=(20.0 + (i % 10) * 90.0, 20.0 + (g * 4 + i // 10) * 24.0, 80.0, 20.0),
-                )
-                for i in range(38)
-            ],
-        )
-        for g in range(4)
-    ]
-    win_ctrl_a = _FakeNode(
-        role="AXWindow",
-        title="Normal With Sliver",
-        window_id=892,
-        frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[benign_sliver, *normal_groups],
-    )
-    prov_ctrl_a = _FakeAXProvider(root_win=win_ctrl_a, supports_wid=True)
-    out_ctrl_a = extract_ax_tree_from_provider(
-        prov_ctrl_a,
-        pid=892,
-        screen_bounds=(0, 0, 1000, 1000),
-        expected_window_id=892,
-        expected_window_title="Normal With Sliver",
-        max_nodes=120,
-        max_chars=16_000,
-        is_protected_title=guard.is_protected_window,
-    )
-    assert prov_ctrl_a.live_handles == {}
-    assert out_ctrl_a.endswith("... (truncated)")
-    assert '[e1] button "Item 0"' in out_ctrl_a
-    assert '[e120] button "Item 119"' in out_ctrl_a
-    assert "GhostSubmit" not in out_ctrl_a and "GhostA" not in out_ctrl_a
-
-    # 4. Control B: Pure normal page (zero suppressed visits) hitting max_visited=720 STILL emits
-    #    visible buttons + "... (truncated)" without aborting.
-    empty_groups = [
-        _FakeNode(
-            role="AXGroup",
-            frame=(0.0, 0.0, 1000.0, 1000.0),
-            children=[
-                _FakeNode(role="AXGroup", frame=(0.0, 0.0, 1000.0, 1000.0)) for _ in range(40)
-            ],
-        )
-        for _ in range(20)
-    ]
-    visible_head = _FakeNode(
-        role="AXButton",
-        title="VisibleHead",
-        frame=(50.0, 50.0, 120.0, 32.0),
-    )
-    win_ctrl_b = _FakeNode(
-        role="AXWindow",
-        title="Pure Normal High Visits",
-        window_id=893,
-        frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[visible_head, *empty_groups],
-    )
-    prov_ctrl_b = _FakeAXProvider(root_win=win_ctrl_b, supports_wid=True)
-    out_ctrl_b = extract_ax_tree_from_provider(
-        prov_ctrl_b,
-        pid=893,
-        screen_bounds=(0, 0, 1000, 1000),
-        expected_window_id=893,
-        expected_window_title="Pure Normal High Visits",
-        is_protected_title=guard.is_protected_window,
-    )
-    assert prov_ctrl_b.live_handles == {}
-    assert '[e1] button "VisibleHead"' in out_ctrl_b
-    assert out_ctrl_b.endswith("... (truncated)")
 
 
 def test_secure_text_field_editable_input_children_and_subrole_error_fail_closed() -> None:
@@ -4133,7 +3841,7 @@ def test_ctypes_provider_textedit_textarea_desc_failure_narrow_carveout() -> Non
             assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
 
 
-def test_ctypes_provider_placeholder_status_fail_closed_and_legacy_stub_fallback() -> None:
+def test_ctypes_provider_placeholder_status_fail_closed() -> None:
     """AXPlaceholderValue IPC errors fail closed as unlabeled secure_field across all text inputs."""
     guard = SafetyGuard(SafetySettings())
     type_ids = {
@@ -4486,7 +4194,6 @@ def test_ctypes_provider_placeholder_status_fail_closed_and_legacy_stub_fallback
     res_ok = provider.placeholder_status(ta_valid_ph_probe)
     assert res_ok == AttrResult(value="Write note", ok=True, missing=False)
     assert res_ok.failed is False
-    assert provider.placeholder(ta_valid_ph_probe) == "Write note"
 
     # Zero CoreFoundation handle leaks across all placeholder_status calls.
     cached_ptrs = set(provider._attr_cache.values())
@@ -4497,39 +4204,6 @@ def test_ctypes_provider_placeholder_status_fail_closed_and_legacy_stub_fallback
             assert rc == initial_live[ptr], f"Refcount leak on seeded node {ptr}: {rc}"
         else:
             assert rc == 0, f"Leaked CoreFoundation object {ptr} ({objects[ptr]}): rc={rc}"
-
-    # Backward compatibility: custom provider stub exposing only placeholder() (no placeholder_status).
-    legacy_win = _FakeNode(
-        role="AXWindow",
-        title="LegacyStub",
-        frame=(0.0, 0.0, 1000.0, 1000.0),
-        children=[
-            _FakeNode(
-                role="AXTextField",
-                placeholder="Legacy Hint",
-                value_text="DoNotReadLegacy",
-                frame=(100.0, 100.0, 300.0, 40.0),
-            )
-        ],
-    )
-    inner_prov = _FakeAXProvider(root_win=legacy_win)
-
-    class _LegacyPlaceholderOnlyProvider:
-        def __getattr__(self, name: str) -> Any:
-            if name == "placeholder_status":
-                raise AttributeError(name)
-            return getattr(inner_prov, name)
-
-    legacy_tree = extract_ax_tree_from_provider(
-        _LegacyPlaceholderOnlyProvider(),  # type: ignore[arg-type]
-        pid=953,
-        screen_bounds=(0, 0, 1000, 1000),
-        expected_window_title="LegacyStub",
-        is_protected_title=guard.is_protected_window,
-    )
-    assert inner_prov.live_handles == {}
-    assert 'text_field "Legacy Hint" @(250,120) [100,100,400,140]' in legacy_tree
-    assert "DoNotReadLegacy" not in legacy_tree
 
 
 def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
@@ -4580,9 +4254,7 @@ def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
             pre_window_bundle_id=pre_bid,
             window_bundle_id=post_bid,
         )
-        # 1. Bound-method fallback compatibility (only is_protected_title=guard.is_protected_window).
-        assert rt.capture_ax_tree(frame, is_protected_title=guard.is_protected_window) == ""
-        # 2. Explicit is_protected_bundle_id works even with lambda is_protected_title or None.
+        # 1. Explicit is_protected_bundle_id blocks localized System Settings/Passwords on both runtimes.
         assert (
             rt.capture_ax_tree(
                 frame,
@@ -4592,7 +4264,6 @@ def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
             == ""
         )
         assert rt.capture_ax_tree(frame, is_protected_bundle_id=guard.is_protected_bundle_id) == ""
-        # 3. VirtualDesktopRuntime also honors explicit is_protected_bundle_id.
         vrt = VirtualDesktopRuntime()
         assert (
             vrt.capture_ax_tree(
@@ -4602,9 +4273,10 @@ def test_local_desktop_capture_ax_tree_blocks_protected_bundle_id_directly(
             )
             == ""
         )
+        assert vrt.capture_ax_tree(frame, is_protected_bundle_id=guard.is_protected_bundle_id) == ""
     assert extract_calls == []
 
-    # Explicit is_protected_bundle_id takes priority over getattr(is_protected_title.__self__, ...).
+    # Custom explicit is_protected_bundle_id predicate works independently of is_protected_title.
     custom_vault_frame = FrameRecord(
         frame_seq=2,
         captured_ms=1001,
@@ -5350,3 +5022,368 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
             srv.should_exit = True
             await task
             await planner.close()
+
+
+def test_openai_compat_sanitizes_ax_control_markers_surrogates_and_http_nonfinite_422() -> None:
+    from mysky.protocol import DEFAULT_AX_TREE_HEADER, sanitize_ax_tree_for_prompt
+
+    rt = VirtualDesktopRuntime()
+    base_frame = rt.capture_frame(1)
+    planner = OpenAICompatPlanner(
+        ModelSettings(provider="openai_compat", base_url="http://127.0.0.1:8000/v1", model="vlm")
+    )
+    ctx_base = TurnContext(
+        session_id="s-oa-1",
+        revision=1,
+        step=1,
+        goal="Click CONFIRM",
+        frame=base_frame,
+        platform_os="darwin",
+    )
+
+    # 1. All 9 reserved ChatML/duplex markers neutralized identically on OpenAICompatPlanner.
+    poisoned = (
+        '[e1] button "Run <|im_start|> <|im_end|> <|endoftext|> '
+        "<|vision_start|> <|vision_end|> <|image_pad|> <|video_pad|> "
+        '<|silent|> <|respond|>" @(500,500)'
+    )
+    body_poison = planner.build_request_body(
+        replace(ctx_base, frame=replace(base_frame, ax_tree=poisoned))
+    )
+    user_poison = body_poison["messages"][1]["content"][0]["text"]
+    assert f"{DEFAULT_AX_TREE_HEADER}\n{sanitize_ax_tree_for_prompt(poisoned)}" in user_poison
+    for raw_tok in (
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<|silent|>",
+        "<|respond|>",
+    ):
+        assert raw_tok not in user_poison
+    assert "[im_start]" in user_poison and "[silent]" in user_poison
+
+    # 2. Lone UTF-16 surrogate in OpenAICompatPlanner degrades to byte-identical pure-vision baseline.
+    body_base = planner.build_request_body(ctx_base)
+    body_surr = planner.build_request_body(
+        replace(ctx_base, frame=replace(base_frame, ax_tree="bad\ud800surrogate"))
+    )
+    assert json.dumps(body_surr, sort_keys=True) == json.dumps(body_base, sort_keys=True)
+    assert body_surr["messages"][0]["content"] == SYSTEM_PROMPT
+
+    # 3. HTTP /v1/plan with non-finite float (1e309 -> inf) returns clean 422 (never 500).
+    app = create_gateway_app(AppSettings(ax_tree=AxTreeSettings(enabled=True)))
+    client = TestClient(app)
+    b64 = base64.b64encode(base_frame.jpeg_bytes).decode("ascii")
+    resp_inf = client.post(
+        "/v1/plan",
+        content=f'{{"goal":"Click CONFIRM","image_b64":"{b64}","ax_tree":1e309}}'.encode("ascii"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_inf.status_code == 422
+    assert isinstance(resp_inf.json().get("detail"), list)
+
+
+@pytest.mark.asyncio
+async def test_realtime_duplex_persistent_ax_digest_dedup_and_4_turn_rebase() -> None:
+    import websockets
+
+    from mysky.config import DuplexSettings
+    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.duplex.realtime_adapter import _MAX_PERSISTENT_AX_TURNS
+    from mysky.skydive_dsl import SKYDIVE_AX_TREE_HEADER
+
+    assert _MAX_PERSISTENT_AX_TURNS == 4
+
+    conn_updates: list[list[dict[str, Any]]] = []
+
+    async def _fake_aura_rebase(ws: Any) -> None:
+        updates: list[dict[str, Any]] = []
+        conn_updates.append(updates)
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                sess = msg.get("session", {})
+                updates.append(sess)
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "session.updated",
+                            "session": {
+                                "modalities": sess.get("modalities", ["text"]),
+                                "extra_body": sess.get("extra_body", {}),
+                            },
+                        }
+                    )
+                )
+            elif mtype == "input_audio_buffer.commit":
+                await ws.send(
+                    json.dumps({"type": "response.text.delta", "delta": "move 500,500\nclick"})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    async with websockets.serve(_fake_aura_rebase, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
+                model="AURA_2",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                persistent_session=True,
+                max_session_turns=20,
+                force_respond=True,
+            )
+        )
+        rt = VirtualDesktopRuntime()
+        base = rt.capture_frame(1)
+        ax1 = '[e1] button "Step1" @(500,500) [460,480,540,520]'
+        ax2 = '[e1] button "Step2" @(500,500) [460,480,540,520]'
+        ax3 = '[e1] button "Step3" @(500,500) [460,480,540,520]'
+        ax4 = '[e1] button "Step4" @(500,500) [460,480,540,520]'
+        ax5 = '[e1] button "Step5" @(500,500) [460,480,540,520]'
+
+        try:
+            # A) Digest dedup: unchanged (window_title, ax) omitted; window-title change,
+            #    empty-AX reset, and passive window-change all force fresh resend cleanly.
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=1,
+                    goal="Run",
+                    frame=replace(base, frame_seq=1, digest="d1", window_title="WinA", ax_tree=ax1),
+                )
+            )
+            # Turn 2: exact same (WinA, ax1) -> omitted on WS#1 (ax_tree_turns stays 1).
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=2,
+                    goal="Run",
+                    frame=replace(base, frame_seq=2, digest="d2", window_title="WinA", ax_tree=ax1),
+                )
+            )
+            # Turn 3: same ax1 but window_title changed to WinB -> resent (ax_tree_turns = 2).
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=3,
+                    goal="Run",
+                    frame=replace(base, frame_seq=3, digest="d3", window_title="WinB", ax_tree=ax1),
+                )
+            )
+            # Turn 4: empty AX clears cached digest -> ax_tree_turns stays 2.
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=4,
+                    goal="Run",
+                    frame=replace(base, frame_seq=4, digest="d4", window_title="WinB", ax_tree=""),
+                )
+            )
+            # Turn 5: returning to (WinB, ax1) resends ax1 -> ax_tree_turns = 3.
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=5,
+                    goal="Run",
+                    frame=replace(base, frame_seq=5, digest="d5", window_title="WinB", ax_tree=ax1),
+                )
+            )
+            # Turn 6: passive frame on different window WinC clears cached digest.
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=6,
+                    goal="Run",
+                    frame=replace(base, frame_seq=6, digest="d6", window_title="WinC", ax_tree=ax1),
+                    passive_frame=True,
+                )
+            )
+            # Turn 7: active on (WinB, ax1) resends ax1 -> ax_tree_turns = 4.
+            await planner.plan(
+                TurnContext(
+                    session_id="s-dedup",
+                    revision=1,
+                    step=7,
+                    goal="Run",
+                    frame=replace(base, frame_seq=7, digest="d7", window_title="WinB", ax_tree=ax1),
+                )
+            )
+            assert len(conn_updates) == 1
+            dedup_texts = [u["extra_body"]["aura_user_text"] for u in conn_updates[0]]
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in dedup_texts[0]
+            assert SKYDIVE_AX_TREE_HEADER not in dedup_texts[1]
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in dedup_texts[2]
+            assert SKYDIVE_AX_TREE_HEADER not in dedup_texts[3]
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in dedup_texts[4]
+            assert dedup_texts[5] == ""
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in dedup_texts[6]
+
+            # B) Automatic rebase after 4 AX-bearing turns (5th distinct AX opens WS#2 with full context).
+            conn_updates.clear()
+            for idx, ax_cur in enumerate((ax1, ax2, ax3, ax4, ax5), start=1):
+                await planner.plan(
+                    TurnContext(
+                        session_id="s-rebase",
+                        revision=1,
+                        step=idx,
+                        goal="Multi-step form",
+                        frame=replace(
+                            base,
+                            frame_seq=idx,
+                            digest=f"r{idx}",
+                            window_title="Form",
+                            ax_tree=ax_cur,
+                        ),
+                        history=({"kind": "click", "x": 500, "y": 500, "ok": True},),
+                    )
+                )
+            assert len(conn_updates) == 2
+            assert len(conn_updates[0]) == 4
+            assert len(conn_updates[1]) == 1
+            rebased_update = conn_updates[1][0]
+            assert "aura_system_prompt" in rebased_update["extra_body"]
+            assert (
+                f"{SKYDIVE_AX_TREE_HEADER}\n{ax5}" in rebased_update["extra_body"]["aura_user_text"]
+            )
+            assert "Recent commands:" in rebased_update["extra_body"]["aura_user_text"]
+
+            # C) Pure-vision session (ax_tree="") stays on 1 persistent WS for >4 turns (max_session_turns=20).
+            conn_updates.clear()
+            for idx in range(1, 7):
+                await planner.plan(
+                    TurnContext(
+                        session_id="s-pure-vision",
+                        revision=1,
+                        step=idx,
+                        goal="Pure vision loop",
+                        frame=replace(base, frame_seq=idx, digest=f"pv{idx}", ax_tree=""),
+                    )
+                )
+            assert len(conn_updates) == 1
+            assert len(conn_updates[0]) == 6
+            assert all(
+                SKYDIVE_AX_TREE_HEADER not in u["extra_body"]["aura_user_text"]
+                for u in conn_updates[0]
+            )
+        finally:
+            await planner.close()
+
+    # D) Cancelled AX turn that drains cleanly clears cached digest (next identical AX resends)
+    #    and still increments ax_tree_turns toward the 4-turn rebase cap.
+    cancel_conns: list[list[str]] = []
+    block_first = asyncio.Event()
+
+    async def _fake_aura_cancel(ws: Any) -> None:
+        texts: list[str] = []
+        cancel_conns.append(texts)
+        turn = 0
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                sess = msg.get("session", {})
+                texts.append(str(sess.get("extra_body", {}).get("aura_user_text", "")))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "session.updated",
+                            "session": {
+                                "modalities": sess.get("modalities", ["text"]),
+                                "extra_body": sess.get("extra_body", {}),
+                            },
+                        }
+                    )
+                )
+            elif mtype == "input_audio_buffer.commit":
+                turn += 1
+                if len(cancel_conns) == 1 and turn == 1:
+                    block_first.set()
+                    continue
+                await ws.send(
+                    json.dumps({"type": "response.text.delta", "delta": "move 500,500\nclick"})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+            elif mtype == "response.cancel":
+                await ws.send(json.dumps({"type": "response.cancelled"}))
+
+    async with websockets.serve(_fake_aura_cancel, "127.0.0.1", 0) as cancel_srv:
+        cport = cancel_srv.sockets[0].getsockname()[1]
+        cplanner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{cport}/v1/realtime?duplex=1",
+                model="AURA_2",
+                profile="aura_silent",
+                mode="single",
+                action_format="skydive_17",
+                persistent_session=True,
+                force_respond=True,
+            )
+        )
+        try:
+            task1 = asyncio.create_task(
+                cplanner.plan(
+                    TurnContext(
+                        session_id="s-cancel",
+                        revision=1,
+                        step=1,
+                        goal="Cancel test",
+                        frame=replace(
+                            base, frame_seq=1, digest="c1", window_title="W", ax_tree=ax1
+                        ),
+                    )
+                )
+            )
+            await asyncio.wait_for(block_first.wait(), timeout=2.0)
+            task1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task1
+
+            # Turn 2 with IDENTICAL (W, ax1) MUST resend ax1 (cancelled turn did not cache digest),
+            # and ax_tree_turns is now 2 (1 cancelled + 1 completed).
+            await cplanner.plan(
+                TurnContext(
+                    session_id="s-cancel",
+                    revision=1,
+                    step=2,
+                    goal="Cancel test",
+                    frame=replace(base, frame_seq=2, digest="c2", window_title="W", ax_tree=ax1),
+                )
+            )
+            # Turns 3 & 4 send ax2 & ax3 -> ax_tree_turns hits 4; Turn 5 MUST rebase to WS#2!
+            for idx, ax_cur in ((3, ax2), (4, ax3), (5, ax4)):
+                await cplanner.plan(
+                    TurnContext(
+                        session_id="s-cancel",
+                        revision=1,
+                        step=idx,
+                        goal="Cancel test",
+                        frame=replace(
+                            base, frame_seq=idx, digest=f"c{idx}", window_title="W", ax_tree=ax_cur
+                        ),
+                    )
+                )
+            assert len(cancel_conns) == 2
+            assert len(cancel_conns[0]) == 4
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in cancel_conns[0][0]
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax1}" in cancel_conns[0][1]
+            assert len(cancel_conns[1]) == 1
+            assert f"{SKYDIVE_AX_TREE_HEADER}\n{ax4}" in cancel_conns[1][0]
+        finally:
+            await cplanner.close()

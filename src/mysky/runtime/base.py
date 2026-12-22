@@ -253,25 +253,31 @@ class DesktopRuntime(ABC):
         raise NotImplementedError
 
     @staticmethod
-    def _is_frame_bundle_protected(
+    def _is_frame_protected(
         frame: FrameRecord,
         *,
         is_protected_title: Callable[[str], bool] | None = None,
         is_protected_bundle_id: Callable[[str], bool] | None = None,
+        extra_titles: tuple[str, ...] = (),
     ) -> bool:
-        bundle_checker: Callable[[str], bool] | None = is_protected_bundle_id
-        if bundle_checker is None and is_protected_title is not None:
-            inferred = getattr(
-                getattr(is_protected_title, "__self__", None), "is_protected_bundle_id", None
-            )
-            if callable(inferred):
-                bundle_checker = inferred
-        if bundle_checker is None:
-            return False
-        return any(
-            bool(bid and bundle_checker(bid))
+        if is_protected_bundle_id is not None and any(
+            bool(bid and is_protected_bundle_id(bid))
             for bid in (frame.pre_window_bundle_id, frame.window_bundle_id)
-        )
+        ):
+            return True
+        if is_protected_title is not None:
+            for cand in (
+                frame.pre_window_app,
+                frame.pre_window_owner,
+                frame.pre_window_title,
+                frame.window_app,
+                frame.window_owner,
+                frame.window_title,
+                *extra_titles,
+            ):
+                if cand and is_protected_title(cand):
+                    return True
+        return False
 
     def capture_ax_tree(
         self,

@@ -50,7 +50,7 @@ from .protocol import (
     clamp_scroll,
     normalize_key_name,
     parse_canonical_hotkey,
-    truncate_ax_tree,
+    sanitize_ax_tree_for_prompt,
 )
 from .safety import RISKY_HOTKEY_COMBOS, RISKY_TEXT_TOKENS
 
@@ -1423,28 +1423,7 @@ SKYDIVE_AX_TREE_HEADER = (
     "prefer matching centers for `move X,Y` and cross-check the screenshot):"
 )
 
-_DUPLEX_AX_CONTROL_MARKERS: tuple[tuple[str, str], ...] = (
-    ("<|im_start|>", "[im_start]"),
-    ("<|im_end|>", "[im_end]"),
-    ("<|endoftext|>", "[endoftext]"),
-    ("<|vision_start|>", "[vision_start]"),
-    ("<|vision_end|>", "[vision_end]"),
-    ("<|image_pad|>", "[image_pad]"),
-    ("<|video_pad|>", "[video_pad]"),
-    ("<|silent|>", "[silent]"),
-    ("<|respond|>", "[respond]"),
-)
-
-
-def sanitize_duplex_ax_tree(raw: str) -> str:
-    """Bound an AX tree for duplex prompts and neutralize reserved ChatML/duplex control markers."""
-    cleaned = truncate_ax_tree(raw)
-    if not cleaned:
-        return ""
-    for marker, replacement in _DUPLEX_AX_CONTROL_MARKERS:
-        if marker in cleaned:
-            cleaned = cleaned.replace(marker, replacement)
-    return cleaned
+sanitize_duplex_ax_tree = sanitize_ax_tree_for_prompt
 
 
 def build_skydive_user_prompt(
@@ -1474,7 +1453,7 @@ def build_skydive_user_prompt(
         lines.append(f"[Live user steering]: {steering}")
     if extra_instructions:
         lines.append(f"Constraints: {extra_instructions}")
-    cleaned_ax = sanitize_duplex_ax_tree(ax_tree) if not is_passive_only else ""
+    cleaned_ax = sanitize_ax_tree_for_prompt(ax_tree) if not is_passive_only else ""
     if cleaned_ax:
         lines.append(f"{SKYDIVE_AX_TREE_HEADER}\n{cleaned_ax}")
     if history:

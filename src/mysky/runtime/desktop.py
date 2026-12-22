@@ -975,23 +975,12 @@ class LocalDesktopRuntime(DesktopRuntime):
         """Extract a bounded macOS AX tree aligned to the active monitor's `CGDisplayBounds`."""
         if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
             return ""
-        if self._is_frame_bundle_protected(
+        if self._is_frame_protected(
             frame,
             is_protected_title=is_protected_title,
             is_protected_bundle_id=is_protected_bundle_id,
         ):
             return ""
-        if is_protected_title is not None:
-            for cand in (
-                frame.pre_window_app,
-                frame.pre_window_owner,
-                frame.pre_window_title,
-                frame.window_app,
-                frame.window_owner,
-                frame.window_title,
-            ):
-                if cand and is_protected_title(cand):
-                    return ""
         ident = parse_macos_window_identity(frame.window_id)
         if ident is None or not macos_ax_is_trusted():
             return ""
