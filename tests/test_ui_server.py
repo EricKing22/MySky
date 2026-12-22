@@ -2325,3 +2325,23 @@ async def test_run_worker_locks_outcome_when_cancelled_during_outcome_broadcast(
     assert trace_ends[0]["completed"] is True
     assert trace_ends[0]["reason"] == "completed"
     await hub.close()
+
+
+def test_overlay_static_page_route_served(tmp_path: pathlib.Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "overlay.html").write_text(
+        "<!doctype html><html><body><div id='root'>overlay</div></body></html>",
+        encoding="utf-8",
+    )
+    app = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state",
+        dist_dir=dist_dir,
+    )
+    with TestClient(app) as client:
+        resp = client.get("/overlay.html")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers.get("content-type", "")
+        assert "overlay" in resp.text

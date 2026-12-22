@@ -10,13 +10,14 @@ import {
   TraceGlyph,
   VoiceGlyph,
 } from "./Glyphs";
-import type { HudMood, HudVisualTone } from "./hudHelpers";
+import type { HudMood, HudVisualTone, VoiceActivityPhase } from "./hudHelpers";
 
 export interface HudPillProps {
   isOpen: boolean;
   isCollapsedActive: boolean;
   mood: HudMood;
   visualTone: HudVisualTone;
+  voicePhase?: VoiceActivityPhase;
   engineState: EngineState;
   statusActive: boolean;
   hasPendingStart: boolean;
@@ -49,6 +50,7 @@ export function HudPill(props: HudPillProps) {
     isCollapsedActive,
     mood,
     visualTone,
+    voicePhase = "off",
     engineState,
     statusActive,
     hasPendingStart,
@@ -93,6 +95,7 @@ export function HudPill(props: HudPillProps) {
     <div
       className={`ms-pill ${pillModeClass} ${mood}`}
       data-tone={visualTone}
+      data-voice-phase={voicePhase}
       onPointerDown={(e) => {
         toggleDotDownRef.current = Boolean(
           isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
@@ -163,7 +166,7 @@ export function HudPill(props: HudPillProps) {
               className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
               onClick={onToggleVoice}
               disabled={micDisabled}
-              title={voiceActive ? "关闭麦克风" : "语音输入"}
+              title={voiceActive ? "关闭麦克风 (⇧⌘M)" : "语音输入 (⇧⌘M)"}
             >
               <VoiceGlyph size={14} />
             </button>
@@ -241,7 +244,7 @@ export function HudPill(props: HudPillProps) {
                   className="ms-mic-trigger"
                   onClick={onToggleVoice}
                   disabled={micDisabled}
-                  title="语音输入"
+                  title="语音输入 (⇧⌘M)"
                 >
                   <VoiceGlyph size={14} />
                 </button>
@@ -255,7 +258,7 @@ export function HudPill(props: HudPillProps) {
                 className="ms-mic-trigger"
                 onClick={onToggleVoice}
                 disabled={micDisabled}
-                title="语音输入"
+                title="语音输入 (⇧⌘M)"
               >
                 <VoiceGlyph size={14} />
               </button>

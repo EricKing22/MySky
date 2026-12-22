@@ -42,6 +42,7 @@ const shell = {
   hud: null,
   settings: null,
   trace: null,
+  overlay: null,
   daemonChild: null,
   daemonOrigin: "",
   daemonWs: "",
@@ -49,6 +50,10 @@ const shell = {
   runtimeKind: "desktop",
   pinned: true,
   tracePinned: true,
+  overlayEnabled: true,
+  overlayReady: false,
+  overlayVisible: false,
+  overlayPendingEvents: [],
   expanded: false,
   hudFixedCanvas: false,
   hudIgnoreMouse: false,
@@ -673,6 +678,187 @@ function openTraceWindow() {
   win.loadURL(`${shell.daemonOrigin}/trace.html`);
 }
 
+function overlayDisplayRect() {
+  const disp = typeof screen.getPrimaryDisplay === "function" ? screen.getPrimaryDisplay() : null;
+  const rect = (disp && (disp.bounds || disp.workArea)) || {
+    x: 0,
+    y: 0,
+    width: 1280,
+    height: 720,
+  };
+  return {
+    x: Math.round(rect.x || 0),
+    y: Math.round(rect.y || 0),
+    width: Math.max(320, Math.round(rect.width || 1280)),
+    height: Math.max(240, Math.round(rect.height || 720)),
+  };
+}
+
+function syncOverlayBounds() {
+  if (!shell.overlay || shell.overlay.isDestroyed()) return;
+  if (typeof shell.overlay.setBounds === "function") {
+    shell.overlay.setBounds(overlayDisplayRect(), false);
+  }
+}
+
+function ensureOverlayWindow() {
+  if (!shell.overlayEnabled || shell.shuttingDown || !shell.daemonOrigin) {
+    return null;
+  }
+  if (shell.overlay && !shell.overlay.isDestroyed()) {
+    return shell.overlay;
+  }
+
+  const rect = overlayDisplayRect();
+  const win = new BrowserWindow({
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_ENTRY,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  if (typeof win.setIgnoreMouseEvents === "function") {
+    win.setIgnoreMouseEvents(true);
+  }
+  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+  if (typeof win.setContentProtection === "function") {
+    // Exclude AI pointer & subtitle overlay from OS screen capture so model frames stay clean.
+    win.setContentProtection(true);
+  }
+  if (typeof win.setAlwaysOnTop === "function") {
+    win.setAlwaysOnTop(true, "screen-saver");
+  }
+  lockWindowNavigation(win);
+
+  shell.overlay = win;
+  shell.overlayReady = false;
+  shell.overlayVisible = false;
+
+  win.once("ready-to-show", () => {
+    if (shell.overlay !== win || win.isDestroyed() || !shell.overlayEnabled) return;
+    if (typeof win.showInactive === "function") {
+      win.showInactive();
+    } else if (typeof win.show === "function") {
+      win.show();
+    }
+    shell.overlayVisible = true;
+  });
+
+  if (win.webContents && typeof win.webContents.once === "function") {
+    win.webContents.once("did-finish-load", () => {
+      if (shell.overlay !== win || win.isDestroyed()) return;
+      shell.overlayReady = true;
+      if (shell.overlayEnabled && shell.overlayPendingEvents.length > 0) {
+        const queued = shell.overlayPendingEvents.splice(0, shell.overlayPendingEvents.length);
+        for (const item of queued) {
+          win.webContents.send("overlay:event", item);
+        }
+      }
+    });
+  } else {
+    shell.overlayReady = true;
+  }
+
+  win.on("closed", () => {
+    if (shell.overlay === win) {
+      shell.overlay = null;
+      shell.overlayReady = false;
+      shell.overlayVisible = false;
+      shell.overlayPendingEvents = [];
+    }
+  });
+
+  win.loadURL(`${shell.daemonOrigin}/overlay.html`);
+  return win;
+}
+
+function forwardOverlayEvent(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
+    return;
+  }
+  const passiveClear =
+    payload.type === "overlay.reset" ||
+    payload.type === "caption.clear" ||
+    payload.type === "pointer.hide";
+  if (!shell.overlayEnabled) return;
+  if (passiveClear && (!shell.overlay || shell.overlay.isDestroyed())) {
+    return;
+  }
+  const win = ensureOverlayWindow();
+  if (!win || win.isDestroyed()) return;
+  if (!shell.overlayReady) {
+    if (payload.type === "overlay.reset") {
+      shell.overlayPendingEvents = [payload];
+    } else {
+      shell.overlayPendingEvents.push(payload);
+      if (shell.overlayPendingEvents.length > 16) {
+        shell.overlayPendingEvents.splice(0, shell.overlayPendingEvents.length - 16);
+      }
+    }
+    return;
+  }
+  if (!shell.overlayVisible && !passiveClear && typeof win.showInactive === "function") {
+    syncOverlayBounds();
+    win.showInactive();
+    shell.overlayVisible = true;
+  }
+  win.webContents.send("overlay:event", payload);
+}
+
+function applyOverlayEnabled(nextEnabled) {
+  shell.overlayEnabled = Boolean(nextEnabled);
+  if (!shell.overlay || shell.overlay.isDestroyed()) {
+    shell.overlayPendingEvents = [];
+    return;
+  }
+  if (!shell.overlayEnabled) {
+    shell.overlayPendingEvents = [];
+    if (shell.overlayReady && shell.overlay.webContents) {
+      shell.overlay.webContents.send("overlay:event", { type: "overlay.reset" });
+    }
+    if (typeof shell.overlay.hide === "function") {
+      shell.overlay.hide();
+    }
+    shell.overlayVisible = false;
+    return;
+  }
+  syncOverlayBounds();
+  if (typeof shell.overlay.showInactive === "function") {
+    shell.overlay.showInactive();
+    shell.overlayVisible = true;
+  }
+}
+
+function registerOverlayDisplaySync() {
+  if (!screen || typeof screen.on !== "function") return;
+  const resync = () => syncOverlayBounds();
+  screen.on("display-metrics-changed", resync);
+  screen.on("display-added", resync);
+  screen.on("display-removed", resync);
+}
+
 function configurePermissions() {
   if (!session || !session.defaultSession) return;
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
@@ -699,6 +885,15 @@ function registerEmergencyShortcut() {
     }
   } catch (_err) {
     // Non-fatal in headless environments without a display manager
+  }
+  try {
+    globalShortcut.register("CommandOrControl+Shift+M", () => {
+      if (shell.hud && !shell.hud.isDestroyed()) {
+        shell.hud.webContents.send("hud:toggle-voice");
+      }
+    });
+  } catch (_err) {
+    // Non-fatal if another desktop app already owns this shortcut
   }
 }
 
@@ -774,6 +969,15 @@ function releaseHudFocus(opts) {
           typeof shell.trace.showInactive === "function"
         ) {
           shell.trace.showInactive();
+        }
+        if (
+          shell.overlayEnabled &&
+          shell.overlayVisible &&
+          shell.overlay &&
+          !shell.overlay.isDestroyed() &&
+          typeof shell.overlay.showInactive === "function"
+        ) {
+          shell.overlay.showInactive();
         }
       } else if (willFocusSettings) {
         shell.settings.focus();
@@ -870,6 +1074,11 @@ function registerIpcEndpoints() {
     applyHudIgnoreMouse(Boolean(ignore));
   });
 
+  ipcMain.on("hud:overlay-event", (event, payload) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    forwardOverlayEvent(payload);
+  });
+
   ipcMain.on("hud:move-by", (event, delta) => {
     if (!isAuthorizedIpc(event, shell.hud) || !delta || typeof delta !== "object") return;
     const dx = Number(delta.dx) || 0;
@@ -939,6 +1148,10 @@ function registerIpcEndpoints() {
       {
         label: shell.pinned ? "✓ 置顶悬浮" : "置顶悬浮",
         click: () => applyPinState(!shell.pinned),
+      },
+      {
+        label: shell.overlayEnabled ? "✓ 屏幕跟随动效与字幕" : "屏幕跟随动效与字幕",
+        click: () => applyOverlayEnabled(!shell.overlayEnabled),
       },
       {
         label: recordingNow ? "停止录制本次会话" : "开始录制本次会话",
@@ -1045,6 +1258,14 @@ app.on("before-quit", () => {
       // Ignore during shutdown
     }
   }
+  if (shell.overlay && !shell.overlay.isDestroyed()) {
+    if (typeof shell.overlay.destroy === "function") {
+      shell.overlay.destroy();
+    } else if (typeof shell.overlay.close === "function") {
+      shell.overlay.close();
+    }
+    shell.overlay = null;
+  }
   stopDaemonChild();
 });
 
@@ -1059,6 +1280,7 @@ app.whenReady()
     await bootstrapDaemon();
     configurePermissions();
     registerIpcEndpoints();
+    registerOverlayDisplaySync();
     createHudWindow();
     registerEmergencyShortcut();
     console.log(`[MySky] Shell ready (${shell.runtimeKind}): ${shell.daemonOrigin}/hud.html`);
@@ -1066,6 +1288,14 @@ app.whenReady()
   .catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[MySky] Startup failed: ${message}`);
+    if (shell.overlay && !shell.overlay.isDestroyed()) {
+      if (typeof shell.overlay.destroy === "function") {
+        shell.overlay.destroy();
+      } else if (typeof shell.overlay.close === "function") {
+        shell.overlay.close();
+      }
+      shell.overlay = null;
+    }
     stopDaemonChild();
     if (dialog && typeof dialog.showErrorBox === "function") {
       dialog.showErrorBox("MySky 启动失败", message);

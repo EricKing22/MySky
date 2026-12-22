@@ -13,12 +13,16 @@ import type { HudStatus, NoticeItem, UiSettings } from "../shared/types";
 import {
   decideSpeechStartAction,
   decideVoiceFinalRoute,
+  deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
   mergeUtteranceChunk,
+  quantizeAudioLevel,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
   UTTERANCE_CHUNK_TTL_MS,
+  VOICE_SPEECH_HOLD_MS,
+  VOICE_SPEECH_RMS_THRESHOLD,
   type BargeInHoldReason,
   type PendingUtterance,
 } from "./hudHelpers";
@@ -79,6 +83,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const [livePartial, setLivePartial] = useState("");
   const [lastRecognized, setLastRecognized] = useState("");
   const [bargeInActive, setBargeInActive] = useState(false);
+  const [userSpeaking, setUserSpeaking] = useState(false);
 
   const micOnRef = useRef(micOn);
   const micStartingRef = useRef(micStarting);
@@ -100,6 +105,26 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const poisonedUnidentifiedRef = useRef(false);
   const droppedAudioInFlightRef = useRef(false);
   const recognizedTimerRef = useRef<number | null>(null);
+  const speechHoldTimerRef = useRef<number | null>(null);
+
+  const clearUserSpeaking = useCallback(() => {
+    if (speechHoldTimerRef.current !== null) {
+      window.clearTimeout(speechHoldTimerRef.current);
+      speechHoldTimerRef.current = null;
+    }
+    setUserSpeaking(false);
+  }, []);
+
+  const pulseUserSpeaking = useCallback((holdMs: number = VOICE_SPEECH_HOLD_MS) => {
+    setUserSpeaking(true);
+    if (speechHoldTimerRef.current !== null) {
+      window.clearTimeout(speechHoldTimerRef.current);
+    }
+    speechHoldTimerRef.current = window.setTimeout(() => {
+      speechHoldTimerRef.current = null;
+      setUserSpeaking(false);
+    }, holdMs);
+  }, []);
 
   const clearRecognized = useCallback(() => {
     if (recognizedTimerRef.current !== null) {
@@ -231,19 +256,21 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       setMicOn(false);
       setMicStarting(false);
       setAudioLevel(0);
+      clearUserSpeaking();
       setVoiceHint("");
       if (!graceful) {
         setLivePartial("");
         clearRecognized();
       }
     },
-    [clearRecognized, resetCaptureSessionState, resumeBargeInIfNeeded],
+    [clearRecognized, clearUserSpeaking, resetCaptureSessionState, resumeBargeInIfNeeded],
   );
 
   const resetForStop = useCallback(
     (stopOpts?: { keepMic?: boolean }) => {
       clearPendingUtterance();
       clearBargeInState();
+      clearUserSpeaking();
       if (stopOpts?.keepMic) {
         setLivePartial("");
         clearRecognized();
@@ -253,7 +280,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         teardownAudio({ graceful: false, stoppingTask: true });
       }
     },
-    [clearBargeInState, clearPendingUtterance, clearRecognized, teardownAudio],
+    [clearBargeInState, clearPendingUtterance, clearRecognized, clearUserSpeaking, teardownAudio],
   );
 
   const hasLiveCapture = useCallback(
@@ -263,9 +290,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
 
   const cleanupVoice = useCallback(() => {
     clearRecognized();
+    clearUserSpeaking();
     clearPendingUtterance();
     teardownAudio({ graceful: false });
-  }, [clearPendingUtterance, clearRecognized, teardownAudio]);
+  }, [clearPendingUtterance, clearRecognized, clearUserSpeaking, teardownAudio]);
 
   // Synchronize local barge-in state when the backend task stops, switches run_id,
   // or transitions `barge_in` from true -> false (e.g. backend auto-resume).
@@ -754,8 +782,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             }
           },
           onLevel: (lvl) => {
-            const q = Math.round(lvl * 20) / 20;
+            const q = quantizeAudioLevel(lvl);
             setAudioLevel((prev) => (prev === q ? prev : q));
+            if (q >= VOICE_SPEECH_RMS_THRESHOLD) {
+              pulseUserSpeaking();
+            }
           },
           onError: (msg) => {
             if (signal.aborted) return;
@@ -788,6 +819,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       onSpeechStart: (_isBargeIn, utteranceId) => {
         if (signal.aborted) return;
         activeSpeechUtteranceIdRef.current = utteranceId ?? null;
+        pulseUserSpeaking(900);
         stopSpeech();
         const speechAction = decideSpeechStartAction({
           statusActive: Boolean(statusRef.current?.active),
@@ -847,6 +879,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (utteranceId) {
           activeSpeechUtteranceIdRef.current = utteranceId;
         }
+        pulseUserSpeaking(1100);
         clearToast();
         clearRecognized();
         setLivePartial(`${text}…`);
@@ -858,6 +891,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         if (!payload.chunkTruncated) {
           setLivePartial("");
+          clearUserSpeaking();
         }
         handleFinalVoiceText(payload);
         if (!payload.chunkTruncated && micOnRef.current && !bargeInActiveRef.current) {
@@ -910,10 +944,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     clearPendingUtterance,
     clearRecognized,
     clearToast,
+    clearUserSpeaking,
     clientRef,
     expandHud,
     handleFinalVoiceText,
     markUtteranceSettled,
+    pulseUserSpeaking,
     resetCaptureSessionState,
     resumeBargeInIfNeeded,
     setDispatchError,
@@ -927,12 +963,22 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     ttsSpeakingRef,
   ]);
 
+  const voicePhase = deriveVoiceActivityPhase({
+    micOn,
+    micStarting,
+    isBargeIn: Boolean(statusActive && (statusBargeIn || bargeInActive)),
+    userSpeaking,
+    hasLivePartial: Boolean(livePartial),
+  });
+
   return {
     micOn,
     micStarting,
     micOnRef,
     micStartingRef,
     bargeInActive,
+    userSpeaking,
+    voicePhase,
     audioLevel,
     voiceHint,
     livePartial,

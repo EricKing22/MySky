@@ -152,12 +152,71 @@ export interface HudMenuState {
   active: boolean;
 }
 
+export type OverlayActionKind =
+  | "click"
+  | "double_click"
+  | "right_click"
+  | "move"
+  | "drag"
+  | "scroll"
+  | "annotate"
+  | "type_text"
+  | "hotkey";
+
+export type OverlayScrollDirection = "up" | "down" | "left" | "right";
+
+export type OverlayCaptionTone = "speaking" | "barge_in" | "recognized" | "ask" | "done";
+
+export interface OverlayCaptionPayload {
+  tone: OverlayCaptionTone;
+  tag: string;
+  text: string;
+  showWave: boolean;
+  audioLevel: number;
+  connecting: boolean;
+}
+
+export type OverlayEvent =
+  | {
+      type: "pointer.action";
+      action: OverlayActionKind;
+      label: string;
+      x?: number;
+      y?: number;
+      endX?: number;
+      endY?: number;
+      scrollDir?: OverlayScrollDirection;
+      step?: number;
+    }
+  | {
+      type: "pointer.result";
+      ok: boolean;
+      blocked?: boolean;
+      denied?: boolean;
+      step?: number;
+    }
+  | {
+      type: "pointer.hide";
+      delayMs?: number;
+    }
+  | {
+      type: "caption.update";
+      caption: OverlayCaptionPayload;
+    }
+  | {
+      type: "caption.clear";
+    }
+  | {
+      type: "overlay.reset";
+    };
+
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
   copyText?: (text: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   setHudIgnoreMouse?: (ignore: boolean) => void;
+  sendOverlayEvent?: (event: OverlayEvent) => void;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
@@ -173,10 +232,12 @@ export interface MySkyDesktopBridge {
   minimizeTrace: () => void;
   setTracePinned: (pinned: boolean) => Promise<boolean>;
   onToggleRecording: (cb: () => void) => () => void;
+  onToggleVoice?: (cb: () => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;
   onSyncMousePassthrough?: (
     cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void,
   ) => () => void;
+  onOverlayEvent?: (cb: (event: OverlayEvent) => void) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
 }
 
