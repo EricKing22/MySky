@@ -34,17 +34,27 @@ import {
   deriveBriefText,
   deriveHudMood,
   deriveHudVisualTone,
+  deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
   HUD_MOTION_TIMINGS,
   isPointInHudRegions,
   joinUtteranceParts,
   mergeUtteranceChunk,
+  quantizeAudioLevel,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
   smoothAudioLevel,
 } from "../src/hud/hudHelpers.ts";
+import {
+  deriveOverlayCaption,
+  extractOverlayActionFromTrace,
+  formatOverlayActionLabel,
+  inferScrollDirection,
+  normToViewportPoint,
+  overlayCaptionsEqual,
+} from "../src/overlay/overlayHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
   assert.equal(isEmergencyStopUtterance("停下"), true);
@@ -509,6 +519,7 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   assert.ok(built && Array.isArray(built[1]));
   assert.deepEqual(Array.from(built[1]), [
     "✓ 置顶悬浮",
+    "✓ 屏幕跟随动效与字幕",
     "开始录制本次会话",
     "separator",
     "模型返回日志…",
@@ -2185,6 +2196,7 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
   const readSrc = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
   const motionCss = readSrc("../src/shared/motion.css");
   const hudCss = readSrc("../src/hud/styles.css");
+  const overlayCss = readSrc("../src/overlay/styles.css");
   const traceCss = readSrc("../src/trace/styles.css");
   const settingsCss = readSrc("../src/settings/styles.css");
   const glyphsTsx = readSrc("../src/hud/Glyphs.tsx");
@@ -2204,6 +2216,7 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
   for (const [name, css] of [
     ["motion.css", motionCss],
     ["hud/styles.css", hudCss],
+    ["overlay/styles.css", overlayCss],
     ["trace/styles.css", traceCss],
     ["settings/styles.css", settingsCss],
   ]) {
@@ -2213,9 +2226,19 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
     );
   }
 
-  for (const entry of ["../src/hud/main.tsx", "../src/trace/main.tsx", "../src/settings/main.tsx"]) {
+  for (const entry of [
+    "../src/hud/main.tsx",
+    "../src/overlay/main.tsx",
+    "../src/trace/main.tsx",
+    "../src/settings/main.tsx",
+  ]) {
     assert.ok(readSrc(entry).includes('../shared/motion.css'), `${entry} must import shared/motion.css`);
   }
+
+  // Regression guard: overlay keyframes must remain compositor-only (no layout reflow properties).
+  const overlayKeyframes = overlayCss.match(/@keyframes\s+[^{]+\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(overlayKeyframes.length >= 4);
+  assert.equal(/height|margin|padding/.test(overlayKeyframes.join("\n")), false);
 
   // Regression guard: LevelBars must apply `.ms-wave-bar` so CSS styles & connecting waves take effect.
   assert.ok(glyphsTsx.includes('className="ms-wave-bar"'));
@@ -2808,4 +2831,526 @@ test("macOS HUD release with Settings visible focuses Settings on ordinary colla
     ["hud.showInactive"],
     ["hud.setIgnoreMouseEvents", true, true],
   ]);
+});
+
+test("voice activity phase, quantization, and screen overlay helpers handle coordinates, traces, and captions cleanly", () => {
+  assert.equal(quantizeAudioLevel(-0.2), 0);
+  assert.equal(quantizeAudioLevel(Number.NaN), 0);
+  assert.equal(quantizeAudioLevel(0.126), 0.13);
+  assert.equal(quantizeAudioLevel(1.4), 1);
+
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: false,
+      micStarting: false,
+      isBargeIn: false,
+      userSpeaking: false,
+      hasLivePartial: false,
+    }),
+    "off",
+  );
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: false,
+      micStarting: true,
+      isBargeIn: false,
+      userSpeaking: false,
+      hasLivePartial: false,
+    }),
+    "connecting",
+  );
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: true,
+      micStarting: false,
+      isBargeIn: false,
+      userSpeaking: false,
+      hasLivePartial: false,
+    }),
+    "listening",
+  );
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: true,
+      micStarting: false,
+      isBargeIn: false,
+      userSpeaking: true,
+      hasLivePartial: false,
+    }),
+    "speaking",
+  );
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: true,
+      micStarting: false,
+      isBargeIn: false,
+      userSpeaking: false,
+      hasLivePartial: true,
+    }),
+    "speaking",
+  );
+  assert.equal(
+    deriveVoiceActivityPhase({
+      micOn: true,
+      micStarting: false,
+      isBargeIn: true,
+      userSpeaking: true,
+      hasLivePartial: true,
+    }),
+    "barge_in",
+  );
+
+  // Coordinate projection mirrors NormCoord.to_display_xy.
+  assert.deepEqual(normToViewportPoint(0, 0, 1280, 720), { x: 0, y: 0 });
+  assert.deepEqual(normToViewportPoint(1000, 1000, 1280, 720), { x: 1279, y: 719 });
+  assert.deepEqual(normToViewportPoint(500, 500, 1280, 720), { x: 640, y: 360 });
+  assert.deepEqual(normToViewportPoint(-50, 1200, 1000, 500), { x: 0, y: 499 });
+  assert.equal(normToViewportPoint(Number.NaN, 500, 1280, 720), null);
+  assert.equal(normToViewportPoint(500, 500, 0, 720), null);
+
+  assert.equal(inferScrollDirection(0, 120), "down");
+  assert.equal(inferScrollDirection(0, -80), "up");
+  assert.equal(inferScrollDirection(50, 10), "right");
+  assert.equal(inferScrollDirection(-50, 10), "left");
+  assert.equal(inferScrollDirection(0, 0), undefined);
+  assert.equal(formatOverlayActionLabel("hotkey", { keys: ["cmd", "l"] }), "快捷键 cmd+l");
+  assert.equal(formatOverlayActionLabel("scroll", { scrollDir: "up" }), "向上滚动");
+
+  // TraceEvent -> OverlayEvent translation
+  assert.deepEqual(
+    extractOverlayActionFromTrace({
+      id: 1,
+      ts: 1,
+      run_id: 1,
+      kind: "step.proposal",
+      step: 2,
+      action: { action: "click", x: 320, y: 480 },
+    }),
+    {
+      type: "pointer.action",
+      action: "click",
+      label: "点击",
+      x: 320,
+      y: 480,
+      endX: undefined,
+      endY: undefined,
+      scrollDir: undefined,
+      step: 2,
+    },
+  );
+  assert.deepEqual(
+    extractOverlayActionFromTrace({
+      id: 2,
+      ts: 2,
+      run_id: 1,
+      kind: "step.proposal",
+      step: 3,
+      action: { action: "drag", x: 100, y: 200, end_x: 600, end_y: 700 },
+    }),
+    {
+      type: "pointer.action",
+      action: "drag",
+      label: "拖拽",
+      x: 100,
+      y: 200,
+      endX: 600,
+      endY: 700,
+      scrollDir: undefined,
+      step: 3,
+    },
+  );
+  assert.deepEqual(
+    extractOverlayActionFromTrace({
+      id: 3,
+      ts: 3,
+      run_id: 1,
+      kind: "step.proposal",
+      step: 4,
+      action: { action: "hotkey", keys: ["cmd", "k"] },
+    }),
+    {
+      type: "pointer.action",
+      action: "hotkey",
+      label: "快捷键 cmd+k",
+      step: 4,
+    },
+  );
+  assert.equal(
+    extractOverlayActionFromTrace({
+      id: 4,
+      ts: 4,
+      run_id: 1,
+      kind: "step.proposal",
+      step: 5,
+      action: { action: "wait", duration_ms: 500 },
+    }),
+    null,
+  );
+  assert.equal(
+    extractOverlayActionFromTrace({
+      id: 5,
+      ts: 5,
+      run_id: 1,
+      kind: "step.result",
+      step: 2,
+      ok: true,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    extractOverlayActionFromTrace({
+      id: 6,
+      ts: 6,
+      run_id: 1,
+      kind: "step.result",
+      step: 2,
+      ok: false,
+      blocked: true,
+    }),
+    {
+      type: "pointer.result",
+      ok: false,
+      blocked: true,
+      denied: false,
+      step: 2,
+    },
+  );
+  assert.deepEqual(
+    extractOverlayActionFromTrace({
+      id: 7,
+      ts: 7,
+      run_id: 1,
+      kind: "run.end",
+      completed: true,
+    }),
+    {
+      type: "pointer.hide",
+      delayMs: 1100,
+    },
+  );
+
+  // Caption derivation priorities & equality check
+  const idleCaption = deriveOverlayCaption({
+    voiceActive: false,
+    voicePhase: "off",
+    isBargeIn: false,
+    audioLevel: 0,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.equal(idleCaption, null);
+
+  const partialCaption = deriveOverlayCaption({
+    voiceActive: true,
+    voicePhase: "speaking",
+    isBargeIn: false,
+    audioLevel: 0.42,
+    livePartial: "打开日历",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.deepEqual(partialCaption, {
+    tone: "speaking",
+    tag: "语音输入",
+    text: "打开日历",
+    showWave: true,
+    audioLevel: 0.42,
+    connecting: false,
+  });
+  assert.equal(
+    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.428 }),
+    true,
+  );
+  assert.equal(
+    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.48 }),
+    false,
+  );
+
+  // Confirm dialog suppresses bottom subtitle platter.
+  assert.equal(
+    deriveOverlayCaption({
+      voiceActive: true,
+      voicePhase: "speaking",
+      isBargeIn: true,
+      audioLevel: 0.5,
+      livePartial: "停一下",
+      lastRecognized: "",
+      voiceHint: "",
+      notice: null,
+      noticeText: "",
+      confirmOpen: true,
+    }),
+    null,
+  );
+
+  const askCaption = deriveOverlayCaption({
+    voiceActive: false,
+    voicePhase: "off",
+    isBargeIn: false,
+    audioLevel: 0,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: { id: 1, kind: "ask", text: "请确认收件人邮箱", ok: true },
+    noticeText: "请确认收件人邮箱",
+    confirmOpen: false,
+  });
+  assert.equal(askCaption?.tone, "ask");
+  assert.equal(askCaption?.tag, "AI 提问");
+});
+
+test("Electron main shell lazily creates click-through overlay window, toggles via menu, and binds voice hotkey", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const handlers = {};
+  const shortcuts = {};
+  const screenHandlers = {};
+  const windows = [];
+  let lastMenuItems = [];
+  let primaryDisplay = {
+    bounds: { x: 0, y: 0, width: 1440, height: 900 },
+    workArea: { x: 0, y: 25, width: 1440, height: 855 },
+  };
+  let boot;
+
+  const electron = {
+    app: {
+      setPath() {},
+      focus() {},
+      hide() {},
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => primaryDisplay,
+      on(evName, fn) {
+        screenHandlers[evName] = fn;
+      },
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: {
+      register(accel, cb) {
+        shortcuts[accel] = cb;
+        return true;
+      },
+      unregisterAll() {},
+    },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        this.opts = opts;
+        this.bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        this.sent = [];
+        this.ops = [];
+        this._winEvents = {};
+        this._wcEvents = {};
+        this.webContents = {
+          mainFrame: {},
+          send: (ch, payload) => {
+            this.sent.push([ch, payload]);
+          },
+          focus() {},
+          setWindowOpenHandler() {},
+          on: (k, fn) => {
+            this._wcEvents[k] = fn;
+          },
+          once: (k, fn) => {
+            this._wcEvents[k] = fn;
+          },
+        };
+        windows.push(this);
+      }
+      isDestroyed() {
+        return false;
+      }
+      getBounds() {
+        return { ...this.bounds };
+      }
+      setBounds(next) {
+        this.bounds = { ...next };
+        this.ops.push(["setBounds", next]);
+      }
+      setIgnoreMouseEvents(ignore, opts) {
+        this.ops.push(["setIgnoreMouseEvents", ignore, Boolean(opts?.forward)]);
+      }
+      setContentProtection(v) {
+        this.ops.push(["setContentProtection", v]);
+      }
+      setAlwaysOnTop(v, level) {
+        this.ops.push(["setAlwaysOnTop", v, level]);
+      }
+      setVisibleOnAllWorkspaces() {}
+      setFocusable() {}
+      show() {
+        this.ops.push(["show"]);
+      }
+      showInactive() {
+        this.ops.push(["showInactive"]);
+      }
+      hide() {
+        this.ops.push(["hide"]);
+      }
+      focus() {}
+      blur() {}
+      loadURL(u) {
+        this.loadedUrl = u;
+        this.webContents.mainFrame.url = u;
+      }
+      once(k, fn) {
+        this._winEvents[k] = fn;
+      }
+      on(k, fn) {
+        this._winEvents[k] = fn;
+      }
+    },
+  };
+
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  // Cold boot creates only HUD; overlay stays lazy until needed.
+  assert.equal(windows.length, 1);
+  const hudWin = windows[0];
+  assert.equal(hudWin.loadedUrl, "http://127.0.0.1:8000/hud.html");
+
+  // Voice global shortcut notifies HUD renderer.
+  assert.equal(typeof shortcuts["CommandOrControl+Shift+M"], "function");
+  shortcuts["CommandOrControl+Shift+M"]();
+  assert.deepEqual(hudWin.sent, [["hud:toggle-voice", undefined]]);
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
+
+  // Unauthorized sender & passive clear events do NOT create overlay.
+  handlers["hud:overlay-event"](badEv, { type: "pointer.action", action: "click", label: "点击", x: 500, y: 500 });
+  handlers["hud:overlay-event"](ev, { type: "overlay.reset" });
+  handlers["hud:overlay-event"](ev, { type: "caption.clear" });
+  assert.equal(windows.length, 1);
+
+  // First active overlay event lazily builds the transparent click-through overlay window.
+  const clickEv = { type: "pointer.action", action: "click", label: "点击", x: 300, y: 400 };
+  handlers["hud:overlay-event"](ev, clickEv);
+  assert.equal(windows.length, 2);
+  const overlayWin = windows[1];
+  assert.equal(overlayWin.loadedUrl, "http://127.0.0.1:8000/overlay.html");
+  assert.equal(overlayWin.opts.focusable, false);
+  assert.equal(overlayWin.opts.transparent, true);
+  assert.ok(overlayWin.ops.some((op) => op[0] === "setIgnoreMouseEvents" && op[1] === true));
+  assert.ok(overlayWin.ops.some((op) => op[0] === "setContentProtection" && op[1] === true));
+
+  // Queued until did-finish-load, then flushed in order.
+  assert.equal(overlayWin.sent.length, 0);
+  overlayWin._winEvents["ready-to-show"]?.();
+  overlayWin._wcEvents["did-finish-load"]?.();
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", clickEv]]);
+
+  // Display resize re-syncs overlay bounds.
+  primaryDisplay = {
+    bounds: { x: 0, y: 0, width: 1728, height: 1117 },
+    workArea: { x: 0, y: 37, width: 1728, height: 1080 },
+  };
+  screenHandlers["display-metrics-changed"]?.();
+  assert.deepEqual(overlayWin.bounds, { x: 0, y: 0, width: 1728, height: 1117 });
+
+  // Menu toggle disables overlay (sends reset + hides) and ignores further events until re-enabled.
+  overlayWin.sent.length = 0;
+  overlayWin.ops.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效与字幕");
+  assert.ok(toggleItem, "expected overlay toggle menu item");
+  toggleItem.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", { type: "overlay.reset" }]]);
+  assert.ok(overlayWin.ops.some((op) => op[0] === "hide"));
+
+  overlayWin.sent.length = 0;
+  handlers["hud:overlay-event"](ev, clickEv);
+  assert.equal(overlayWin.sent.length, 0);
+
+  // Re-enabling via menu restores overlay and forwards new events.
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效与字幕");
+  assert.ok(enableItem);
+  enableItem.click();
+  assert.ok(overlayWin.ops.some((op) => op[0] === "showInactive"));
+  handlers["hud:overlay-event"](ev, clickEv);
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", clickEv]]);
 });

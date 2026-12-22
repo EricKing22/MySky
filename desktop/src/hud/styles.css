@@ -299,6 +299,26 @@ body,
   animation: msSoftAmbient 2.2s ease-in-out infinite;
 }
 
+.ms-pill[data-voice-phase="speaking"]::before {
+  background: linear-gradient(
+    138deg,
+    rgba(186, 230, 253, 0.96) 0%,
+    rgba(56, 189, 248, 0.44) 36%,
+    rgba(52, 211, 153, 0.24) 64%,
+    rgba(167, 243, 208, 0.82) 100%
+  );
+}
+
+.ms-pill[data-voice-phase="speaking"]::after {
+  background: radial-gradient(92% 120% at 16% 50%, rgba(56, 189, 248, 0.24) 0%, transparent 72%);
+  opacity: 1;
+  animation: msSoftAmbient 1.25s ease-in-out infinite;
+}
+
+.ms-pill[data-voice-phase="speaking"] .ms-wave-bar {
+  background: linear-gradient(180deg, #bae6fd 0%, #38bdf8 55%, #34d399 100%);
+}
+
 .ms-pill[data-tone="done"]::before {
   background: linear-gradient(
     138deg,
@@ -684,7 +704,38 @@ body,
 .ms-sheet.whisper.voice {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
+}
+
+.ms-sheet.whisper.voice[data-voice-phase="speaking"]::before {
+  background: linear-gradient(
+    138deg,
+    rgba(186, 230, 253, 0.92) 0%,
+    rgba(56, 189, 248, 0.36) 40%,
+    rgba(255, 255, 255, 0.14) 66%,
+    rgba(110, 231, 183, 0.72) 100%
+  );
+}
+
+.ms-voice-tag {
+  flex-shrink: 0;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: rgba(52, 211, 153, 0.2);
+  color: #a7f3d0;
+}
+
+.ms-sheet.whisper.voice[data-voice-phase="speaking"] .ms-voice-tag {
+  background: rgba(56, 189, 248, 0.24);
+  color: #bae6fd;
+}
+
+.ms-sheet.whisper.voice[data-voice-phase="barge_in"] .ms-voice-tag {
+  background: rgba(251, 191, 36, 0.24);
+  color: #fef08a;
 }
 
 .ms-sheet.whisper.ask,

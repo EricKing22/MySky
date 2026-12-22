@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   setHudLayout: (layout) => ipcRenderer.sendSync("hud:set-layout", layout),
   setHudLayoutAsync: (layout) => ipcRenderer.invoke("hud:set-layout-async", layout),
   setHudIgnoreMouse: (ignore) => ipcRenderer.send("hud:set-ignore-mouse", Boolean(ignore)),
+  sendOverlayEvent: (event) => ipcRenderer.send("hud:overlay-event", event),
   moveHudBy: (dx, dy) => ipcRenderer.send("hud:move-by", { dx, dy }),
   showHudMenu: (state) => ipcRenderer.send("hud:show-menu", state),
   focusHud: (opts) => ipcRenderer.send("hud:focus", opts),
@@ -25,7 +26,9 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   minimizeTrace: () => ipcRenderer.send("trace:minimize"),
   setTracePinned: (pinned) => ipcRenderer.invoke("trace:set-pinned", pinned),
   onToggleRecording: (cb) => bindChannel("hud:toggle-recording", cb),
+  onToggleVoice: (cb) => bindChannel("hud:toggle-voice", cb),
   onEmergencyStop: (cb) => bindChannel("hud:emergency-stop", cb),
   onSyncMousePassthrough: (cb) => bindChannel("hud:sync-mouse-passthrough", cb),
+  onOverlayEvent: (cb) => bindChannel("overlay:event", cb),
   onSettingsRefresh: (cb) => bindChannel("settings:refresh", cb),
 });

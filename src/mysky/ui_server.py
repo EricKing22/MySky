@@ -2482,6 +2482,10 @@ def _register_static_routes(app: FastAPI, dist_dir: pathlib.Path) -> None:
     async def ui_trace_page() -> Response:
         return _serve_page(dist_dir, "trace.html")
 
+    @app.get("/overlay.html", response_class=HTMLResponse)
+    async def ui_overlay_page() -> Response:
+        return _serve_page(dist_dir, "overlay.html")
+
     @app.get("/assets/{asset_path:path}")
     async def ui_assets(asset_path: str) -> Response:
         target = _safe_dist_file(dist_dir, f"assets/{asset_path}")

@@ -44,6 +44,11 @@ export const HUD_MOTION_TIMINGS = Object.freeze({
   bodyRevealDelayMs: 52,
 });
 
+export type VoiceActivityPhase = "off" | "connecting" | "listening" | "speaking" | "barge_in";
+
+export const VOICE_SPEECH_RMS_THRESHOLD = 0.014;
+export const VOICE_SPEECH_HOLD_MS = 380;
+
 export const LEVEL_BAR_WEIGHTS: readonly number[] = [0.52, 0.88, 1.0, 0.78, 0.46];
 
 export type SpeechStartAction = "barge_in" | "listen";
@@ -406,6 +411,32 @@ export function deriveHudVisualTone(params: {
     return "done";
   }
   return "idle";
+}
+
+/**
+ * Quantize raw microphone RMS level to 0.01 granularity so normal conversational
+ * speech (`0.01..0.12` RMS) animates smoothly without flooding React state on silence.
+ */
+export function quantizeAudioLevel(rawLevel: number): number {
+  if (!Number.isFinite(rawLevel) || rawLevel <= 0) return 0;
+  return Math.round(Math.min(1, rawLevel) * 100) / 100;
+}
+
+/**
+ * Pure voice-pickup visual state classifier shared by the HUD capsule and overlay caption.
+ */
+export function deriveVoiceActivityPhase(params: {
+  micOn: boolean;
+  micStarting: boolean;
+  isBargeIn: boolean;
+  userSpeaking: boolean;
+  hasLivePartial: boolean;
+}): VoiceActivityPhase {
+  if (params.isBargeIn) return "barge_in";
+  if (params.micStarting && !params.micOn) return "connecting";
+  if (!params.micOn) return "off";
+  if (params.userSpeaking || params.hasLivePartial) return "speaking";
+  return "listening";
 }
 
 /**

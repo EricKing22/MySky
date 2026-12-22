@@ -1,0 +1,446 @@
+:root {
+  color-scheme: dark;
+  --ov-text: #ffffff;
+  --ov-cyan: #38bdf8;
+  --ov-emerald: #34d399;
+  --ov-amber: #fbbf24;
+  --ov-red: #ff5e57;
+  --ov-indigo: #818cf8;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  pointer-events: none !important;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ms-ov-root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.ms-ov-svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+/* Smooth auto-following AI virtual pointer */
+.ms-ov-pointer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  will-change: transform, opacity;
+  transition:
+    transform 165ms var(--ms-ease-out),
+    opacity var(--ms-dur-reveal) var(--ms-ease-quart);
+}
+
+.ms-ov-pointer.visible {
+  opacity: 1;
+}
+
+.ms-ov-cursor-svg {
+  display: block;
+  margin-left: -3px;
+  margin-top: -2px;
+  filter: drop-shadow(0 2px 6px rgba(14, 165, 233, 0.55));
+}
+
+.ms-ov-cursor-fill {
+  fill: #0ea5e9;
+  stroke: #ffffff;
+}
+
+.ms-ov-pointer.error .ms-ov-cursor-svg {
+  filter: drop-shadow(0 2px 7px rgba(255, 94, 87, 0.72));
+}
+
+.ms-ov-pointer.error .ms-ov-cursor-fill {
+  fill: var(--ov-red);
+}
+
+.ms-ov-pointer-badge {
+  position: absolute;
+  left: 16px;
+  top: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px 3px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+  color: var(--ov-text);
+  background:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.04) 100%),
+    rgba(13, 17, 26, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.58);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.ms-ov-pointer.error .ms-ov-pointer-badge {
+  border-color: rgba(255, 94, 87, 0.75);
+}
+
+.ms-ov-pointer-badge.left {
+  left: auto;
+  right: 12px;
+}
+
+.ms-ov-pointer-badge.above {
+  top: -28px;
+}
+
+.ms-ov-pointer-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ov-cyan);
+  box-shadow: 0 0 7px rgba(56, 189, 248, 0.85);
+}
+
+.ms-ov-pointer.error .ms-ov-pointer-dot {
+  background: var(--ov-red);
+  box-shadow: 0 0 7px rgba(255, 94, 87, 0.85);
+}
+
+.ms-ov-pointer-ai {
+  color: #bae6fd;
+  font-weight: 700;
+}
+
+.ms-ov-pointer-verb {
+  color: #ffffff;
+}
+
+/* Action click ripples & target pulse rings */
+.ms-ov-ripple {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  will-change: transform;
+}
+
+.ms-ov-ring {
+  position: absolute;
+  left: -24px;
+  top: -24px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 2px solid var(--ov-cyan);
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.2) 0%, transparent 72%);
+  will-change: transform, opacity;
+  animation: msOvRipple 560ms var(--ms-ease-out) forwards;
+}
+
+.ms-ov-ring.secondary {
+  animation-delay: 120ms;
+}
+
+.ms-ov-ripple.kind-right_click .ms-ov-ring {
+  border-color: var(--ov-amber);
+  background: radial-gradient(circle, rgba(251, 191, 36, 0.22) 0%, transparent 72%);
+}
+
+.ms-ov-ripple.kind-annotate .ms-ov-ring {
+  left: -30px;
+  top: -30px;
+  width: 60px;
+  height: 60px;
+  border-width: 2.5px;
+  border-color: var(--ov-emerald);
+  background: radial-gradient(circle, rgba(52, 211, 153, 0.18) 0%, transparent 74%);
+  animation-duration: 980ms;
+}
+
+.ms-ov-ripple.kind-error .ms-ov-ring {
+  border-color: var(--ov-red);
+  background: radial-gradient(circle, rgba(255, 94, 87, 0.26) 0%, transparent 72%);
+}
+
+/* Drag vector path */
+.ms-ov-drag-group {
+  animation: msOvFadeOut 860ms var(--ms-ease-quart) forwards;
+}
+
+.ms-ov-drag-line {
+  stroke: rgba(56, 189, 248, 0.88);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 6 5;
+  animation: msOvDashFlow 420ms linear infinite;
+}
+
+.ms-ov-drag-origin {
+  fill: rgba(56, 189, 248, 0.3);
+  stroke: #bae6fd;
+  stroke-width: 1.5;
+}
+
+.ms-ov-drag-target {
+  fill: rgba(52, 211, 153, 0.32);
+  stroke: var(--ov-emerald);
+  stroke-width: 1.8;
+}
+
+/* Scroll directional pulse */
+.ms-ov-scroll-cue {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.ms-ov-scroll-arrow {
+  position: absolute;
+  left: -15px;
+  top: -15px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  color: #e0f2fe;
+  background: rgba(13, 17, 26, 0.84);
+  border: 1.2px solid rgba(56, 189, 248, 0.65);
+  will-change: transform, opacity;
+  animation: msOvScrollCue 600ms var(--ms-ease-out) forwards;
+}
+
+/* Bottom-center floating voice & agent caption platter */
+.ms-ov-caption-anchor {
+  position: fixed;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  max-width: min(680px, calc(100vw - 120px));
+  display: flex;
+  justify-content: center;
+}
+
+.ms-ov-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 15px;
+  border-radius: 999px;
+  max-width: 100%;
+  color: var(--ov-text);
+  background:
+    radial-gradient(120% 90% at 50% -20%, rgba(255, 255, 255, 0.16) 0%, transparent 65%),
+    rgba(13, 16, 23, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 8px 26px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  will-change: transform, opacity;
+  animation: msOvCaptionIn var(--ms-dur-reveal) var(--ms-ease-out) both;
+}
+
+.ms-ov-caption.tone-speaking {
+  border-color: rgba(56, 189, 248, 0.62);
+}
+
+.ms-ov-caption.tone-barge_in {
+  border-color: rgba(251, 191, 36, 0.68);
+}
+
+.ms-ov-caption.tone-recognized,
+.ms-ov-caption.tone-done {
+  border-color: rgba(52, 211, 153, 0.58);
+}
+
+.ms-ov-caption.tone-ask {
+  border-color: rgba(251, 191, 36, 0.62);
+}
+
+.ms-ov-caption-wave {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ms-ov-caption-wave .ms-wave {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 16px;
+}
+
+.ms-ov-caption-wave .ms-wave-bar {
+  display: block;
+  width: 2.5px;
+  height: 16px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #bae6fd 0%, #34d399 100%);
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar {
+  animation: msOvWavePulse 0.96s ease-in-out infinite;
+}
+
+.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(2) {
+  animation-delay: 0.11s;
+}
+
+.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(3) {
+  animation-delay: 0.22s;
+}
+
+.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(4) {
+  animation-delay: 0.33s;
+}
+
+.ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar:nth-child(5) {
+  animation-delay: 0.44s;
+}
+
+.ms-ov-caption-tag {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+}
+
+.ms-ov-caption.tone-speaking .ms-ov-caption-tag {
+  background: rgba(56, 189, 248, 0.22);
+  color: #bae6fd;
+}
+
+.ms-ov-caption.tone-barge_in .ms-ov-caption-tag,
+.ms-ov-caption.tone-ask .ms-ov-caption-tag {
+  background: rgba(251, 191, 36, 0.22);
+  color: #fef08a;
+}
+
+.ms-ov-caption.tone-recognized .ms-ov-caption-tag,
+.ms-ov-caption.tone-done .ms-ov-caption-tag {
+  background: rgba(52, 211, 153, 0.22);
+  color: #a7f3d0;
+}
+
+.ms-ov-caption-text {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--ov-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+@keyframes msOvRipple {
+  0% {
+    transform: scale(0.3);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes msOvScrollCue {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+@keyframes msOvDashFlow {
+  from {
+    stroke-dashoffset: 22;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes msOvFadeOut {
+  0%,
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes msOvCaptionIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes msOvWavePulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scaleY(0.28);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(0.78);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-ov-pointer {
+    transition-duration: 1ms;
+  }
+  .ms-ov-ring,
+  .ms-ov-drag-group,
+  .ms-ov-drag-line,
+  .ms-ov-scroll-arrow,
+  .ms-ov-caption,
+  .ms-ov-caption-wave .ms-wave.connecting .ms-wave-bar {
+    animation: none;
+  }
+}

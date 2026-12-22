@@ -2,6 +2,7 @@ import type React from "react";
 import { humanizeNoticeText } from "../shared/copy";
 import type { ConfirmRequest, NoticeItem } from "../shared/types";
 import { DismissGlyph, LevelBars } from "./Glyphs";
+import type { VoiceActivityPhase } from "./hudHelpers";
 
 export interface HudSheetsProps {
   isOpen: boolean;
@@ -19,11 +20,20 @@ export interface HudSheetsProps {
   toastTone: "info" | "warn" | "error";
   onClearToast: () => void;
   voiceActive: boolean;
+  voicePhase?: VoiceActivityPhase;
   micStarting: boolean;
   micOn: boolean;
   audioLevel: number;
   expandedVoiceText: string;
 }
+
+const VOICE_PHASE_TAGS: Record<VoiceActivityPhase, string> = {
+  off: "",
+  connecting: "连接中",
+  listening: "聆听",
+  speaking: "收音",
+  barge_in: "打断",
+};
 
 export function HudSheets(props: HudSheetsProps) {
   const {
@@ -42,6 +52,7 @@ export function HudSheets(props: HudSheetsProps) {
     toastTone,
     onClearToast,
     voiceActive,
+    voicePhase = "listening",
     micStarting,
     micOn,
     audioLevel,
@@ -130,8 +141,11 @@ export function HudSheets(props: HudSheetsProps) {
       )}
 
       {!confirmReq && !dispatchError && voiceActive && (
-        <div className="ms-sheet whisper voice">
+        <div className="ms-sheet whisper voice" data-voice-phase={voicePhase}>
           <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+          {VOICE_PHASE_TAGS[voicePhase] && (
+            <span className="ms-voice-tag">{VOICE_PHASE_TAGS[voicePhase]}</span>
+          )}
           <span className="ms-whisper-text">{expandedVoiceText}</span>
         </div>
       )}
