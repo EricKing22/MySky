@@ -34,7 +34,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -50,7 +50,6 @@ from .client.controller import MySkyController
 from .config import (
     AppSettings,
     AudioSettings,
-    DuplexMode,
     SafetySettings,
     gateway_origin_key,
     parse_gateway_url,
@@ -81,7 +80,6 @@ DEFAULT_UI_PORT = 8765
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
-    "duplex_mode",
     "voice_channel",
     "voice_auto_send",
     "voice_tts",
@@ -300,7 +298,6 @@ class UiSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     work_mode: WorkMode = "continuous"
-    duplex_mode: DuplexMode = "single"
     voice_channel: VoiceChannel = "gateway"
     voice_auto_send: bool = True
     voice_tts: bool = False
@@ -331,7 +328,6 @@ class UiSettings(BaseModel):
     def from_app_settings(cls, cfg: AppSettings) -> UiSettings:
         token = cfg.gateway.auth_token.strip()
         return cls(
-            duplex_mode=cfg.duplex.mode,
             safety_mode=cfg.safety.mode,
             takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
             gateway_url=cfg.gateway_url,
@@ -387,7 +383,6 @@ class UiSettings(BaseModel):
                 takeover_mouse_threshold_px=takeover_px,
                 max_steps=self.max_steps,
             ),
-            duplex=replace(base.duplex, mode=self.duplex_mode),
             gateway_url=self.gateway_url,
         )
 
@@ -400,7 +395,6 @@ class UiSettingsPatch(BaseModel):
     expected_revision: int | None = None
     expected_gateway_url: str | None = None
     work_mode: WorkMode | None = None
-    duplex_mode: DuplexMode | None = None
     voice_channel: VoiceChannel | None = None
     voice_auto_send: bool | None = None
     voice_tts: bool | None = None
@@ -885,7 +879,6 @@ class UiControlHub:
             "runtime": "virtual" if self._virtual_runtime else "desktop",
             "gateway_url": ui_cfg.gateway_url,
             "work_mode": ui_cfg.work_mode,
-            "duplex_mode": ui_cfg.duplex_mode,
             "action_format": action_format,
             "native_audio_stream": native_audio_stream,
             "video_stream_fps": video_stream_fps,
@@ -1613,10 +1606,6 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
         data = resp.json()
         if not isinstance(data, dict):
             return {"ok": False, "latency_ms": latency_ms, "error": "invalid_health_payload"}
-        raw_modes = data.get("duplex_modes")
-        duplex_modes = (
-            [str(m) for m in raw_modes if isinstance(m, str)] if isinstance(raw_modes, list) else []
-        )
         result: dict[str, Any] = {
             "ok": bool(data.get("ok", True)),
             "latency_ms": latency_ms,
@@ -1625,9 +1614,6 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
             "model": str(data.get("model", "")),
             "asr_configured": bool(data.get("asr_configured", False)),
             "duplex_profile": str(data.get("duplex_profile", "")),
-            "duplex_mode": str(data.get("duplex_mode", "")),
-            "duplex_modes": duplex_modes,
-            "grounding_model": str(data.get("grounding_model", "")),
         }
         if isinstance(data.get("duplex_streaming"), bool):
             result["duplex_streaming"] = data["duplex_streaming"]
@@ -1741,18 +1727,6 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
                     UiSettingsPatch(expected_revision=cur.revision, record_session=raw_enabled)
                 )
                 await ctx.hub.broadcast_settings()
-    elif mtype == "duplex_mode.set":
-        raw_mode = msg.get("mode")
-        if isinstance(raw_mode, str) and raw_mode in {"single", "dual"}:
-            cur = ctx.store.get()
-            with contextlib.suppress(ValueError):
-                ctx.store.update(
-                    UiSettingsPatch(
-                        expected_revision=cur.revision,
-                        duplex_mode=cast(DuplexMode, raw_mode),
-                    )
-                )
-            await ctx.hub.broadcast_settings()
 
 
 async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:

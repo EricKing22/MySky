@@ -8,10 +8,9 @@ from typing import Any
 
 import websockets
 
-from ..config import ActionFormat, DuplexMode, DuplexProfile, DuplexSettings
+from ..config import ActionFormat, DuplexProfile, DuplexSettings
 from ..protocol import ActionKind
 from ..providers.base import TurnContext
-from ..providers.mock import ScriptedPlanner
 from ..runtime.virtual import VirtualDesktopRuntime
 from .realtime_adapter import RealtimeDuplexPlanner
 
@@ -20,7 +19,6 @@ async def _emit_mock_response(
     ws: Any,
     *,
     is_aura: bool,
-    is_dual: bool,
     action_format: ActionFormat,
     saw_speech: bool,
     user_text: str,
@@ -39,8 +37,6 @@ async def _emit_mock_response(
             await ws.send(json.dumps({"type": "response.listen"}))
             return
         delta = "<|silent|>"
-    elif is_dual:
-        delta = "Click CONFIRM button"
     elif action_format == "skydive_17":
         delta = "move 500,500\nclick" if "Step: 1" in user_text else "stop"
     elif "Step: 1" in user_text:
@@ -67,7 +63,6 @@ def _make_mock_realtime_handler(
         await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
 
         saw_speech = False
-        is_dual = False
         is_aura = False
         aura_user_text = ""
         last_item_text = ""
@@ -80,13 +75,8 @@ def _make_mock_realtime_handler(
                 if isinstance(extra_body, dict):
                     if "aura_system_prompt" in extra_body:
                         is_aura = True
-                        instructions = str(extra_body.get("aura_system_prompt") or "")
-                        is_dual = "watcher" in instructions.lower()
                     if "aura_user_text" in extra_body:
                         aura_user_text = str(extra_body.get("aura_user_text") or "")
-                elif "instructions" in session_cfg:
-                    instructions = str(session_cfg.get("instructions") or "")
-                    is_dual = "watcher" in instructions.lower()
                 await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
             elif mtype == "input_audio_buffer.append":
                 if not is_aura or msg.get("is_speech") is True:
@@ -109,7 +99,6 @@ def _make_mock_realtime_handler(
                 await _emit_mock_response(
                     ws,
                     is_aura=is_aura,
-                    is_dual=is_dual,
                     action_format=action_format,
                     saw_speech=saw_speech,
                     user_text=aura_user_text if is_aura else last_item_text,
@@ -122,7 +111,6 @@ def _make_mock_realtime_handler(
 async def run_duplex_bench(
     *,
     profile: DuplexProfile = "aura_silent",
-    mode: DuplexMode = "single",
     action_format: ActionFormat = "skydive_17",
     native_audio_input: bool = True,
     video_stream_fps: float = 1.5,
@@ -137,13 +125,11 @@ async def run_duplex_bench(
             ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
             model=f"synthetic-{profile}",
             profile=profile,
-            mode=mode,
             action_format=action_format,
             native_audio_input=native_audio_input,
             video_stream_fps=max(0.0, min(4.0, video_stream_fps)),
         )
-        grounder = ScriptedPlanner() if mode == "dual" else None
-        planner = RealtimeDuplexPlanner(cfg, grounding_planner=grounder)
+        planner = RealtimeDuplexPlanner(cfg)
         runtime = VirtualDesktopRuntime()
 
         t0 = time.perf_counter()
@@ -189,7 +175,6 @@ async def run_duplex_bench(
 
         return {
             "profile": profile,
-            "mode": mode,
             "action_format": action_format,
             "silent_gate_noop": silent_res.action.kind is ActionKind.NOOP,
             "step1_action": step1_res.action.kind.value,

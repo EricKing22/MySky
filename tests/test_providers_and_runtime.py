@@ -106,7 +106,9 @@ async def test_openai_compat_planner_standard_body_extra_body_and_error_wrapping
     ):
         bad_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r, r=bad_resp: r))
         try:
-            planner = OpenAICompatPlanner(ModelSettings(), client=bad_client)
+            planner = OpenAICompatPlanner(
+                ModelSettings(provider="openai_compat"), client=bad_client
+            )
             with pytest.raises(PlannerError):
                 await planner.plan(ctx)
         finally:
@@ -384,7 +386,9 @@ async def test_openai_compat_planner_empty_response_retry_uses_non_empty_assista
         return httpx.Response(200, json={"choices": [{"message": {"content": replies[idx]}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
-        planner = OpenAICompatPlanner(ModelSettings(max_parse_retries=1), client=client)
+        planner = OpenAICompatPlanner(
+            ModelSettings(provider="openai_compat", max_parse_retries=1), client=client
+        )
         res = await planner.plan(
             TurnContext("s-empty", 1, 1, "test", VirtualDesktopRuntime().capture_frame(1))
         )

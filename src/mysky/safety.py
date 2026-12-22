@@ -129,9 +129,9 @@ class SafetyGuard:
     def rollback_failed_dispatch(self, action: DesktopAction, snapshot: LoopStateSnapshot) -> None:
         """Undo loop-guard accounting for a failed `type_text` dispatch so a retry is not blocked.
 
-        Clicks and scrolls are keyed on `frame_digest`, so repeated failures on a static screen
-        still converge to `loop_repeat_limit`. `type_text` is keyed independently of `frame_digest`
-        (limit 2), so a failed first dispatch must not trip the loop guard on retry.
+        Clicks, scrolls, and hotkeys are keyed on `frame_digest`, so repeated failures on a static
+        screen still converge to `loop_repeat_limit`. `type_text` is keyed independently of
+        `frame_digest` (limit 2), so a failed first dispatch must not trip the loop guard on retry.
         """
         if action.kind is ActionKind.TYPE_TEXT:
             self.restore_loop_state(snapshot)
@@ -189,6 +189,20 @@ class SafetyGuard:
                     f"(dx={action.delta_x}, dy={action.delta_y}) on unchanged screen"
                 ),
             )
+        if action.kind is ActionKind.HOTKEY and action.keys:
+            try:
+                canonical = parse_canonical_hotkey(action.keys)
+                norm_keys = (*sorted(canonical[:-1]), canonical[-1])
+            except ProtocolError:
+                norm_keys = tuple(k.strip().lower() for k in action.keys)
+            return (
+                ("hotkey", norm_keys, frame_digest),
+                self.settings.loop_repeat_limit,
+                (
+                    f"Loop guard triggered: repeated hotkey {'+'.join(norm_keys)} "
+                    "on unchanged screen"
+                ),
+            )
         if action.kind is ActionKind.ANNOTATE:
             return (
                 ("annotate",),
@@ -204,7 +218,7 @@ class SafetyGuard:
         *,
         screen_changed: bool | None = None,
     ) -> SafetyVerdict | None:
-        """Halt repeated clicks/scrolls on an unchanged or oscillating screen and identical type_text."""
+        """Halt repeated clicks/scrolls/hotkeys on unchanged screens and identical type_text."""
         spec = self._loop_guard_spec(action, frame_digest)
         if spec is None:
             self.reset_loop_state()
@@ -252,7 +266,7 @@ class SafetyGuard:
           1. Protected foreground window blocklist (password managers, system settings).
           2. Physical pointer displacement check (immediate yield on human takeover).
           3. Read-only Guide mode filter.
-          4. Repeated click/scroll/type_text loop breaker.
+          4. Hotkey canonicalization validation & repeated click/scroll/hotkey/type_text loop breaker.
           5. Destructive action confirmation gate (model-annotated `risk='destructive'` plus
              deterministic OS hotkey/shell floor; bypassed only in `autonomous` mode).
         """
@@ -270,10 +284,6 @@ class SafetyGuard:
                 reason=f"Guide mode blocks mutating action '{action.kind.value}'",
             )
 
-        loop_verdict = self._check_loop_guard(action, frame_digest, screen_changed=screen_changed)
-        if loop_verdict is not None:
-            return loop_verdict
-
         if action.kind is ActionKind.HOTKEY:
             try:
                 canonical_keys = parse_canonical_hotkey(action.keys)
@@ -285,6 +295,10 @@ class SafetyGuard:
                 )
         else:
             canonical_keys = ()
+
+        loop_verdict = self._check_loop_guard(action, frame_digest, screen_changed=screen_changed)
+        if loop_verdict is not None:
+            return loop_verdict
 
         risk_reason = self._destructive_reason(action, canonical_keys)
         if risk_reason:

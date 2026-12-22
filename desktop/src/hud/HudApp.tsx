@@ -7,13 +7,7 @@ import {
   humanizeNoticeText,
   STEER_SENT_TOAST,
 } from "../shared/copy";
-import type {
-  ConfirmRequest,
-  DuplexMode,
-  HudStatus,
-  NoticeItem,
-  UiSettings,
-} from "../shared/types";
+import type { ConfirmRequest, HudStatus, NoticeItem, UiSettings } from "../shared/types";
 import {
   classifyHudKeyAction,
   computeHudLayout,
@@ -68,7 +62,6 @@ export function HudApp() {
   const expandedRef = useRef(expanded);
   const ttsSpeakingRef = useRef(ttsSpeaking);
   const pendingRecChangeRef = useRef<boolean | null>(null);
-  const pendingDuplexModeRef = useRef<DuplexMode | null>(null);
   const lastLayoutRef = useRef<{ expanded: boolean; width: number; height: number } | null>(null);
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0 });
   const toastTimerRef = useRef<number | null>(null);
@@ -527,7 +520,6 @@ export function HudApp() {
             setConnected(ok);
             if (!ok) {
               lastStatusVersionRef.current = null;
-              pendingDuplexModeRef.current = null;
               clearPendingStart();
               clearConfirmUi();
               teardownAudio({ graceful: false });
@@ -565,15 +557,6 @@ export function HudApp() {
               const confirmed = next.record_session;
               pendingRecChangeRef.current = null;
               showToast(confirmed ? "已开启本地轨迹录制" : "已停止录制", 1800, { tone: "info" });
-            }
-            if (pendingDuplexModeRef.current !== null) {
-              const requestedMode = pendingDuplexModeRef.current;
-              pendingDuplexModeRef.current = null;
-              if (next.duplex_mode === requestedMode) {
-                const label = next.duplex_mode === "dual" ? "双脑协作模式" : "单模型 (AURA)";
-                const suffix = statusRef.current?.active ? "（下次任务生效）" : "";
-                showToast(`已切换为${label}${suffix}`, 2200, { tone: "info" });
-              }
             }
             settingsRef.current = next;
             setSettings(next);
@@ -650,10 +633,6 @@ export function HudApp() {
         showToast("未连接到本地服务，录制状态未修改", 2200, { tone: "error" });
       }
     });
-    const offDuplexMode = window.myskyDesktop?.onSetDuplexMode((mode) => {
-      if (mode !== "single" && mode !== "dual") return;
-      switchDuplexModeRef.current(mode);
-    });
     const offStop = window.myskyDesktop?.onEmergencyStop((reason) => {
       stopAll(reason || "global_hotkey");
       showToast("已紧急停止", 2000, { tone: "warn" });
@@ -662,7 +641,6 @@ export function HudApp() {
     return () => {
       mounted = false;
       offRec?.();
-      offDuplexMode?.();
       offStop?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
@@ -727,30 +705,11 @@ export function HudApp() {
     return () => window.removeEventListener("keydown", handleKey);
   }, [collapseHud, confirmReq, micOnRef, micStartingRef, replyConfirm, stopAll]);
 
-  const currentDuplexMode: DuplexMode = settings?.duplex_mode || status?.duplex_mode || "single";
-
-  const switchDuplexMode = useCallback(
-    (nextMode: DuplexMode) => {
-      const cur = settingsRef.current?.duplex_mode || statusRef.current?.duplex_mode || "single";
-      if (cur === nextMode) return;
-      pendingDuplexModeRef.current = nextMode;
-      const sent = clientRef.current?.setDuplexMode(nextMode);
-      if (!sent) {
-        pendingDuplexModeRef.current = null;
-        showToast("未连接到本地服务，推理模式未修改", 2200, { tone: "error" });
-      }
-    },
-    [showToast],
-  );
-  const switchDuplexModeRef = useRef(switchDuplexMode);
-  switchDuplexModeRef.current = switchDuplexMode;
-
   const openMenu = (e?: React.MouseEvent) => {
     e?.preventDefault();
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
-      duplexMode: currentDuplexMode,
     });
   };
 
@@ -908,10 +867,6 @@ export function HudApp() {
           hasPendingStart={hasPendingStart}
           connected={connected}
           confirmReq={confirmReq}
-          duplexMode={currentDuplexMode}
-          onToggleDuplexMode={() =>
-            switchDuplexMode(currentDuplexMode === "dual" ? "single" : "dual")
-          }
           canStopTask={canStopTask}
           voiceActive={voiceActive}
           micStarting={micStarting}

@@ -1129,7 +1129,7 @@ def test_legacy_confirm_destructive_ignored_and_supervised_confirm_enforced(
 
 
 @pytest.mark.asyncio
-async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e_switch(
+async def test_ui_single_brain_duplex_probe_no_mode_exposure_and_e2e_run(
     tmp_path: pathlib.Path,
 ) -> None:
     import websockets as ws_lib
@@ -1137,62 +1137,48 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
     from mysky.config import DuplexSettings, ModelSettings, SafetySettings
     from mysky.duplex import RealtimeDuplexPlanner
 
-    # 1. Local UI settings default to single-model AURA, persist dual, recover corrupt disk values.
+    # 1. Local UI settings/status/WS snapshot never expose duplex_mode or grounding_model,
+    #    and legacy disk files containing stale duplex_mode keys load cleanly.
     state_dir = tmp_path / "duplex_ui_state"
     ui_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
     with TestClient(ui_app) as client:
         s0 = client.get("/api/settings", headers=_auth_headers(ui_app)).json()
-        assert s0["duplex_mode"] == "single"
+        assert "duplex_mode" not in s0
         st0 = client.get("/api/status", headers=_auth_headers(ui_app)).json()
-        assert st0["duplex_mode"] == "single"
+        assert "duplex_mode" not in st0
 
-        # WS duplex_mode.set toggles single -> dual and ignores invalid mode values.
         with client.websocket_connect("/ws/hud", headers=_auth_headers(ui_app)) as ws:
             snap = ws.receive_json()
             assert snap["type"] == "snapshot"
-            assert snap["settings"]["duplex_mode"] == "single"
-            assert snap["status"]["duplex_mode"] == "single"
+            assert "duplex_mode" not in snap["settings"]
+            assert "duplex_mode" not in snap["status"]
 
-            ws.send_json({"type": "duplex_mode.set", "mode": "triple"})
-            ws.send_json({"type": "duplex_mode.set", "mode": "dual"})
-            upd = ws.receive_json()
-            assert upd["type"] == "settings.updated"
-            assert upd["settings"]["duplex_mode"] == "dual"
-
-    reloaded = UiSettingsStore(state_dir, UiSettings()).get()
-    assert reloaded.duplex_mode == "dual"
-
-    # Corrupt disk duplex_mode safely falls back to single.
-    bad_dir = tmp_path / "duplex_bad"
-    bad_dir.mkdir()
-    (bad_dir / "ui_settings.json").write_text(
+    legacy_dir = tmp_path / "duplex_legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "ui_settings.json").write_text(
         json.dumps({"duplex_mode": "invalid_mode", "work_mode": "step"}),
         encoding="utf-8",
     )
-    rec = UiSettingsStore(bad_dir, UiSettings()).get()
-    assert rec.duplex_mode == "single"
+    rec = UiSettingsStore(legacy_dir, UiSettings()).get()
     assert rec.work_mode == "step"
+    assert not hasattr(rec, "duplex_mode")
 
-    # 2. Live gateway probe + E2E switching via UiControlHub between single AURA and dual brain.
+    # 2. Live gateway probe + E2E single-brain AURA Skydive-17 run via UiControlHub.
     async def _aura_handler(ws: Any) -> None:
-        is_dual = False
         user_text = ""
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
                 eb = msg["session"]["extra_body"]
-                if "aura_system_prompt" in eb:
-                    is_dual = "watcher" in str(eb["aura_system_prompt"]).lower()
                 user_text = str(eb.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
-                if is_dual:
-                    delta = "<|respond|>Click CONFIRM button"
-                elif "Step: 1" in user_text:
-                    delta = "<|respond|>move 500,500\nclick"
-                else:
-                    delta = "<|respond|>stop"
+                delta = (
+                    "<|respond|>move 500,500\nclick"
+                    if "Step: 1" in user_text
+                    else "<|respond|>stop"
+                )
                 await ws.send(
                     json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
                 )
@@ -1202,21 +1188,17 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
 
     async with ws_lib.serve(_aura_handler, "127.0.0.1", 0) as aura_srv:
         aura_port = aura_srv.sockets[0].getsockname()[1]
-        grounder = ScriptedPlanner()
         duplex_cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
             model="AURA_2",
             profile="aura_silent",
-            mode="single",
         )
         gw_cfg = AppSettings(
-            model=ModelSettings(provider="duplex", model="mock-scripted"),
+            model=ModelSettings(provider="duplex"),
             duplex=duplex_cfg,
             safety=SafetySettings(mode="autonomous"),
         )
-        gw_app = create_gateway_app(
-            gw_cfg, planner=RealtimeDuplexPlanner(duplex_cfg, grounding_planner=grounder)
-        )
+        gw_app = create_gateway_app(gw_cfg, planner=RealtimeDuplexPlanner(duplex_cfg))
         gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
         gw_task = asyncio.create_task(gw_srv.serve())
         while not gw_srv.started:
@@ -1229,9 +1211,15 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
                 gateway_url=gw_url,
                 safety=SafetySettings(mode="autonomous"),
             )
-            e2e_ui = create_ui_app(e2e_cfg, virtual_runtime=True, state_dir=tmp_path / "e2e_ui")
+            rt = VirtualDesktopRuntime()
+            e2e_ui = create_ui_app(
+                e2e_cfg,
+                virtual_runtime=True,
+                runtime_factory=lambda: rt,
+                state_dir=tmp_path / "e2e_ui",
+            )
 
-            # Verify /api/gateway/probe exposes duplex_modes and grounding_model.
+            # Verify /api/gateway/probe returns clean single-brain metadata without mode fields.
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
             ) as probe_client:
@@ -1245,36 +1233,17 @@ async def test_ui_duplex_mode_default_single_persistence_ws_toggle_probe_and_e2e
                 assert pdata["ok"] is True
                 assert pdata["provider"] == "duplex"
                 assert pdata["model"] == "AURA_2"
-                assert pdata["duplex_mode"] == "single"
-                assert pdata["duplex_modes"] == ["single", "dual"]
-                assert pdata["grounding_model"] == "mock-scripted"
+                assert pdata["duplex_profile"] == "aura_silent"
+                assert pdata["action_format"] == "skydive_17"
+                assert "duplex_mode" not in pdata
+                assert "duplex_modes" not in pdata
+                assert "grounding_model" not in pdata
 
-            # Default run uses single-model AURA (grounder untouched).
             hub = e2e_ui.state.mysky_ui_hub
             await hub.start_goal("Click CONFIRM")
             assert hub._task is not None
             await asyncio.wait_for(hub._task, timeout=5.0)
-            assert len(grounder.seen_turns) == 0
-
-            # Switch UI settings to dual -> next run delegates grounding to ScriptedPlanner.
-            cur_rev = e2e_ui.state.mysky_ui_store.get().revision
-            e2e_ui.state.mysky_ui_store.update(
-                UiSettingsPatch(expected_revision=cur_rev, duplex_mode="dual")
-            )
-            await hub.start_goal("Click CONFIRM")
-            assert hub._task is not None
-            await asyncio.wait_for(hub._task, timeout=5.0)
-            assert len(grounder.seen_turns) == 2
-
-            # Switch back to single -> grounder stays at 2.
-            cur_rev2 = e2e_ui.state.mysky_ui_store.get().revision
-            e2e_ui.state.mysky_ui_store.update(
-                UiSettingsPatch(expected_revision=cur_rev2, duplex_mode="single")
-            )
-            await hub.start_goal("Click CONFIRM")
-            assert hub._task is not None
-            await asyncio.wait_for(hub._task, timeout=5.0)
-            assert len(grounder.seen_turns) == 2
+            assert rt.buttons[0].clicked_count == 1
             await hub.close()
         finally:
             gw_srv.should_exit = True

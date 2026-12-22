@@ -4478,7 +4478,6 @@ async def test_realtime_duplex_planner_ax_tree_persistent_and_isolation() -> Non
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 model="AURA_2",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 force_respond=True,
@@ -4579,12 +4578,11 @@ async def test_realtime_duplex_planner_ax_tree_persistent_and_isolation() -> Non
         f"{SKYDIVE_AX_TREE_HEADER}\n{ax_audio}" in seen_updates[5]["extra_body"]["aura_user_text"]
     )
 
-    # Also verify non-Skydive JSON & dual-mode user/delta formatting omits AX on passive-only turns.
+    # Also verify non-Skydive JSON user/delta formatting omits AX on passive-only turns.
     json_planner = RealtimeDuplexPlanner(
         DuplexSettings(
             model="AURA_2",
             profile="aura_silent",
-            mode="single",
             action_format="json",
         )
     )
@@ -4658,7 +4656,6 @@ async def test_controller_gateway_realtime_duplex_ax_tree_e2e_and_server_toggle(
             ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
             model="AURA_2",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             force_respond=True,
@@ -4791,41 +4788,7 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
         build_skydive_user_prompt(goal="Click", step=1, ax_tree="")
     )
 
-    # 2) Dual-mode passive grounding strips ax_tree.
-    grounded_ax: list[str] = []
-
-    class _SpyGrounder(VisionPlanner):
-        model_name = "spy-grounder"
-
-        async def plan(self, ctx: TurnContext) -> PlannerResult:
-            grounded_ax.append(ctx.frame.ax_tree)
-            return PlannerResult(
-                action=DesktopAction(kind=ActionKind.DONE, reason="ok"),
-                latency_ms=1.0,
-                model=self.model_name,
-            )
-
-    dual_planner = RealtimeDuplexPlanner(
-        DuplexSettings(model="AURA_2", profile="aura_silent", mode="dual"),
-        grounding_planner=_SpyGrounder(),
-    )
-    frame_with_ax = replace(VirtualDesktopRuntime().capture_frame(1), ax_tree='[e1] button "OK"')
-    await dual_planner._plan_dual_grounding(
-        TurnContext(
-            session_id="d1",
-            revision=1,
-            step=1,
-            goal="Watch",
-            frame=frame_with_ax,
-            passive_frame=True,
-        ),
-        cleaned_text="Click OK",
-        effective_goal="Watch",
-        t0=0.0,
-    )
-    assert grounded_ax == [""]
-
-    # 3) Gateway: newer stream frame supersedes stale active frame & AX on audio.commit parse retry;
+    # 2) Gateway: newer stream frame supersedes stale active frame & AX on audio.commit parse retry;
     #    subsequent fresh active frame restores fresh AX.
     seen_texts: list[str] = []
 
@@ -4871,7 +4834,6 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
             ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
             model="AURA_2",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             force_respond=True,
@@ -5135,7 +5097,6 @@ async def test_realtime_duplex_persistent_ax_digest_dedup_and_4_turn_rebase() ->
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 model="AURA_2",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 max_session_turns=20,
@@ -5330,7 +5291,6 @@ async def test_realtime_duplex_persistent_ax_digest_dedup_and_4_turn_rebase() ->
                 ws_url=f"ws://127.0.0.1:{cport}/v1/realtime?duplex=1",
                 model="AURA_2",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 force_respond=True,

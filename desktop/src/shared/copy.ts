@@ -225,9 +225,6 @@ export function humanizeNoticeText(
   if (/^potentially destructive text\b/i.test(text)) return "检测到高风险命令输入，需要确认后执行。";
   if (/^user denied risky action:/i.test(text)) return "已拒绝执行高风险操作。";
   if (/^guide mode\b/i.test(text)) return "当前为仅标注指导模式，未执行物理操作。";
-  if (/dual_mode_unsupported|duplex mode ['"]dual['"] is not (?:available|supported)/i.test(text)) {
-    return "当前网关未开启双脑模式，请切回单模型（AURA）或检查网关双脑配置。";
-  }
   if (/^gateway_error:/i.test(text)) {
     return `网关异常：${text.replace(/^gateway_error:\s*/i, "")}`;
   }

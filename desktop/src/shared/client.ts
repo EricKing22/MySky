@@ -1,7 +1,6 @@
 import type {
   AudioTranscriptEvent,
   ConfirmRequest,
-  DuplexMode,
   HudStatus,
   NoticeItem,
   UiSettings,
@@ -569,10 +568,6 @@ export class MySkyHudClient {
 
   setRecording(enabled: boolean): boolean {
     return this.sendJson({ type: "recording.set", enabled: Boolean(enabled) });
-  }
-
-  setDuplexMode(mode: DuplexMode): boolean {
-    return this.sendJson({ type: "duplex_mode.set", mode });
   }
 
   openAudioStream(callbacks: AudioStreamCallbacks): AudioStreamHandle {

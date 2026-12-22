@@ -15,7 +15,6 @@ from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
-DuplexMode = Literal["single", "dual"]
 ActionFormat = Literal["skydive_17", "json"]
 
 _SENSITIVE_QUERY_KEYS = frozenset(
@@ -174,7 +173,7 @@ class GatewaySettings:
 
 @dataclass(frozen=True)
 class ModelSettings:
-    provider: ProviderKind = "openai_compat"
+    provider: ProviderKind = "duplex"
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "your-vision-model"
     api_key: str = ""
@@ -189,9 +188,7 @@ class ModelSettings:
     def from_env(cls) -> ModelSettings:
         provider = cast(
             ProviderKind,
-            _env_choice(
-                "MYSKY_MODEL_PROVIDER", ("openai_compat", "mock", "duplex"), "openai_compat"
-            ),
+            _env_choice("MYSKY_MODEL_PROVIDER", ("duplex", "openai_compat", "mock"), "duplex"),
         )
         return cls(
             provider=provider,
@@ -342,7 +339,6 @@ class DuplexSettings:
     ws_url: str = "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
     model: str = "your-duplex-omni-model"
     profile: DuplexProfile = "aura_silent"
-    mode: DuplexMode = "single"
     api_key: str = ""
     temperature: float = 0.0
     max_tokens: int = 160
@@ -362,10 +358,6 @@ class DuplexSettings:
             DuplexProfile,
             _env_choice("MYSKY_DUPLEX_PROFILE", ("aura_silent", "minicpm_tdm"), "aura_silent"),
         )
-        mode = cast(
-            DuplexMode,
-            _env_choice("MYSKY_DUPLEX_MODE", ("single", "dual"), "single"),
-        )
         action_format = cast(
             ActionFormat,
             _env_choice("MYSKY_DUPLEX_ACTION_FORMAT", ("skydive_17", "json"), "skydive_17"),
@@ -380,7 +372,6 @@ class DuplexSettings:
             ),
             model=_env_str("MYSKY_DUPLEX_MODEL", "your-duplex-omni-model"),
             profile=profile,
-            mode=mode,
             api_key=_env_str("MYSKY_DUPLEX_API_KEY", ""),
             temperature=_env_float("MYSKY_DUPLEX_TEMPERATURE", 0.0),
             max_tokens=max(32, _env_int("MYSKY_DUPLEX_MAX_TOKENS", 160)),

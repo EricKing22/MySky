@@ -31,7 +31,7 @@ from ..audio import (
     should_suppress_transcript,
 )
 from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
-from ..config import AppSettings, ModelSettings
+from ..config import AppSettings
 from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
@@ -66,7 +66,6 @@ class StatelessPlanRequest(BaseModel):
     ax_tree: str = Field(default="", max_length=65536)
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
-    duplex_mode: str | None = None
 
     @field_validator("ax_tree")
     @classmethod
@@ -115,7 +114,6 @@ class SessionState:
     goal: str = ""
     revision: int = 0
     step: int = 0
-    duplex_mode: str = ""
     latest_frame: FrameRecord | None = None
     latest_stream_frame: FrameRecord | None = None
     frame_rx_seq: int = 0
@@ -151,47 +149,12 @@ class GatewayAppState:
     asr: ASRBackend | None = None
 
 
-def _has_configured_grounding_model(model_cfg: ModelSettings) -> bool:
-    """Return True when a non-placeholder grounding vision backend is configured for dual mode."""
-    model_name = model_cfg.model.strip()
-    return bool(model_cfg.base_url.strip() and model_name and model_name != ModelSettings().model)
-
-
 def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
     if settings.model.provider == "duplex":
-        grounder = (
-            OpenAICompatPlanner(settings.model)
-            if settings.duplex.mode == "dual" or _has_configured_grounding_model(settings.model)
-            else None
-        )
-        return RealtimeDuplexPlanner(settings.duplex, grounding_planner=grounder)
+        return RealtimeDuplexPlanner(settings.duplex)
     return OpenAICompatPlanner(settings.model)
-
-
-def _parse_optional_duplex_mode(raw: Any, planner: VisionPlanner) -> str:
-    """Validate optional per-goal/per-turn `duplex_mode` against gateway planner capabilities."""
-    if raw is None or raw == "":
-        return ""
-    if not isinstance(raw, str):
-        raise ProtocolError(f"Wire field 'duplex_mode' must be a string, got {raw!r}")
-    mode = raw.strip().lower()
-    if not mode:
-        return ""
-    if mode not in {"single", "dual"}:
-        raise ProtocolError(f"Wire field 'duplex_mode' must be 'single' or 'dual', got {raw!r}")
-    supported = planner.supported_duplex_modes()
-    if supported:
-        if mode not in supported:
-            raise ProtocolError(
-                f"Duplex mode {mode!r} is not available on this gateway "
-                f"(supported: {', '.join(supported)})"
-            )
-        return mode
-    if mode == "dual":
-        raise ProtocolError("Duplex mode 'dual' is not supported by this gateway")
-    return ""
 
 
 def _build_default_asr(settings: AppSettings) -> ASRBackend | None:
@@ -297,12 +260,10 @@ def _reset_session(
     revision: int,
     goal: str,
     planner: VisionPlanner,
-    duplex_mode: str = "",
 ) -> None:
     session.revision = revision
     session.goal = goal
     session.step = 0
-    session.duplex_mode = duplex_mode
     session.latest_frame = None
     session.latest_stream_frame = None
     session.frame_rx_seq = 0
@@ -475,25 +436,6 @@ _CONSOLE_HTML = """<!doctype html>
 """
 
 
-def _duplex_capabilities(
-    state: GatewayAppState, *, include_profile: bool = False
-) -> dict[str, Any]:
-    cfg = state.settings
-    supported_modes = list(state.planner.supported_duplex_modes())
-    if cfg.model.provider != "duplex" and not supported_modes:
-        return {}
-    caps: dict[str, Any] = {
-        "duplex_mode": state.planner.default_duplex_mode() or cfg.duplex.mode,
-        "duplex_modes": supported_modes or [cfg.duplex.mode],
-    }
-    if include_profile:
-        caps["duplex_profile"] = cfg.duplex.profile
-    grounder = getattr(state.planner, "grounding_planner", None)
-    if grounder is not None:
-        caps["grounding_model"] = grounder.model_name
-    return caps
-
-
 def _supports_native_audio_stream(planner: VisionPlanner) -> bool:
     fn = getattr(planner, "supports_native_audio_stream", None)
     return bool(fn()) if callable(fn) else False
@@ -532,7 +474,8 @@ def _build_healthz_payload(state: GatewayAppState) -> dict[str, Any]:
         "native_audio_stream": native_audio,
         "video_stream_fps": _video_stream_fps(state),
     }
-    info.update(_duplex_capabilities(state, include_profile=True))
+    if cfg.model.provider == "duplex":
+        info["duplex_profile"] = cfg.duplex.profile
     return info
 
 
@@ -543,10 +486,6 @@ async def _handle_stateless_plan(
 ) -> dict[str, Any]:
     if not _check_bearer(state.settings.gateway.auth_token, authorization):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    try:
-        req_duplex_mode = _parse_optional_duplex_mode(req.duplex_mode, state.planner)
-    except ProtocolError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         jpeg_bytes = base64.b64decode(req.image_b64, validate=True)
     except Exception as exc:
@@ -577,7 +516,6 @@ async def _handle_stateless_plan(
         frame=frame,
         history=tuple(req.history[-8:]),
         platform_os=req.platform_os[:32],
-        duplex_mode=req_duplex_mode,
     )
     try:
         result = await state.planner.plan(ctx)
@@ -684,7 +622,6 @@ def _start_plan_task(
     *,
     passive_frame: bool,
     steering_text: str = "",
-    turn_mode: str = "",
     extra_instructions: str = "",
     utterance_id: str = "",
     audio_pcm16: bytes | None = None,
@@ -707,7 +644,6 @@ def _start_plan_task(
         utterance_id=utterance_id,
         audio_pcm16=audio_pcm16,
         platform_os=session.platform_os,
-        duplex_mode=turn_mode or session.duplex_mode,
         steering_text=steering_text,
         passive_frame=passive_frame,
         last_pointer_coord=session.last_pointer_coord,
@@ -897,7 +833,6 @@ async def _handle_goal_set(
             },
         )
         return
-    req_mode = _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner)
     goal_text = str(msg.get("goal") or "").strip()
     stream_frames = msg.get("stream_frames") is True
     await _cancel_active_plan(session, state.planner)
@@ -906,7 +841,6 @@ async def _handle_goal_set(
         revision=req_rev,
         goal=goal_text,
         planner=state.planner,
-        duplex_mode=req_mode,
     )
     session.streaming_enabled = stream_frames
     _record_platform_os(session, msg)
@@ -916,8 +850,6 @@ async def _handle_goal_set(
         "revision": session.revision,
         "goal": session.goal,
     }
-    if state.planner.supported_duplex_modes():
-        ack_payload["duplex_mode"] = session.duplex_mode or state.planner.default_duplex_mode()
     await _send_ws_json(ws, session, ack_payload)
 
 
@@ -997,10 +929,7 @@ async def _handle_goal_steer(
             ws, session, {"type": "error", "detail": "Steering text must be non-empty"}
         )
         return
-    req_mode = _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner)
     await _cancel_active_plan(session, state.planner)
-    if req_mode:
-        session.duplex_mode = req_mode
     _record_platform_os(session, msg)
     session.barge_in_paused = False
     session.steer_history_floor = len(session.history)
@@ -1029,7 +958,6 @@ async def _handle_goal_steer(
             state,
             passive_frame=False,
             steering_text=steering_payload,
-            turn_mode=session.duplex_mode,
         )
 
 
@@ -1174,9 +1102,6 @@ async def _handle_turn_request(
                 },
             )
             return
-    turn_mode = (
-        _parse_optional_duplex_mode(msg.get("duplex_mode"), state.planner) or session.duplex_mode
-    )
     audio_pcm16: bytes | None = None
     raw_audio = msg.get("audio_b64")
     if isinstance(raw_audio, str) and raw_audio:
@@ -1198,7 +1123,6 @@ async def _handle_turn_request(
         state,
         passive_frame=False,
         steering_text=steering_text,
-        turn_mode=turn_mode,
         extra_instructions=str(msg.get("extra_instructions") or ""),
         utterance_id=str(msg.get("utterance_id") or ""),
         audio_pcm16=audio_pcm16,
@@ -1508,7 +1432,6 @@ async def _run_audio_commit_task(
             utterance_id=utterance_id,
             audio_pcm16=pcm16,
             platform_os=session.platform_os,
-            duplex_mode=session.duplex_mode,
             steering_text=session.pending_steering,
             passive_frame=False,
             last_pointer_coord=session.last_pointer_coord,
@@ -1714,7 +1637,6 @@ def _build_welcome_payload(session: SessionState, state: GatewayAppState) -> dic
         "native_audio_stream": native_audio,
         "video_stream_fps": _video_stream_fps(state),
     }
-    payload.update(_duplex_capabilities(state, include_profile=False))
     return payload
 
 

@@ -767,7 +767,7 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
     assert "IMMEDIATELY emit `stop`" in u_progress
 
     planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", mode="single", action_format="skydive_17")
+        DuplexSettings(profile="aura_silent", action_format="skydive_17")
     )
     frame = VirtualDesktopRuntime().capture_frame(2)
     delta = planner._format_delta_turn(
@@ -806,26 +806,23 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
     )
     assert "emit `stop` immediately" not in delta_steered
 
-    # Dual-mode full user turn must not instruct JSON {"action":"done"} (which conflicts with dual contract).
-    dual_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", mode="dual", action_format="json")
+    # Single-brain JSON full user turn instructs {"action":"done"} when visibly complete.
+    json_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", action_format="json")
     )
-    dual_turn = dual_planner._format_user_turn(
+    json_turn = json_planner._format_user_turn(
         TurnContext(
-            session_id="s-dual",
+            session_id="s-json",
             revision=1,
             step=2,
             goal="打开chrome",
             frame=frame,
             platform_os="darwin",
-            duplex_mode="dual",
             history=({"action": {"kind": "click", "x": 500, "y": 500}, "ok": True},),
         ),
         "打开chrome",
-        mode="dual",
     )
-    assert '{"action":"done"}' not in dual_turn
-    assert "visibly complete on screen, output <|silent|>." in dual_turn
+    assert '{"action":"done"}' in json_turn
 
     # Session trace telemetry classifies wait_without_progress alongside noop_without_progress.
     from mysky.ui_server import _classify_end_reason_code
@@ -1152,7 +1149,7 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
     assert "{" not in u_warn and "}" not in u_warn
 
     planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", mode="single", action_format="skydive_17")
+        DuplexSettings(profile="aura_silent", action_format="skydive_17")
     )
     frame = VirtualDesktopRuntime().capture_frame(2)
     delta_warn = planner._format_delta_turn(

@@ -71,7 +71,6 @@ async def test_realtime_adapter_forwards_last_pointer_coord_for_plan_and_audio()
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 native_audio_input=True,
@@ -198,7 +197,6 @@ async def test_stream_audio_turn_silent_does_not_pollute_last_goal() -> None:
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 native_audio_input=True,
@@ -308,7 +306,6 @@ async def test_plan_evicts_persistent_ws_before_silent_retry_and_recovers() -> N
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 force_respond=False,
@@ -397,7 +394,6 @@ async def test_issue19_skydive_silent_retry_note_distinguishes_websites_vs_nativ
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 force_respond=False,
@@ -474,7 +470,6 @@ async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_retry_prefix_and_fail_c
         duplex_cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             force_respond=False,
@@ -684,7 +679,6 @@ async def test_exp2_p1_2_gateway_realtime_suppresses_hallucinations() -> None:
         duplex_cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             native_audio_input=True,
@@ -940,7 +934,6 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 max_parse_retries=1,
@@ -950,20 +943,19 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
                 persistent_session=True,
                 max_parse_retries=1,
             )
         )
         try:
-            skydive_note = skydive_planner._parse_retry_note(ProtocolError("bad"), mode="single")
+            skydive_note = skydive_planner._parse_retry_note(ProtocolError("bad"))
             assert skydive_note.endswith(
                 "If the goal is already completed on the current screen, output ONLY `stop`."
             )
             assert "{" not in skydive_note and "}" not in skydive_note
 
-            json_note = json_planner._parse_retry_note(ProtocolError("bad"), mode="single")
+            json_note = json_planner._parse_retry_note(ProtocolError("bad"))
             assert json_note.endswith(
                 'If the goal is already completed on the current screen, output {"action": "done"}.'
             )

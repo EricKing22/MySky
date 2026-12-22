@@ -25,7 +25,6 @@ class TurnContext:
     utterance_id: str = ""
     audio_pcm16: bytes | None = None
     platform_os: str = ""
-    duplex_mode: str = ""
     steering_text: str = ""
     passive_frame: bool = False
     last_pointer_coord: NormCoord | None = None
@@ -54,14 +53,6 @@ class VisionPlanner(ABC):
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         """Propose a single canonical `DesktopAction` for the given screen turn."""
         raise NotImplementedError
-
-    def supported_duplex_modes(self) -> tuple[str, ...]:
-        """Return dynamically selectable duplex modes supported by this planner (empty if N/A)."""
-        return ()
-
-    def default_duplex_mode(self) -> str:
-        """Return the default duplex mode when `supported_duplex_modes()` is non-empty."""
-        return ""
 
     def supports_persistent_stream(self) -> bool:
         """Return True when this planner maintains persistent per-session streams."""

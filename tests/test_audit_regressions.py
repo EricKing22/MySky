@@ -1834,7 +1834,9 @@ async def test_x11_unreadable_class_and_direct_type_error_redaction() -> None:
         history_seen: list[Any] = []
         bodies_seen: list[Any] = []
         cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
-        offline = OpenAICompatPlanner(cfg.model, client=SimpleNamespace())  # type: ignore[arg-type]
+        offline = OpenAICompatPlanner(
+            ModelSettings(provider="openai_compat"), client=SimpleNamespace()
+        )  # type: ignore[arg-type]
 
         class _Rt(LocalDesktopRuntime):
             def capture_image(self) -> Any:
