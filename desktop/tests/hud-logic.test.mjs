@@ -2299,9 +2299,36 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
       getAllDisplays: () => displays,
       getDisplayMatching: (rect) => {
         const cx = rect.x + rect.width / 2;
-        return cx >= 1470 ? displays[1] : displays[0];
+        const cy = rect.y + rect.height / 2;
+        let best = displays[0];
+        let bestDist = Infinity;
+        for (const d of displays) {
+          const wa = d.workArea;
+          const dx = cx < wa.x ? wa.x - cx : cx > wa.x + wa.width ? cx - (wa.x + wa.width) : 0;
+          const dy = cy < wa.y ? wa.y - cy : cy > wa.y + wa.height ? cy - (wa.y + wa.height) : 0;
+          const dist = dx * dx + dy * dy;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = d;
+          }
+        }
+        return best;
       },
-      getDisplayNearestPoint: (pt) => (pt.x >= 1470 ? displays[1] : displays[0]),
+      getDisplayNearestPoint: (pt) => {
+        let best = displays[0];
+        let bestDist = Infinity;
+        for (const d of displays) {
+          const wa = d.workArea;
+          const dx = pt.x < wa.x ? wa.x - pt.x : pt.x > wa.x + wa.width ? pt.x - (wa.x + wa.width) : 0;
+          const dy = pt.y < wa.y ? wa.y - pt.y : pt.y > wa.y + wa.height ? pt.y - (wa.y + wa.height) : 0;
+          const dist = dx * dx + dy * dy;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = d;
+          }
+        }
+        return best;
+      },
       getCursorScreenPoint: () => ({ ...cursorPoint }),
     },
     dialog: { showErrorBox() {} },
@@ -2546,4 +2573,26 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   handlers["hud:move-by"](ev, { dx: 1360, dy: 200 }); // near Display 1 right seam (1464)
   handlers["hud:move-by"](ev, { dx: 20, dy: 0 }); // crosses seam into Display 2 smoothly
   assert.ok(bounds.x + bounds.width > 1470, `expected anchorRight > 1470, got ${bounds.x + bounds.width}`);
+
+  // Regression: dragging down into taller Display 2's overhang below Display 1 and back left
+  // must stay inside Display 2 (never escape into off-screen dead zone under shorter Display 1).
+  const stepDrag = (targetRight, targetBottom) => {
+    for (let i = 0; i < 600; i += 1) {
+      const curR = bounds.x + bounds.width;
+      const curB = bounds.y + bounds.height;
+      const dx = Math.max(-8, Math.min(8, targetRight - curR));
+      const dy = Math.max(-8, Math.min(8, targetBottom - curB));
+      if (dx === 0 && dy === 0) break;
+      handlers["hud:move-by"](ev, { dx, dy });
+    }
+  };
+  stepDrag(1850, 835);
+  stepDrag(3382, 1040);
+  stepDrag(1470, 1040);
+  const visLeft = bounds.x + bounds.width - 96;
+  const visRight = bounds.x + bounds.width;
+  const visTop = bounds.y + bounds.height - 50;
+  const visBottom = bounds.y + bounds.height;
+  assert.ok(visLeft >= 1470 + 8 && visRight <= 3390 - 8, `expected x inside Display 2, got [${visLeft}..${visRight}]`);
+  assert.ok(visTop >= 25 + 8 && visBottom <= 1080 - 8, `expected y inside Display 2, got [${visTop}..${visBottom}]`);
 });

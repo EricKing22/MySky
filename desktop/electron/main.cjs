@@ -308,31 +308,67 @@ function hudWorkAreaForMove(rawRight, rawBottom, visibleW, visibleH, dx, dy) {
 
 function clampAnchorInDisplays(rawRight, rawBottom, visibleW, visibleH, area) {
   const displays = typeof screen.getAllDisplays === "function" ? screen.getAllDisplays() : [];
-  let hasLeftNeighbor = false;
-  let hasRightNeighbor = false;
-  let hasTopNeighbor = false;
-  let hasBottomNeighbor = false;
+  const otherWorkAreas = [];
   for (const disp of displays) {
     const wa = disp && disp.workArea;
     if (!wa) continue;
     if (wa.x === area.x && wa.y === area.y && wa.width === area.width && wa.height === area.height) {
       continue;
     }
-    const yOverlap = wa.y < area.y + area.height && wa.y + wa.height > area.y;
-    const xOverlap = wa.x < area.x + area.width && wa.x + wa.width > area.x;
-    if (yOverlap && Math.abs(wa.x + wa.width - area.x) <= 2) hasLeftNeighbor = true;
-    if (yOverlap && Math.abs(wa.x - (area.x + area.width)) <= 2) hasRightNeighbor = true;
-    if (xOverlap && Math.abs(wa.y + wa.height - area.y) <= 2) hasTopNeighbor = true;
-    if (xOverlap && Math.abs(wa.y - (area.y + area.height)) <= 2) hasBottomNeighbor = true;
+    otherWorkAreas.push(wa);
   }
-  const minRight = hasLeftNeighbor ? -Infinity : area.x + 8 + visibleW;
-  const maxRight = hasRightNeighbor ? Infinity : area.x + area.width - 8;
-  const minBottom = hasTopNeighbor ? -Infinity : area.y + 8 + visibleH;
-  const maxBottom = hasBottomNeighbor ? Infinity : area.y + area.height - 8;
-  return {
-    right: clampNumber(Math.round(rawRight), minRight, maxRight),
-    bottom: clampNumber(Math.round(rawBottom), minBottom, maxBottom),
-  };
+
+  // Step 1: clamp vertical motion; only cross a top/bottom seam where the adjacent
+  // display actually spans the capsule's horizontal footprint.
+  const rawLeft = rawRight - visibleW;
+  let topNeighbor = null;
+  let bottomNeighbor = null;
+  for (const wa of otherWorkAreas) {
+    const fitsX = rawLeft >= wa.x + 8 && rawRight <= wa.x + wa.width - 8;
+    if (!fitsX) continue;
+    if (Math.abs(wa.y + wa.height - area.y) <= 2) topNeighbor = wa;
+    if (Math.abs(wa.y - (area.y + area.height)) <= 2) bottomNeighbor = wa;
+  }
+  const minBottom = topNeighbor ? topNeighbor.y + 8 + visibleH : area.y + 8 + visibleH;
+  const maxBottom = bottomNeighbor ? bottomNeighbor.y + bottomNeighbor.height - 8 : area.y + area.height - 8;
+  const nextBottom = clampNumber(Math.round(rawBottom), minBottom, maxBottom);
+
+  // If vertical motion crossed into a vertical neighbor, evaluate horizontal seams against it.
+  let activeArea = area;
+  if (topNeighbor && nextBottom - visibleH < area.y) {
+    activeArea = topNeighbor;
+  } else if (bottomNeighbor && nextBottom > area.y + area.height) {
+    activeArea = bottomNeighbor;
+  }
+
+  // Step 2: clamp horizontal motion; only cross a left/right seam where the adjacent
+  // display actually spans the capsule's clamped vertical footprint.
+  const nextTop = nextBottom - visibleH;
+  let leftNeighbor = null;
+  let rightNeighbor = null;
+  for (const disp of displays) {
+    const wa = disp && disp.workArea;
+    if (!wa) continue;
+    if (
+      wa.x === activeArea.x &&
+      wa.y === activeArea.y &&
+      wa.width === activeArea.width &&
+      wa.height === activeArea.height
+    ) {
+      continue;
+    }
+    const fitsY = nextTop >= wa.y + 8 && nextBottom <= wa.y + wa.height - 8;
+    if (!fitsY) continue;
+    if (Math.abs(wa.x + wa.width - activeArea.x) <= 2) leftNeighbor = wa;
+    if (Math.abs(wa.x - (activeArea.x + activeArea.width)) <= 2) rightNeighbor = wa;
+  }
+  const minRight = leftNeighbor ? leftNeighbor.x + 8 + visibleW : activeArea.x + 8 + visibleW;
+  const maxRight = rightNeighbor
+    ? rightNeighbor.x + rightNeighbor.width - 8
+    : activeArea.x + activeArea.width - 8;
+  const nextRight = clampNumber(Math.round(rawRight), minRight, maxRight);
+
+  return { right: nextRight, bottom: nextBottom };
 }
 
 function currentWorkArea() {
