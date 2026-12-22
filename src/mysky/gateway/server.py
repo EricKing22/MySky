@@ -24,6 +24,7 @@ from .. import __version__
 from ..audio import (
     ASRBackend,
     AudioGatePipeline,
+    AudioStreamSession,
     HttpASRBackend,
     is_stop_phrase,
     should_suppress_transcript,
@@ -1621,9 +1622,8 @@ async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
 
 
 async def _handle_audio_control(
-    ws: WebSocket,
     gate: AudioGatePipeline,
-    state: GatewayAppState,
+    runner: AudioStreamSession,
     ctrl: dict[str, Any],
 ) -> None:
     ctype = ctrl.get("type")
@@ -1640,10 +1640,9 @@ async def _handle_audio_control(
             )
     elif ctype == "flush":
         for ev in gate.flush():
-            await _emit_audio_event(
-                ws, ev, state.asr, gate.active, state.settings.audio.sample_rate
-            )
+            await runner.emit(ev, active=gate.active)
     elif ctype == "reset":
+        runner.on_reset()
         gate.reset(
             mark_tail_damaged=True,
             force_damaged=bool(ctrl.get("speech_dropped", False)),
@@ -1658,18 +1657,31 @@ async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
 
     await ws.accept()
     gate = AudioGatePipeline(settings=cfg.audio)
+    send_lock = asyncio.Lock()
+
+    async def _send_locked(payload: dict[str, Any]) -> None:
+        async with send_lock:
+            await ws.send_json(payload)
+
+    runner = AudioStreamSession(
+        send_json=_send_locked,
+        asr=state.asr,
+        sample_rate=cfg.audio.sample_rate,
+    )
     try:
         while True:
             pkt = await ws.receive()
             if pkt.get("type") == "websocket.disconnect":
                 break
             if pkt.get("text") is not None:
-                await _handle_audio_control(ws, gate, state, _parse_json_safe(pkt["text"]))
+                await _handle_audio_control(gate, runner, _parse_json_safe(pkt["text"]))
             elif pkt.get("bytes") is not None:
                 for ev in gate.push_pcm16(pkt["bytes"]):
-                    await _emit_audio_event(ws, ev, state.asr, gate.active, cfg.audio.sample_rate)
+                    await runner.emit(ev, active=gate.active)
     except WebSocketDisconnect:
         return
+    finally:
+        await runner.close()
 
 
 def create_gateway_app(
@@ -1763,94 +1775,3 @@ def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(aval, str) and aval.strip():
             out["app"] = aval.strip()[:80]
     return out
-
-
-async def _emit_utterance_end(
-    ws: WebSocket,
-    ev: Any,
-    asr: ASRBackend | None,
-    active: bool,
-    sample_rate: int,
-) -> None:
-    transcript = ""
-    if asr is not None and ev.pcm16:
-        try:
-            transcript = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
-        except WebSocketDisconnect:
-            raise
-        except Exception as exc:
-            await ws.send_json(
-                {
-                    "type": "transcript.error",
-                    "detail": f"ASR backend failed ({type(exc).__name__})",
-                    "bytes": len(ev.pcm16),
-                    "utterance_id": ev.utterance_id,
-                }
-            )
-            return
-    suppressed = bool(
-        transcript
-        and ev.chunk_index == 0
-        and not ev.truncated
-        and should_suppress_transcript(transcript, active=active)
-    )
-    if suppressed:
-        transcript = ""
-    await ws.send_json(
-        {
-            "type": "transcript.final",
-            "text": transcript,
-            "is_stop": False if suppressed else is_stop_phrase(transcript),
-            "suppressed": suppressed,
-            "bytes": len(ev.pcm16),
-            "reason": ev.reason or "silence",
-            "chunk_index": ev.chunk_index,
-            "chunk_truncated": bool(ev.truncated),
-            "utterance_id": ev.utterance_id,
-            "audio_incomplete": bool(getattr(ev, "damaged", False)),
-        }
-    )
-
-
-async def _emit_audio_event(
-    ws: WebSocket,
-    ev: Any,
-    asr: ASRBackend | None,
-    active: bool,
-    sample_rate: int,
-) -> None:
-    if ev.kind in {"speech_start", "barge_in"}:
-        await ws.send_json(
-            {
-                "type": ev.kind,
-                "rms": round(ev.rms, 5),
-                "vad_prob": round(ev.vad_prob, 3),
-                "snr_ratio": round(ev.snr_ratio, 2),
-                "utterance_id": ev.utterance_id,
-            }
-        )
-        return
-    if ev.kind == "utterance_partial":
-        if asr is None or not ev.pcm16:
-            return
-        try:
-            partial_text = await asr.transcribe(ev.pcm16, sample_rate=sample_rate)
-        except WebSocketDisconnect:
-            raise
-        except Exception:
-            # Interim partial errors degrade silently without disrupting final transcription.
-            return
-        if partial_text:
-            await ws.send_json(
-                {
-                    "type": "transcript.partial",
-                    "text": partial_text,
-                    "bytes": len(ev.pcm16),
-                    "chunk_index": ev.chunk_index,
-                    "utterance_id": ev.utterance_id,
-                    "audio_incomplete": bool(getattr(ev, "damaged", False)),
-                }
-            )
-        return
-    if ev.kind == "utterance_end":
-        await _emit_utterance_end(ws, ev, asr, active, sample_rate)

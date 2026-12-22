@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pathlib
+
 import numpy as np
 
 from mysky.audio import AudioGatePipeline, is_stop_phrase, should_suppress_transcript
@@ -312,3 +314,152 @@ def test_post_reset_damaged_sub_onset_does_not_leak_into_clean_preroll() -> None
             samples = np.frombuffer(end.pcm16, dtype="<i2").reshape(-1, 512)
             peak_bins = np.argmax(np.abs(np.fft.rfft(samples, axis=1)), axis=1)
             assert int(np.sum(peak_bins == 32)) == 0, f"gap={gap_frames} leaked marker"
+
+
+def test_sensevoice_model_discovery_tag_stripping_and_backend(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from mysky.audio import (
+        SenseVoiceLocalASRBackend,
+        resolve_local_sensevoice_files,
+        strip_sensevoice_tags,
+    )
+
+    assert strip_sensevoice_tags("<|zh|><|NEUTRAL|><|Speech|> 打开浏览器 ") == "打开浏览器"
+    assert resolve_local_sensevoice_files(str(tmp_path)) is None
+
+    # Nested sense-voice directory prefers model.int8.onnx over model.onnx.
+    model_dir = tmp_path / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    model_dir.mkdir()
+    (model_dir / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+    (model_dir / "model.onnx").write_text("fp32", encoding="utf-8")
+    (model_dir / "model.int8.onnx").write_text("int8", encoding="utf-8")
+
+    found = resolve_local_sensevoice_files(str(tmp_path))
+    assert found is not None
+    assert found[0].name == "model.int8.onnx"
+    assert found[1].name == "tokens.txt"
+
+    # Fake recognizer verifies background execution, dead-silence suppression, and event filtering.
+    decoded_calls: list[int] = []
+    next_result = {"text": "<|zh|><|NEUTRAL|>打开 Chrome", "lang": "<|zh|>", "event": "<|Speech|>"}
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.samples_len = 0
+            self.result = SimpleNamespace(text="", lang="", event="")
+
+        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
+            assert sr == 16000
+            self.samples_len = int(samples.size)
+
+    class _FakeRecognizer:
+        def create_stream(self) -> _FakeStream:
+            return _FakeStream()
+
+        def decode_stream(self, stream: _FakeStream) -> None:
+            decoded_calls.append(stream.samples_len)
+            stream.result = SimpleNamespace(**next_result)
+
+    factory_kwargs: list[dict[str, object]] = []
+
+    def _factory(**kwargs: object) -> _FakeRecognizer:
+        factory_kwargs.append(kwargs)
+        return _FakeRecognizer()
+
+    async def _exercise() -> None:
+        backend = SenseVoiceLocalASRBackend(
+            model_dir=str(tmp_path),
+            language="auto",
+            num_threads=2,
+            recognizer_factory=_factory,
+        )
+        try:
+            # Dead silence returns "" without invoking ONNX inference.
+            assert await backend.transcribe(bytes(16000 * 2)) == ""
+            assert decoded_calls == []
+
+            voiced = _sine_wave(440.0, 0.3, 0.2)
+            assert await backend.transcribe(voiced) == "打开 Chrome"
+            assert len(decoded_calls) == 1
+            assert factory_kwargs[0]["language"] == ""
+            assert factory_kwargs[0]["use_itn"] is True
+
+            # Non-speech / BGM tags are suppressed cleanly.
+            next_result.update({"text": "그。", "lang": "<|nospeech|>", "event": "<|Speech|>"})
+            assert await backend.transcribe(voiced) == ""
+
+            next_result.update({"text": "music", "lang": "<|en|>", "event": "<|BGM|>"})
+            assert await backend.transcribe(voiced) == ""
+        finally:
+            await backend.close()
+
+    asyncio.run(_exercise())
+
+
+def test_audio_stream_session_coalesces_slow_partials_and_drops_stale_after_final() -> None:
+    import asyncio
+
+    from mysky.audio import ASRBackend, AudioEvent, AudioStreamSession
+
+    async def _exercise() -> None:
+        partial_started = asyncio.Event()
+        release_partial = asyncio.Event()
+        calls: list[int] = []
+        sent: list[dict[str, object]] = []
+
+        class _SlowPartialFastFinalASR(ASRBackend):
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                calls.append(len(pcm16))
+                if len(pcm16) < 4000:
+                    partial_started.set()
+                    await release_partial.wait()
+                    return "stale-partial"
+                return "打开设置"
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        session = AudioStreamSession(
+            send_json=_send,
+            asr=_SlowPartialFastFinalASR(),
+            sample_rate=16000,
+        )
+        try:
+            await session.emit(AudioEvent(kind="speech_start", utterance_id=1), active=False)
+            # Trigger first slow partial, then two newer partials while it is still running.
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=b"\x01\x00" * 400, utterance_id=1),
+                active=False,
+            )
+            await asyncio.wait_for(partial_started.wait(), timeout=1.0)
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=b"\x01\x00" * 600, utterance_id=1),
+                active=False,
+            )
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=b"\x01\x00" * 800, utterance_id=1),
+                active=False,
+            )
+            # Final arrives before slow partial finishes -> must emit immediately and drop stale partial.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=b"\x01\x00" * 2500, utterance_id=1),
+                active=False,
+            )
+            release_partial.set()
+            for _ in range(30):
+                if any(m.get("type") == "transcript.final" for m in sent):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
+        finally:
+            await session.close()
+
+        types = [m["type"] for m in sent]
+        assert types == ["speech_start", "transcript.final"]
+        assert sent[-1]["text"] == "打开设置"
+        # Intermediate 600-sample and 800-sample partials were coalesced & dropped on final.
+        assert calls == [800, 5000]
+
+    asyncio.run(_exercise())

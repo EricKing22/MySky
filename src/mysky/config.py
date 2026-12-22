@@ -220,6 +220,9 @@ class AudioSettings:
     asr_url: str = ""
     asr_api_key: str = ""
     asr_model: str = "whisper-1"
+    local_asr_model_dir: str = ""
+    local_asr_language: str = "auto"
+    local_asr_threads: int = 0
 
     @property
     def frame_samples(self) -> int:
@@ -245,6 +248,13 @@ class AudioSettings:
             asr_url=_env_str("MYSKY_ASR_URL", ""),
             asr_api_key=_env_str("MYSKY_ASR_API_KEY", ""),
             asr_model=_env_str("MYSKY_ASR_MODEL", "whisper-1") or "whisper-1",
+            local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
+            local_asr_language=_env_choice(
+                "MYSKY_LOCAL_ASR_LANGUAGE",
+                ("auto", "zh", "en", "ja", "ko", "yue"),
+                "auto",
+            ),
+            local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
         )
 
 

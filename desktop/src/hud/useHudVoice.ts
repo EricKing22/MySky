@@ -1,7 +1,13 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MicStreamCapture } from "../shared/audio";
-import type { AudioFinalPayload, AudioStreamHandle, MySkyHudClient } from "../shared/client";
+import {
+  DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
+  LOCAL_AUDIO_PARTIAL_INTERVAL_MS,
+  type AudioFinalPayload,
+  type AudioStreamHandle,
+  type MySkyHudClient,
+} from "../shared/client";
 import {
   BARGE_IN_DRAFT_HINT,
   BARGE_IN_VOICE_HINT,
@@ -268,6 +274,14 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     [clearRecognized, clearUserSpeaking, resetCaptureSessionState, resumeBargeInIfNeeded],
   );
 
+  const resolvePartialIntervalMs = useCallback(
+    () =>
+      settingsRef.current?.voice_channel === "local"
+        ? LOCAL_AUDIO_PARTIAL_INTERVAL_MS
+        : DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
+    [settingsRef],
+  );
+
   const resetForStop = useCallback(
     (stopOpts?: { keepMic?: boolean }) => {
       clearPendingUtterance();
@@ -276,13 +290,20 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (stopOpts?.keepMic) {
         setLivePartial("");
         clearRecognized();
-        audioStreamRef.current?.setActive(false, false);
+        audioStreamRef.current?.setActive(false, false, resolvePartialIntervalMs());
         if (micOnRef.current) setVoiceHint("聆听中");
       } else {
         teardownAudio({ graceful: false, stoppingTask: true });
       }
     },
-    [clearBargeInState, clearPendingUtterance, clearRecognized, clearUserSpeaking, teardownAudio],
+    [
+      clearBargeInState,
+      clearPendingUtterance,
+      clearRecognized,
+      clearUserSpeaking,
+      resolvePartialIntervalMs,
+      teardownAudio,
+    ],
   );
 
   const hasLiveCapture = useCallback(
@@ -318,8 +339,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
 
   // Report both active-run state and actual TTS playback state to the audio gate.
   useEffect(() => {
-    audioStreamRef.current?.setActive(isRunning, ttsSpeaking);
-  }, [isRunning, ttsSpeaking]);
+    audioStreamRef.current?.setActive(isRunning, ttsSpeaking, resolvePartialIntervalMs());
+  }, [isRunning, resolvePartialIntervalMs, ttsSpeaking]);
 
   const markUtteranceSettled = useCallback((utteranceId?: string) => {
     if (utteranceId) {
@@ -814,7 +835,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           const running = Boolean(
             statusRef.current?.active && statusRef.current?.state === "running",
           );
-          handle?.setActive(running, ttsSpeakingRef.current);
+          handle?.setActive(running, ttsSpeakingRef.current, resolvePartialIntervalMs());
           setVoiceHint("聆听中");
         } else {
           teardownAudio({ graceful: false });

@@ -20,6 +20,7 @@ import {
   buildUiAuthHeaders,
   buildWsProtocols,
   DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
+  LOCAL_AUDIO_PARTIAL_INTERVAL_MS,
   MySkyHudClient,
   UI_TOKEN_HEADER,
   WS_SUBPROTOCOL,
@@ -806,7 +807,7 @@ test("HUD mood and brief text surface barge-in cleanly without regressing existi
       voiceActive: true,
       voiceHint: BARGE_IN_VOICE_HINT,
     }),
-    "打断中，请说纠偏…",
+    "已暂停，请直接说要改什么…",
   );
   assert.equal(
     deriveBriefText({
@@ -824,8 +825,8 @@ test("HUD mood and brief text surface barge-in cleanly without regressing existi
     }),
     "点下面…",
   );
-  assert.equal(BARGE_IN_DRAFT_HINT, "已打断，确认后回车纠偏");
-  assert.equal(STEER_SENT_TOAST, "已发送纠偏");
+  assert.equal(BARGE_IN_DRAFT_HINT, "已暂停，改好后按回车发送");
+  assert.equal(STEER_SENT_TOAST, "已发送新指令");
 });
 
 test("MySkyHudClient sends exact duplex steer/barge_in/resume wire payloads", () => {
@@ -1262,7 +1263,7 @@ test("native audio applied_steer deduplicates steer/resume, respects stop/suppre
     }),
     "draft",
   );
-  assert.equal(STEER_APPLIED_TOAST, "已接收纠偏");
+  assert.equal(STEER_APPLIED_TOAST, "已按新指令调整");
 
   // 5. Graceful mic-off drain window + AudioStreamHandle wire parsing for `applied_steer: true` / `native_audio: true`:
   //    receives final, clears local bargeInActive, sends ZERO `task.steer` and ZERO `task.resume`.
@@ -3037,6 +3038,8 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
   feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 1);
   feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 2);
   assert.equal(feed.length, 1);
+  feed = appendDialogueEntry(feed, { role: "assistant", text: "已按新指令调整：打开浏览器", tone: "action" }, 3);
+  assert.equal(feed.length, 1);
   feed = appendDialogueEntry(feed, { role: "assistant", text: "已实时纠偏：打开浏览器", tone: "action" }, 3);
   assert.equal(feed.length, 1);
   feed = appendDialogueEntry(feed, { role: "assistant", text: "点击 (300, 400)", tone: "action", step: 1 }, 4);
@@ -3059,6 +3062,7 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
 
   // AudioStreamHandle.setActive sends default streaming partial_interval_ms so live ASR partials work out of the box.
   assert.equal(DEFAULT_AUDIO_PARTIAL_INTERVAL_MS, 450);
+  assert.equal(LOCAL_AUDIO_PARTIAL_INTERVAL_MS, 250);
   const OrigWS = globalThis.WebSocket;
   const sentAudioFrames = [];
   class FakeAudioWS {

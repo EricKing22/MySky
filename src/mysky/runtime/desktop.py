@@ -585,6 +585,7 @@ def doctor_checks() -> dict[str, Any]:
         "platform": system,
         "python": sys.version.split()[0],
         "mss_installed": _has_module("mss"),
+        "sherpa_onnx_installed": _has_module("sherpa_onnx"),
     }
     if not checks["mss_installed"]:
         warnings.append(

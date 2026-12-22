@@ -44,7 +44,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
-from .audio import AudioGatePipeline
+from .audio import ASRBackend, AudioGatePipeline, AudioStreamSession, SenseVoiceLocalASRBackend
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
 from .config import (
@@ -68,7 +68,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 WorkMode = Literal["continuous", "step"]
-VoiceChannel = Literal["gateway", "off"]
+VoiceChannel = Literal["local", "gateway", "off"]
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 AuthTokenSource = Literal["none", "env", "user", "cleared"]
 WsScope = Literal["hud", "audio"]
@@ -327,7 +327,14 @@ class UiSettings(BaseModel):
     @classmethod
     def from_app_settings(cls, cfg: AppSettings) -> UiSettings:
         token = cfg.gateway.auth_token.strip()
+        raw_voice_ch = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
+        voice_channel: VoiceChannel = "gateway"
+        if raw_voice_ch == "local":
+            voice_channel = "local"
+        elif raw_voice_ch == "off":
+            voice_channel = "off"
         return cls(
+            voice_channel=voice_channel,
             safety_mode=cfg.safety.mode,
             takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
             gateway_url=cfg.gateway_url,
@@ -821,11 +828,15 @@ class UiControlHub:
         virtual_runtime: bool = False,
         runtime_factory: Callable[[], DesktopRuntime] | None = None,
         trace_verbose: bool | None = None,
+        local_asr: ASRBackend | None = None,
     ) -> None:
         self._base_settings = base_settings
         self._store = store
         self._virtual_runtime = virtual_runtime
         self._runtime_factory = runtime_factory
+        self._local_asr_override = local_asr
+        self._local_asr: ASRBackend | None = None
+        self._local_asr_lock = asyncio.Lock()
         self._trace_verbose = (
             _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
         )
@@ -1014,6 +1025,27 @@ class UiControlHub:
     @property
     def audio_settings(self) -> AudioSettings:
         return self._base_settings.audio
+
+    async def get_local_asr(self) -> ASRBackend:
+        """Return the cached on-device ASR backend, loading SenseVoice on first use."""
+        if self._local_asr_override is not None:
+            return self._local_asr_override
+        async with self._local_asr_lock:
+            if self._local_asr is not None:
+                return self._local_asr
+            cfg = self._base_settings.audio
+            backend = SenseVoiceLocalASRBackend(
+                model_dir=cfg.local_asr_model_dir,
+                language=cfg.local_asr_language,
+                num_threads=cfg.local_asr_threads,
+            )
+            try:
+                await backend.ensure_ready()
+            except Exception:
+                await backend.close()
+                raise
+            self._local_asr = backend
+            return backend
 
     def native_audio_active(self) -> bool:
         ctrl = self._controller
@@ -1506,7 +1538,7 @@ class UiControlHub:
                             "type": "notice",
                             "kind": "action",
                             "step": self._step,
-                            "text": f"已实时纠偏：{steered_text}",
+                            "text": f"已按新指令调整：{steered_text}",
                             "ok": True,
                         }
                     )
@@ -1658,7 +1690,7 @@ class UiControlHub:
                 "type": "notice",
                 "kind": "action",
                 "step": self._step,
-                "text": f"已实时纠偏：{clean}",
+                "text": f"已按新指令调整：{clean}",
                 "ok": True,
             }
         )
@@ -1788,6 +1820,11 @@ class UiControlHub:
 
     async def close(self) -> None:
         await self.stop_goal("shutdown")
+        if self._local_asr is not None:
+            asr_to_close = self._local_asr
+            self._local_asr = None
+            with contextlib.suppress(Exception):
+                await asr_to_close.close()
 
 
 _SETTINGS_CONFLICT_DETAILS: dict[str, str] = {
@@ -2363,8 +2400,64 @@ async def _relay_audio_streams(
         await asyncio.gather(t_up, t_down, return_exceptions=True)
 
 
+async def _run_local_asr_loop(
+    ws: WebSocket,
+    send_lock: asyncio.Lock,
+    ctx: _UiAppContext,
+) -> None:
+    """Run streaming VAD + on-device SenseVoice ASR completely locally with zero network hop."""
+    audio_cfg = ctx.hub.audio_settings
+    sample_rate = audio_cfg.sample_rate
+    try:
+        local_asr = await ctx.hub.get_local_asr()
+    except Exception as exc:
+        detail = str(exc).strip() or f"本机语音识别未就绪（{type(exc).__name__}）"
+        await _send_audio_json(ws, send_lock, {"type": "audio.error", "detail": detail})
+        return
+
+    gate = AudioGatePipeline(settings=audio_cfg)
+
+    async def _send_locked(payload: dict[str, Any]) -> None:
+        await _send_audio_json(ws, send_lock, payload)
+
+    runner = AudioStreamSession(send_json=_send_locked, asr=local_asr, sample_rate=sample_rate)
+    await _send_audio_json(
+        ws,
+        send_lock,
+        {
+            "type": "audio.ready",
+            "sample_rate": sample_rate,
+            "native_audio": False,
+            "asr_mode": "local",
+        },
+    )
+    try:
+        while True:
+            pkt = await ws.receive()
+            if pkt.get("type") == "websocket.disconnect":
+                return
+            events: list[Any] = []
+            if pkt.get("text") is not None:
+                try:
+                    ctrl = json.loads(pkt["text"])
+                except ValueError:
+                    ctrl = {}
+                if isinstance(ctrl, dict):
+                    if ctrl.get("type") == "reset":
+                        runner.on_reset()
+                    events = _apply_local_audio_control(gate, ctrl)
+            elif pkt.get("bytes") is not None:
+                events = gate.push_pcm16(pkt["bytes"])
+            for ev in events:
+                await runner.emit(ev, active=gate.active)
+    except WebSocketDisconnect:
+        return
+    finally:
+        await runner.close()
+
+
 async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
-    """Authenticated bidirectional proxy between HUD microphone PCM and native/gateway audio."""
+    """Authenticated bidirectional proxy between HUD microphone PCM and local/native/gateway audio."""
     ok, code, subprotocol = _verify_ws_caller(ws, "audio", ctx)
     if not ok:
         await ws.close(code=code)
@@ -2380,6 +2473,9 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
     native_utt_prefix = f"native-{secrets.token_hex(4)}-"
     ctx.hub.register_audio_client(ws, send_lock)
     try:
+        if ui_cfg.voice_channel == "local":
+            await _run_local_asr_loop(ws, send_lock, ctx)
+            return
         upstream_connected = False
         try:
             ws_conn = _build_upstream_audio_conn(ui_cfg)
@@ -2503,6 +2599,7 @@ def create_ui_app(
     dist_dir: pathlib.Path | None = None,
     ui_token: str | None = None,
     trace_verbose: bool | None = None,
+    local_asr: ASRBackend | None = None,
 ) -> FastAPI:
     """Create the local FastAPI + WebSocket UI daemon app for the MySky desktop shell."""
     base_cfg = settings or AppSettings.from_env()
@@ -2522,6 +2619,7 @@ def create_ui_app(
         virtual_runtime=virtual_runtime,
         runtime_factory=runtime_factory,
         trace_verbose=trace_verbose,
+        local_asr=local_asr,
     )
     ctx = _UiAppContext(
         store=store,
@@ -2536,9 +2634,21 @@ def create_ui_app(
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> Any:
         register_macos_main_loop()
+        prewarm_task: asyncio.Task[None] | None = None
+        if store.get().voice_channel == "local":
+
+            async def _prewarm_local_asr() -> None:
+                with contextlib.suppress(Exception):
+                    await hub.get_local_asr()
+
+            prewarm_task = asyncio.create_task(_prewarm_local_asr())
         try:
             yield
         finally:
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await prewarm_task
             await hub.close()
 
     app = FastAPI(title="MySky Local UI Daemon", version=__version__, lifespan=_lifespan)

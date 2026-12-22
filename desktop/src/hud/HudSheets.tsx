@@ -39,7 +39,7 @@ const VOICE_PHASE_TAGS: Record<VoiceActivityPhase, string> = {
   connecting: "连接中",
   listening: "聆听中",
   speaking: "收音中",
-  barge_in: "打断纠偏",
+  barge_in: "已暂停",
 };
 
 export function HudSheets(props: HudSheetsProps) {

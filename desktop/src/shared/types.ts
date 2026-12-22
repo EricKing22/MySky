@@ -1,5 +1,5 @@
 export type WorkMode = "continuous" | "step";
-export type VoiceChannel = "gateway" | "off";
+export type VoiceChannel = "local" | "gateway" | "off";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
 export type ActionFormat = "skydive_17" | "json";

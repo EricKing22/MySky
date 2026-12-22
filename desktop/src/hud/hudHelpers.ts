@@ -496,7 +496,7 @@ export function deriveBriefText(params: {
   if (params.toastText) return params.toastText;
   if (params.lastRecognized) return params.lastRecognized;
   if (params.statusActive && params.statusBargeIn) {
-    return params.bargeInText || "打断中，请说纠偏…";
+    return params.bargeInText || "已暂停，请直接说要改什么…";
   }
   if (params.engineState === "waiting_user") return "等待回复";
   if (params.statusActive) return params.noticeText || "处理中…";
@@ -566,8 +566,9 @@ export function appendDialogueEntry(
     last &&
     last.role === "user" &&
     next.role === "assistant" &&
-    clean.startsWith("已实时纠偏：") &&
-    clean.slice("已实时纠偏：".length).trim() === last.text
+    ((clean.startsWith("已按新指令调整：") &&
+      clean.slice("已按新指令调整：".length).trim() === last.text) ||
+      (clean.startsWith("已实时纠偏：") && clean.slice("已实时纠偏：".length).trim() === last.text))
   ) {
     return prev as DialogueEntry[];
   }

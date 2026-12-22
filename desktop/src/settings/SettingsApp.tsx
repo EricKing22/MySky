@@ -520,12 +520,24 @@ function SettingsEditor({
           <section className="pref-group">
             <h2>语音与反馈</h2>
             <div className="pref-list">
-              <SwitchRow
-                title="启用语音输入"
-                desc="点击悬浮胶囊麦克风直接口述指令"
-                checked={voiceEnabled}
-                onChange={(on) => update({ voice_channel: on ? "gateway" : "off" })}
-              />
+              <div className="pref-row">
+                <span className="pref-copy">
+                  <span className="pref-title">语音识别方式</span>
+                  <span className="pref-desc">
+                    本机模式约 30–50ms 实时出字、不占远端显卡；远端网关适合中英混说高精度场景
+                  </span>
+                </span>
+                <select
+                  className="pref-select"
+                  aria-label="语音识别方式"
+                  value={draft.voice_channel}
+                  onChange={(e) => update({ voice_channel: e.target.value as VoiceChannel })}
+                >
+                  <option value="local">本机极速识别（SenseVoice）</option>
+                  <option value="gateway">远端网关识别</option>
+                  <option value="off">关闭语音输入</option>
+                </select>
+              </div>
               {voiceEnabled && (
                 <SwitchRow
                   className="conditional"

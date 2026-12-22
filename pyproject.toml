@@ -28,6 +28,9 @@ desktop = [
   "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
   "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
 ]
+local-asr = [
+  "sherpa-onnx>=1.10.0",
+]
 dev = [
   "mypy>=1.11.0",
   "pre-commit>=3.7.0",

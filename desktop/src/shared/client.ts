@@ -11,6 +11,7 @@ export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
 export const WS_SUBPROTOCOL = "mysky.ui.v1";
 export const WS_TICKET_PREFIX = "mysky-ticket.";
 export const DEFAULT_AUDIO_PARTIAL_INTERVAL_MS = 450;
+export const LOCAL_AUDIO_PARTIAL_INTERVAL_MS = 250;
 
 /**
  * Resolve same-origin daemon endpoints and UI token cleanly for both Electron and browser tabs.

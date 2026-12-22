@@ -1515,7 +1515,7 @@ async def test_ui_hub_barge_in_resume_steer_confirm_yield_idle_fallback_and_prob
                 assert any(
                     e.get("type") == "notice"
                     and e.get("kind") == "action"
-                    and e.get("text") == f"已实时纠偏：{steer_text}"
+                    and e.get("text") == f"已按新指令调整：{steer_text}"
                     for e in ev_done
                 )
                 assert any(e.get("type") == "notice" and e.get("kind") == "done" for e in ev_done)
@@ -2345,3 +2345,91 @@ def test_overlay_static_page_route_served(tmp_path: pathlib.Path) -> None:
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
         assert "overlay" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_ui_local_voice_channel_streams_without_upstream_gateway(
+    tmp_path: pathlib.Path,
+) -> None:
+    import socket
+    from dataclasses import replace
+
+    # Reserve and immediately release an ephemeral loopback port to guarantee zero upstream listener.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    cfg = replace(
+        AppSettings(),
+        gateway_url=f"ws://127.0.0.1:{closed_port}/ws/session",
+        audio=replace(AppSettings().audio, partial_interval_ms=250),
+    )
+    app = create_ui_app(
+        cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_ok",
+        ui_token="tok-local",
+        local_asr=MockASRBackend(["打开", "打开浏览器"]),
+    )
+    cur = app.state.mysky_ui_store.get()
+    app.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur.revision, voice_channel="local")
+    )
+
+    with TestClient(app) as client:
+        tk = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-local"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "audio.ready"
+            assert ready["asr_mode"] == "local"
+            ws.send_json({"type": "state", "active": False, "partial_interval_ms": 250})
+            pcm = (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500).astype("<i2").tobytes()
+            ws.send_bytes(pcm)
+            ws.send_json({"type": "flush"})
+            msgs: list[dict[str, Any]] = []
+            for _ in range(5):
+                ev = ws.receive_json()
+                msgs.append(ev)
+                if ev.get("type") == "transcript.final":
+                    break
+        types = [m["type"] for m in msgs]
+        assert "speech_start" in types
+        assert "transcript.partial" in types
+        assert msgs[-1]["type"] == "transcript.final"
+        assert msgs[-1]["text"] == "打开浏览器"
+
+    # Missing model directory surfaces an explicit audio.error rather than hanging or crashing.
+    missing_cfg = replace(
+        cfg,
+        audio=replace(cfg.audio, local_asr_model_dir=str(tmp_path / "missing_models")),
+    )
+    app_missing = create_ui_app(
+        missing_cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_missing",
+        ui_token="tok-missing",
+    )
+    cur2 = app_missing.state.mysky_ui_store.get()
+    app_missing.state.mysky_ui_store.update(
+        UiSettingsPatch(expected_revision=cur2.revision, voice_channel="local")
+    )
+    with TestClient(app_missing) as client:
+        tk2 = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-missing"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk2}"],
+        ) as ws:
+            err = ws.receive_json()
+            assert err["type"] == "audio.error"
+            assert err.get("detail")
