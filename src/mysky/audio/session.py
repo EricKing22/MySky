@@ -110,10 +110,8 @@ class AudioStreamSession:
                 self._finalized_chunks = {k for k in self._finalized_chunks if k[0] >= cutoff}
             if self._pending_partial is not None:
                 pend_ev, _ = self._pending_partial
-                if (
-                    (pend_ev.utterance_id, pend_ev.chunk_index) == key
-                    or pend_ev.utterance_id < ev.utterance_id
-                ):
+                pend_key = (pend_ev.utterance_id, pend_ev.chunk_index)
+                if pend_key == key or pend_ev.utterance_id < ev.utterance_id:
                     self._pending_partial = None
             if self._active_partial_key == key:
                 self._retire_partial_task()
