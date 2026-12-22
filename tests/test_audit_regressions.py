@@ -113,7 +113,7 @@ async def test_cancel_during_inflight_inference_and_wait_prevents_click_and_unbl
 @pytest.mark.asyncio
 async def test_protected_window_switch_and_first_turn_takeover_prevent_click() -> None:
     planner_a = _SlowGatePlanner(DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)))
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
     server, task, port = await _run_with_server(create_gateway_app(cfg, planner=planner_a))
     try:
         rt = VirtualDesktopRuntime()
@@ -583,7 +583,7 @@ async def test_focus_switch_and_pointer_move_during_confirm_callback_block_dispa
         async def plan(self, ctx: Any) -> PlannerResult:
             return PlannerResult(action=risky_hotkey, latency_ms=1.0, model=self.model_name)
 
-    cfg = AppSettings(safety=SafetySettings(mode="supervised"))
+    cfg = AppSettings(safety=SafetySettings(mode="supervised", takeover_mouse_threshold_px=40))
     server, task, port = await _run_with_server(
         create_gateway_app(cfg, planner=_SingleRiskyPlanner())
     )
@@ -681,7 +681,11 @@ async def test_final_read_cancel_or_focus_and_wait_pointer_move_prevent_click(ca
         if case == "wait-move"
         else [DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))]
     )
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=len(actions)))
+    cfg = AppSettings(
+        safety=SafetySettings(
+            mode="autonomous", max_steps=len(actions), takeover_mouse_threshold_px=40
+        )
+    )
     server, task, port = await _run_with_server(
         create_gateway_app(cfg, planner=ScriptedPlanner(actions=actions))
     )
@@ -741,7 +745,9 @@ async def test_task_cancel_window_read_takeover_and_immediate_restart_safety() -
                 assert release.wait(3.0)
             return super().pointer_position()
 
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", max_steps=1, takeover_mouse_threshold_px=40)
+    )
     server, task, port = await _run_with_server(
         create_gateway_app(
             cfg,
@@ -888,7 +894,7 @@ async def test_post_move_takeover_and_multi_monitor_expected_pointer() -> None:
 
     # Human takeover during post-MOVE readback must never poison the baseline; control succeeds.
     loop = asyncio.get_running_loop()
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
     actions = [
         DesktopAction(kind=ActionKind.MOVE, target=NormCoord(700, 500)),
         DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
@@ -1021,7 +1027,9 @@ async def test_overlapping_cancelled_worker_cannot_overwrite_new_goal_baseline(
             pass
 
     rt = _OverlapDesktop()
-    ctrl = MySkyController(rt, AppSettings(safety=SafetySettings(mode="autonomous")))
+    ctrl = MySkyController(
+        rt, AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    )
     async with websockets.serve(_server, "127.0.0.1", 0) as srv:
         url = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
         old_task = asyncio.create_task(ctrl.run_goal("old", gateway_url=url))
@@ -1127,7 +1135,7 @@ async def test_screen_bounds_query_runs_before_final_safety_check_and_reuses_sin
                 assert release.wait(4.0)
             return super().screen_bounds()
 
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
     rt = _BoundsPauseDesktop()
     ctrl = MySkyController(rt, cfg)
     orig_safe_dispatch = ctrl._safe_dispatch_sync
@@ -1257,7 +1265,7 @@ async def test_x11_post_mousemove_recheck_blocks_click_and_scroll_on_cancel_focu
 
     rt = _X11Adapter()
     rt.system = "linux"
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
     ctrl = MySkyController(rt, cfg)
 
     def _fake_run(argv: list[str], **_kw: Any) -> Any:
@@ -1318,7 +1326,9 @@ async def test_linux_direct_type_and_macos_quartz_unicode_fail_closed() -> None:
         def pointer_position(self) -> tuple[int, int] | None:
             return screen.pointer_position()
 
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", max_steps=1, takeover_mouse_threshold_px=40)
+    )
     server, task, port = await _run_with_server(
         create_gateway_app(
             cfg,
@@ -1516,7 +1526,7 @@ async def test_x11_late_human_takeover_during_post_move_foreground_query_blocks_
 
     rt = _LateMoveDesktop()
     rt.system = "linux"
-    cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
     ctrl = MySkyController(rt, cfg)
 
     def _fake_run(argv: list[str], **_kw: Any) -> Any:
@@ -3168,7 +3178,9 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
         ([(-147, 120), (-128, 120), (-108, 120)], True),
     ):
         rt_tr = _TravelRt(seq[1:])
-        cfg_tr = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=1))
+        cfg_tr = AppSettings(
+            safety=SafetySettings(mode="autonomous", max_steps=1, takeover_mouse_threshold_px=40)
+        )
         ctrl_tr = MySkyController(rt_tr, cfg_tr)
         g_tr = SafetyGuard(cfg_tr.safety)
         g_tr.record_dispatched_pointer((-128, 120))
@@ -3372,13 +3384,13 @@ async def test_issue9_macos_hud_focus_handoff_settle_and_fail_closed(mode: str) 
             ),
             DesktopAction(kind=ActionKind.DONE),
         ]
-        cfg = AppSettings(safety=SafetySettings(mode="supervised"))
+        cfg = AppSettings(safety=SafetySettings(mode="supervised", takeover_mouse_threshold_px=40))
     else:
         actions = [
             DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
             DesktopAction(kind=ActionKind.DONE),
         ]
-        cfg = AppSettings(safety=SafetySettings(mode="autonomous"))
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
 
     def _on_confirm(_act: DesktopAction, _why: str) -> bool:
         state["confirmed"] = True
@@ -5528,7 +5540,9 @@ async def test_macos_open_app_prepares_before_safety_and_cancels_zero_subprocess
 
 
 def test_safety_guard_reset_loop_state_preserves_pointer_and_policy() -> None:
-    guard = SafetyGuard(SafetySettings(mode="supervised", loop_repeat_limit=3))
+    guard = SafetyGuard(
+        SafetySettings(mode="supervised", loop_repeat_limit=3, takeover_mouse_threshold_px=40)
+    )
     guard.record_dispatched_pointer((500, 500))
     click = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
 

@@ -630,7 +630,7 @@ async def test_duplex_retry_preserves_asr_across_multiple_retries_or_audio_witho
         assert ws_count[0] == 1
         assert len(seen_turns) == 3
         assert seen_turns[0]["audio"] is True
-        assert "Target OS: linux" in seen_turns[0]["user_text"]
+        assert "Target OS: Linux" in seen_turns[0]["user_text"]
         if emit_asr:
             assert seen_turns[1]["audio"] is False
             assert seen_turns[2]["audio"] is False

@@ -63,6 +63,21 @@ def normalize_key_name(key: str) -> str:
     return _KEY_ALIASES.get(cleaned, cleaned)
 
 
+def format_platform_os_label(platform_os: str) -> str:
+    """Normalize raw OS identifiers (e.g. `darwin`) into model-clear labels (`macOS`/`Linux`/`Windows`)."""
+    cleaned = (platform_os or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if low in {"darwin", "macos", "osx", "mac"}:
+        return "macOS"
+    if low in {"linux", "x11", "ubuntu", "debian", "fedora", "arch"}:
+        return "Linux"
+    if low in {"windows", "win32", "win"}:
+        return "Windows"
+    return cleaned
+
+
 def clamp_scroll(value: int) -> int:
     """Clamp scroll wheel delta to the canonical cross-platform `[-20, 20]` range."""
     return max(-SCROLL_DELTA_LIMIT, min(SCROLL_DELTA_LIMIT, int(value)))

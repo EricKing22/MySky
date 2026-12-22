@@ -573,7 +573,7 @@ function SettingsEditor({
               )}
               <SwitchRow
                 title="我动鼠标时自动暂停"
-                desc="接管鼠标后立即让出控制权"
+                desc="默认关闭；开启后，检测到移动鼠标将立即暂停并交还控制权"
                 checked={draft.takeover_guard}
                 onChange={(takeover_guard) => update({ takeover_guard })}
               />

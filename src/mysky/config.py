@@ -276,7 +276,7 @@ class SafetySettings:
         "com.bitwarden.",
     )
     loop_repeat_limit: int = 3
-    takeover_mouse_threshold_px: int = 40
+    takeover_mouse_threshold_px: int = 0
     max_steps: int = 20
     noop_settle_limit: int = 2
 
@@ -298,12 +298,14 @@ class SafetySettings:
             parsed_bids = tuple(b.strip().lower() for b in extra_bids.split(",") if b.strip())
             if parsed_bids:
                 bundle_ids = parsed_bids
+        raw_takeover_px = _env_int("MYSKY_TAKEOVER_PX", 0)
+        takeover_px = 0 if raw_takeover_px <= 0 else max(10, raw_takeover_px)
         return cls(
             mode=mode,
             protected_titles=titles,
             protected_bundle_ids=bundle_ids,
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
-            takeover_mouse_threshold_px=max(10, _env_int("MYSKY_TAKEOVER_PX", 40)),
+            takeover_mouse_threshold_px=takeover_px,
             max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
             noop_settle_limit=max(1, _env_int("MYSKY_NOOP_SETTLE_LIMIT", 2)),
         )

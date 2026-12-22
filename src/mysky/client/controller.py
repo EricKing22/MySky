@@ -220,6 +220,9 @@ class _GoalLoopState:
     duplex_mode: str = ""
     receipts: list[ExecutionReceipt] = field(default_factory=list)
     consecutive_noops: int = 0
+    consecutive_static_waits: int = 0
+    last_static_wait_digest: str = ""
+    wait_screen_changed: bool = False
     succeeded_mutating_steps: int = 0
     title_reobserve_count: int = 0
     force_reobserve: bool = False
@@ -1159,6 +1162,8 @@ class MySkyController:
         source_app = frame.pre_window_app if frame.pre_handoff_target_id else frame.window_app
         return (pre_target[0], pre_target[1], source_app)
 
+    _STATIC_WAIT_SETTLE_LIMIT = 3
+
     def _check_pointer_takeover(
         self,
         guard: SafetyGuard,
@@ -1167,6 +1172,9 @@ class MySkyController:
         ptr_before: tuple[int, int] | None = None,
         ptr_after: tuple[int, int] | None = None,
     ) -> str | None:
+        threshold_px = self.settings.safety.takeover_mouse_threshold_px
+        if threshold_px <= 0:
+            return None
         for sample_ptr in (ptr_before, ptr_after):
             if guard.detect_human_takeover(sample_ptr):
                 return "Human pointer takeover detected; yielding control"
@@ -1177,7 +1185,7 @@ class MySkyController:
                     ptr_samples[j][0] - ptr_samples[i][0],
                     ptr_samples[j][1] - ptr_samples[i][1],
                 )
-                if drift_px >= self.settings.safety.takeover_mouse_threshold_px:
+                if drift_px >= threshold_px:
                     return f"blocked: pointer moved {drift_px:.0f}px during pre-dispatch check"
         return None
 
@@ -1995,6 +2003,8 @@ class MySkyController:
             merged_goal = f"{state.goal} | {clean}"
             state.goal = merged_goal[-2000:] if len(merged_goal) > 2000 else merged_goal
         state.consecutive_noops = 0
+        state.consecutive_static_waits = 0
+        state.last_static_wait_digest = ""
         state.title_reobserve_count = 0
         state.reobserve_identity = None
         state.force_reobserve = True
@@ -2203,6 +2213,9 @@ class MySkyController:
             return None
         finally:
             self._reset_barge_in_ephemeral_state(state)
+            state.consecutive_static_waits = 0
+            state.last_static_wait_digest = ""
+            state.wait_screen_changed = False
             state.drain_stale_wire = True
             self._drain_audio_errors_before(state, state.last_transcript_wire_seq)
 
@@ -2219,6 +2232,8 @@ class MySkyController:
         merged_goal = f"{state.goal} | {steering_text}"
         state.goal = merged_goal[-2000:] if len(merged_goal) > 2000 else merged_goal
         state.consecutive_noops = 0
+        state.consecutive_static_waits = 0
+        state.last_static_wait_digest = ""
         state.title_reobserve_count = 0
         state.reobserve_identity = None
         state.force_reobserve = True
@@ -2250,6 +2265,9 @@ class MySkyController:
     ) -> ControllerRunSummary | None:
         """Process any pending barge-in pause and/or live steering updates before continuing."""
         state.prefetched_proposal = None
+        state.consecutive_static_waits = 0
+        state.last_static_wait_digest = ""
+        state.wait_screen_changed = False
         while not state.token.is_cancelled():
             native_steer = state.token.consume_native_steer_applied()
             if native_steer is not None:
@@ -2530,6 +2548,7 @@ class MySkyController:
                 if frame.digest == state.last_pushed_digest:
                     continue
                 state.last_pushed_digest = frame.digest
+                state.wait_screen_changed = True
                 await self._ws_send_json(
                     ws,
                     state,
@@ -2749,6 +2768,7 @@ class MySkyController:
         step: int,
         action_id: str,
         duration_s: float,
+        wait_start_digest: str = "",
     ) -> _StepDispatchResult | None:
         """Observe screen changes at `max_fps` during WAIT and push passive duplex frames."""
         monitor = state.token.monitor or self.monitor
@@ -2793,6 +2813,9 @@ class MySkyController:
             if frame_err is not None or not frame.window_stable:
                 continue
 
+            if wait_start_digest and frame.digest != wait_start_digest:
+                state.wait_screen_changed = True
+
             if (deadline - asyncio.get_running_loop().time()) < self._MIN_PASSIVE_WAIT_BUDGET_S:
                 continue
 
@@ -2814,11 +2837,14 @@ class MySkyController:
         action_id: str,
         action: DesktopAction,
         live_title: str,
+        wait_start_digest: str = "",
     ) -> _StepDispatchResult:
         t_wait = time.perf_counter()
         duration_s = action.duration_ms / 1000.0
         if state.supports_duplex_streaming and duration_s >= self._MIN_PASSIVE_WAIT_BUDGET_S:
-            early = await self._wait_with_passive_frames(ws, state, step, action_id, duration_s)
+            early = await self._wait_with_passive_frames(
+                ws, state, step, action_id, duration_s, wait_start_digest
+            )
         else:
             early = await self._sleep_wait_remaining(ws, state, step, duration_s)
         if early is not None:
@@ -2931,7 +2957,9 @@ class MySkyController:
             )
 
         if action.kind is ActionKind.WAIT:
-            return await self._dispatch_wait_action(ws, state, step, action_id, action, live_title)
+            return await self._dispatch_wait_action(
+                ws, state, step, action_id, action, live_title, frame.digest
+            )
 
         outcome, maybe_receipt, detail = await asyncio.to_thread(
             self._safe_dispatch_sync,
@@ -3006,14 +3034,60 @@ class MySkyController:
         step: int,
         action: DesktopAction,
         receipt: ExecutionReceipt,
+        *,
+        frame_digest: str = "",
     ) -> ControllerRunSummary | None:
-        """Update consecutive-NOOP / progress counters and settle once `noop_settle_limit` hits."""
+        """Update consecutive-NOOP / static-WAIT / progress counters and settle cleanly."""
+        if action.kind is ActionKind.WAIT:
+            state.consecutive_noops = 0
+            prefetched = state.prefetched_proposal
+            screen_changed = (
+                state.wait_screen_changed
+                or bool(
+                    frame_digest
+                    and state.last_pushed_digest
+                    and state.last_pushed_digest != frame_digest
+                )
+                or (
+                    prefetched is not None
+                    and (
+                        prefetched[0].digest != frame_digest
+                        or prefetched[2].kind is not ActionKind.WAIT
+                    )
+                )
+            )
+            state.wait_screen_changed = False
+            if receipt.ok and frame_digest and not screen_changed:
+                if frame_digest == state.last_static_wait_digest:
+                    state.consecutive_static_waits += 1
+                else:
+                    state.last_static_wait_digest = frame_digest
+                    state.consecutive_static_waits = 1
+                if state.consecutive_static_waits >= self._STATIC_WAIT_SETTLE_LIMIT:
+                    made_progress = state.succeeded_mutating_steps > 0
+                    return ControllerRunSummary(
+                        goal=state.goal,
+                        completed=made_progress,
+                        steps=step,
+                        revision=state.revision,
+                        reason="wait_settled" if made_progress else "wait_without_progress",
+                        receipts=state.receipts,
+                    )
+            else:
+                state.consecutive_static_waits = 0
+                state.last_static_wait_digest = ""
+            return None
+
         if action.kind is not ActionKind.NOOP:
             state.consecutive_noops = 0
-            if receipt.ok and action.kind not in {ActionKind.WAIT, ActionKind.ANNOTATE}:
+            state.consecutive_static_waits = 0
+            state.last_static_wait_digest = ""
+            if receipt.ok and action.kind is not ActionKind.ANNOTATE:
                 state.succeeded_mutating_steps += 1
             return None
 
+        state.consecutive_static_waits = 0
+        state.last_static_wait_digest = ""
         state.consecutive_noops += 1
         if state.consecutive_noops < self.settings.safety.noop_settle_limit:
             return None
@@ -3098,6 +3172,7 @@ class MySkyController:
                         if state.prefetched_proposal is not None:
                             frame, action_id, action = state.prefetched_proposal
                             state.prefetched_proposal = None
+                            state.wait_screen_changed = False
                         else:
                             (
                                 obs_frame,
@@ -3110,6 +3185,7 @@ class MySkyController:
                                 continue
                             assert obs_frame is not None
                             frame = obs_frame
+                            state.wait_screen_changed = False
 
                             (
                                 proposal,
@@ -3161,7 +3237,7 @@ class MySkyController:
                                 receipts=state.receipts,
                             )
                         noop_summary = self._handle_noop_outcome(
-                            state, step, action, dispatched.receipt
+                            state, step, action, dispatched.receipt, frame_digest=frame.digest
                         )
                         if noop_summary is not None:
                             if (
@@ -3170,6 +3246,25 @@ class MySkyController:
                             ):
                                 step += 1
                                 continue
+                            if state.prefetched_proposal is not None:
+                                _, pf_aid, pf_action = state.prefetched_proposal
+                                state.prefetched_proposal = None
+                                drop_receipt = ExecutionReceipt(
+                                    action_id=pf_aid,
+                                    ok=False,
+                                    detail="dropped:static_wait_settled",
+                                    blocked=False,
+                                    denied=False,
+                                )
+                                await self._ws_send_json(
+                                    ws,
+                                    state,
+                                    {
+                                        "type": "action.receipt",
+                                        **drop_receipt.to_dict(),
+                                        "action": summarize_action(pf_action),
+                                    },
+                                )
                             return noop_summary
                         step += 1
                 except BaseException:

@@ -901,8 +901,8 @@ async def test_exp2_p1_2_gateway_realtime_suppresses_hallucinations() -> None:
 @pytest.mark.asyncio
 async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done() -> None:
     """R5-P2-2: `_parse_retry_note` steers completed-screen parse retries cleanly to DONE."""
-    # Verify SKYDIVE_17_SYSTEM_PROMPT remains unchanged (no retry-note wording injected).
-    assert "If the goal is already completed on the current screen" not in SKYDIVE_17_SYSTEM_PROMPT
+    # Verify retry-note error wording stays out of SKYDIVE_17_SYSTEM_PROMPT.
+    assert "Previous output failed Skydive-17 validation" not in SKYDIVE_17_SYSTEM_PROMPT
 
     scripted_deltas: list[str] = [
         # Skydive-17 Case 1: bare URL prose -> retry emits `stop` -> ActionKind.DONE.

@@ -73,6 +73,8 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     humanizeNoticeText("Human pointer takeover detected; yielding control"),
     "检测到你移动了鼠标，已自动暂停并交还控制权。",
   );
+  assert.equal(humanizeNoticeText("wait_settled"), "画面已稳定，操作完成");
+  assert.equal(humanizeNoticeText("wait_without_progress"), "画面持续无变化，已自动停止等待。");
   assert.equal(
     humanizeNoticeText("Foreground window '1Password' is protected"),
     "前台窗口「1Password」受保护，已暂停操作。",

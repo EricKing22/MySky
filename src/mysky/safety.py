@@ -94,6 +94,8 @@ class SafetyGuard:
         return False
 
     def detect_human_takeover(self, current_pointer_px: tuple[int, int] | None) -> bool:
+        if self.settings.takeover_mouse_threshold_px <= 0:
+            return False
         if self._last_pointer_px is None or current_pointer_px is None:
             return False
         dx = current_pointer_px[0] - self._last_pointer_px[0]
