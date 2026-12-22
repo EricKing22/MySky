@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from PIL import Image, ImageDraw
 
-from ..protocol import ActionKind, DesktopAction, ExecutionReceipt
+from ..protocol import (
+    DEFAULT_AX_MAX_DEPTH,
+    ActionKind,
+    DesktopAction,
+    ExecutionReceipt,
+    FrameRecord,
+    truncate_ax_tree,
+)
 from .base import DesktopRuntime, WindowInfo
+from .macos_ax import clean_ax_label, format_ax_line, normalize_ax_rect
 
 
 @dataclass
@@ -67,6 +76,63 @@ class VirtualDesktopRuntime(DesktopRuntime):
 
     def pointer_position(self) -> tuple[int, int]:
         return self.pointer_px
+
+    def capture_ax_tree(
+        self,
+        frame: FrameRecord,
+        *,
+        max_nodes: int = 120,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
+        timeout_ms: int = 80,
+        max_chars: int = 3200,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Generate a normalized `[0, 1000]` accessibility tree for virtual canvas elements."""
+        _ = (max_depth, timeout_ms)
+        if not frame.window_stable or not frame.window_readable or max_nodes <= 0 or max_chars <= 0:
+            return ""
+        if self._is_frame_protected(
+            frame,
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+            extra_titles=(self.window_title,),
+        ):
+            return ""
+
+        bounds = (0, 0, self.width, self.height)
+        lines: list[str] = []
+
+        def _append_elem(
+            role: str, raw_label: str, rect: tuple[float, float, float, float]
+        ) -> None:
+            if len(lines) >= max_nodes:
+                return
+            box = normalize_ax_rect(rect, bounds)
+            if box is None:
+                return
+            lines.append(
+                format_ax_line(
+                    len(lines) + 1,
+                    role,
+                    box,
+                    label=clean_ax_label(raw_label),
+                )
+            )
+
+        if self.alert_banner:
+            _append_elem("text", self.alert_banner, (40.0, 46.0, float(self.width - 80), 54.0))
+        for btn in self.buttons:
+            label = f"{btn.name} ({btn.clicked_count})" if btn.clicked_count else btn.name
+            _append_elem(
+                "button",
+                label,
+                (float(btn.x1), float(btn.y1), float(btn.x2 - btn.x1), float(btn.y2 - btn.y1)),
+            )
+        if self.typed_text:
+            _append_elem("text_field", "INPUT", (340.0, 460.0, 600.0, 60.0))
+
+        return truncate_ax_tree("\n".join(lines), max_chars=max_chars)
 
     def capture_image(self) -> Image.Image:
         img = Image.new("RGB", (self.width, self.height), (18, 24, 38))

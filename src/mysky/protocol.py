@@ -15,6 +15,21 @@ PROTOCOL_VERSION = "mysky.v1"
 COORD_MIN = 0
 COORD_MAX = 1000
 SCROLL_DELTA_LIMIT = 20
+MAX_AX_TREE_CHARS = 16_000
+DEFAULT_AX_MAX_DEPTH: int = 26
+MAX_AX_MAX_DEPTH: int = 32
+DEFAULT_AX_TREE_HEADER = "Foreground UI accessibility tree (normalized [0,1000] centers):"
+_PROMPT_AX_CONTROL_MARKERS: tuple[tuple[str, str], ...] = (
+    ("<|im_start|>", "[im_start]"),
+    ("<|im_end|>", "[im_end]"),
+    ("<|endoftext|>", "[endoftext]"),
+    ("<|vision_start|>", "[vision_start]"),
+    ("<|vision_end|>", "[vision_end]"),
+    ("<|image_pad|>", "[image_pad]"),
+    ("<|video_pad|>", "[video_pad]"),
+    ("<|silent|>", "[silent]"),
+    ("<|respond|>", "[respond]"),
+)
 MODIFIER_KEYS: frozenset[str] = frozenset({"cmd", "ctrl", "alt", "shift"})
 
 # Closed set of wire-safe client rejection codes accepted in gateway session history.
@@ -144,6 +159,55 @@ def parse_non_empty_str(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProtocolError(f"Wire field '{name}' must be a non-empty string, got {value!r}")
     return value.strip()
+
+
+def truncate_ax_tree(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Normalize line endings, strip NUL bytes, reject lone surrogates, and bound to `max_chars`."""
+    if not raw or max_chars <= 0:
+        return ""
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    cap = min(max_chars, MAX_AX_TREE_CHARS)
+    cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
+    if len(cleaned) <= cap:
+        return cleaned
+    if cleaned[cap] == "\n":
+        return cleaned[:cap].rstrip()
+    clipped = cleaned[:cap]
+    last_nl = clipped.rfind("\n")
+    if last_nl > 0:
+        candidate = clipped[:last_nl].rstrip()
+        if candidate:
+            return candidate
+    return clipped.rstrip()
+
+
+def sanitize_ax_tree_for_prompt(raw: str, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Bound an AX tree for model prompts and neutralize reserved ChatML/duplex control markers."""
+    cleaned = truncate_ax_tree(raw, max_chars=max_chars)
+    if not cleaned:
+        return ""
+    for marker, replacement in _PROMPT_AX_CONTROL_MARKERS:
+        if marker in cleaned:
+            cleaned = cleaned.replace(marker, replacement)
+    return cleaned
+
+
+def parse_wire_ax_tree(raw: Any, *, max_chars: int = MAX_AX_TREE_CHARS) -> str:
+    """Validate and bound an optional wire `ax_tree` field (rejects non-str, NUL, lone surrogates)."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise ProtocolError(f"Wire field 'ax_tree' must be a string, got {type(raw).__name__}")
+    if "\x00" in raw:
+        raise ProtocolError("Wire field 'ax_tree' must not contain NUL bytes")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProtocolError("Wire field 'ax_tree' contains invalid UTF-8 surrogate") from exc
+    return truncate_ax_tree(raw, max_chars=max_chars)
 
 
 def _parse_int_field(data: dict[str, Any], name: str, default: int = 0) -> int:
@@ -476,7 +540,7 @@ class ActionProposal:
     raw_text: str = ""
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "type": "action.proposal",
             "v": PROTOCOL_VERSION,
             "session_id": self.session_id,
@@ -487,6 +551,9 @@ class ActionProposal:
             "latency_ms": round(self.latency_ms, 2),
             "model": self.model,
         }
+        if self.raw_text:
+            payload["raw_text"] = self.raw_text
+        return payload
 
 
 @dataclass(frozen=True)
@@ -525,3 +592,4 @@ class FrameRecord:
     handoff_target_id: str = ""
     pre_window_bundle_id: str = ""
     window_bundle_id: str = ""
+    ax_tree: str = ""

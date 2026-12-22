@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { LevelBars } from "../hud/Glyphs";
 import type {
   OverlayActionKind,
+  OverlayCaptionPayload,
   OverlayEvent,
   OverlayScrollDirection,
 } from "../shared/types";
@@ -18,6 +20,7 @@ interface PointerState {
   action: OverlayActionKind;
   label: string;
   errorFlash: boolean;
+  pressing: boolean;
   step?: number;
 }
 
@@ -46,13 +49,16 @@ export function OverlayApp() {
     action: "move",
     label: "",
     errorFlash: false,
+    pressing: false,
   });
   const [effects, setEffects] = useState<TransientEffect[]>([]);
+  const [caption, setCaption] = useState<OverlayCaptionPayload | null>(null);
 
   const effectSeqRef = useRef(0);
   const pointerRef = useRef(pointer);
   const pointerHideTimerRef = useRef<number | null>(null);
   const errorFlashTimerRef = useRef<number | null>(null);
+  const pressTimerRef = useRef<number | null>(null);
   const effectTimersRef = useRef<Map<number, number>>(new Map());
   const dragGlideTimerRef = useRef<number | null>(null);
 
@@ -72,6 +78,13 @@ export function OverlayApp() {
     }
   }, []);
 
+  const clearPressTimer = useCallback(() => {
+    if (pressTimerRef.current !== null) {
+      window.clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+  }, []);
+
   const clearDragGlideTimer = useCallback(() => {
     if (dragGlideTimerRef.current !== null) {
       window.clearTimeout(dragGlideTimerRef.current);
@@ -84,36 +97,56 @@ export function OverlayApp() {
       clearPointerTimer();
       pointerHideTimerRef.current = window.setTimeout(() => {
         pointerHideTimerRef.current = null;
-        setPointer((prev) => (prev.visible ? { ...prev, visible: false, errorFlash: false } : prev));
+        setPointer((prev) =>
+          prev.visible ? { ...prev, visible: false, errorFlash: false, pressing: false } : prev,
+        );
       }, Math.max(0, delayMs));
     },
     [clearPointerTimer],
   );
 
-  const pushEffect = useCallback((effect: Omit<TransientEffect, "id">, ttlMs = OVERLAY_EFFECT_TTL_MS) => {
-    const id = ++effectSeqRef.current;
-    setEffects((prev) => {
-      const next = [...prev, { ...effect, id }];
-      return next.length > OVERLAY_MAX_EFFECTS ? next.slice(next.length - OVERLAY_MAX_EFFECTS) : next;
-    });
-    const timer = window.setTimeout(() => {
-      effectTimersRef.current.delete(id);
-      setEffects((prev) => prev.filter((item) => item.id !== id));
-    }, ttlMs);
-    effectTimersRef.current.set(id, timer);
-  }, []);
+  const triggerPressPulse = useCallback(() => {
+    clearPressTimer();
+    setPointer((prev) => ({ ...prev, pressing: true }));
+    pressTimerRef.current = window.setTimeout(() => {
+      pressTimerRef.current = null;
+      setPointer((prev) => (prev.pressing ? { ...prev, pressing: false } : prev));
+    }, 185);
+  }, [clearPressTimer]);
+
+  const pushEffect = useCallback(
+    (effect: Omit<TransientEffect, "id">, ttlMs = OVERLAY_EFFECT_TTL_MS) => {
+      const id = ++effectSeqRef.current;
+      setEffects((prev) => {
+        const next = [...prev, { ...effect, id }];
+        return next.length > OVERLAY_MAX_EFFECTS
+          ? next.slice(next.length - OVERLAY_MAX_EFFECTS)
+          : next;
+      });
+      const timer = window.setTimeout(() => {
+        effectTimersRef.current.delete(id);
+        setEffects((prev) => prev.filter((item) => item.id !== id));
+      }, ttlMs);
+      effectTimersRef.current.set(id, timer);
+    },
+    [],
+  );
 
   const resetAll = useCallback(() => {
     clearPointerTimer();
     clearErrorFlashTimer();
+    clearPressTimer();
     clearDragGlideTimer();
     for (const timer of effectTimersRef.current.values()) {
       window.clearTimeout(timer);
     }
     effectTimersRef.current.clear();
-    setPointer((prev) => (prev.visible ? { ...prev, visible: false, errorFlash: false } : prev));
+    setPointer((prev) =>
+      prev.visible ? { ...prev, visible: false, errorFlash: false, pressing: false } : prev,
+    );
     setEffects([]);
-  }, [clearDragGlideTimer, clearErrorFlashTimer, clearPointerTimer]);
+    setCaption(null);
+  }, [clearDragGlideTimer, clearErrorFlashTimer, clearPointerTimer, clearPressTimer]);
 
   const handleOverlayEvent = useCallback(
     (ev: OverlayEvent) => {
@@ -121,6 +154,16 @@ export function OverlayApp() {
 
       if (ev.type === "overlay.reset") {
         resetAll();
+        return;
+      }
+
+      if (ev.type === "caption.clear") {
+        setCaption(null);
+        return;
+      }
+
+      if (ev.type === "caption.update") {
+        setCaption(ev.caption);
         return;
       }
 
@@ -133,7 +176,7 @@ export function OverlayApp() {
       if (ev.type === "pointer.result") {
         if (!ev.ok && pointerRef.current.visible) {
           const { x, y } = pointerRef.current;
-          setPointer((prev) => ({ ...prev, errorFlash: true }));
+          setPointer((prev) => ({ ...prev, errorFlash: true, pressing: false }));
           clearErrorFlashTimer();
           errorFlashTimerRef.current = window.setTimeout(() => {
             errorFlashTimerRef.current = null;
@@ -167,6 +210,8 @@ export function OverlayApp() {
         if (!target) return;
 
         clearDragGlideTimer();
+        const isClickAction =
+          ev.action === "click" || ev.action === "double_click" || ev.action === "right_click";
         setPointer({
           visible: true,
           x: target.x,
@@ -174,11 +219,13 @@ export function OverlayApp() {
           action: ev.action,
           label: ev.label,
           errorFlash: false,
+          pressing: isClickAction,
           step: ev.step,
         });
         schedulePointerHide(OVERLAY_POINTER_IDLE_MS);
 
         if (ev.action === "click" || ev.action === "double_click" || ev.action === "right_click") {
+          triggerPressPulse();
           pushEffect({ kind: ev.action, x: target.x, y: target.y });
         } else if (ev.action === "annotate") {
           pushEffect({ kind: "annotate", x: target.x, y: target.y }, 1100);
@@ -216,6 +263,7 @@ export function OverlayApp() {
       pushEffect,
       resetAll,
       schedulePointerHide,
+      triggerPressPulse,
     ],
   );
 
@@ -227,8 +275,8 @@ export function OverlayApp() {
     };
   }, [handleOverlayEvent, resetAll]);
 
-  const badgeOnLeft = pointer.x > (window.innerWidth || 1280) - 160;
-  const badgeAbove = pointer.y > (window.innerHeight || 720) - 72;
+  const badgeOnLeft = pointer.x > (window.innerWidth || 1280) - 176;
+  const badgeAbove = pointer.y > (window.innerHeight || 720) - 76;
 
   return (
     <div className="ms-ov-root" aria-hidden="true">
@@ -255,13 +303,14 @@ export function OverlayApp() {
       {effects.map((ef) => {
         if (ef.kind === "drag") return null;
         if (ef.kind === "scroll") {
+          const dir = ef.scrollDir || "down";
           return (
             <div
               key={ef.id}
-              className="ms-ov-scroll-cue"
+              className={`ms-ov-scroll-cue dir-${dir}`}
               style={{ transform: `translate3d(${ef.x}px, ${ef.y}px, 0)` }}
             >
-              <span className="ms-ov-scroll-arrow">{SCROLL_ARROWS[ef.scrollDir || "down"]}</span>
+              <span className="ms-ov-scroll-arrow">{SCROLL_ARROWS[dir]}</span>
             </div>
           );
         }
@@ -271,27 +320,70 @@ export function OverlayApp() {
             className={`ms-ov-ripple kind-${ef.kind}`}
             style={{ transform: `translate3d(${ef.x}px, ${ef.y}px, 0)` }}
           >
+            <span className="ms-ov-ring-core" />
             <span className="ms-ov-ring primary" />
             {ef.kind === "double_click" && <span className="ms-ov-ring secondary" />}
           </div>
         );
       })}
 
-      {/* Smooth auto-following AI virtual pointer */}
+      {/* Sculpted emerald Skydive-inspired AI virtual cursor */}
       <div
         className={`ms-ov-pointer${pointer.visible ? " visible" : ""}${
           pointer.errorFlash ? " error" : ""
         }`}
         style={{ transform: `translate3d(${pointer.x}px, ${pointer.y}px, 0)` }}
       >
-        <svg className="ms-ov-cursor-svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
-          <path
-            d="M3.2 2.4L19.6 10.6L12.6 12.6L10.2 19.6L3.2 2.4Z"
-            className="ms-ov-cursor-fill"
-            strokeWidth="1.65"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <span className="ms-ov-tip-halo" />
+        <div className={`ms-ov-cursor-body${pointer.pressing ? " pressing" : ""}`}>
+          <svg
+            className="ms-ov-cursor-svg"
+            width="32"
+            height="32"
+            viewBox="0 0 32 32"
+            fill="none"
+          >
+            <defs>
+              <linearGradient
+                id="msOvCursorEmerald"
+                x1="3"
+                y1="3"
+                x2="22"
+                y2="24"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="#6ee7b7" />
+                <stop offset="46%" stopColor="#10b981" />
+                <stop offset="100%" stopColor="#047857" />
+              </linearGradient>
+              <linearGradient
+                id="msOvCursorError"
+                x1="3"
+                y1="3"
+                x2="22"
+                y2="24"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="#fca5a5" />
+                <stop offset="52%" stopColor="#ef4444" />
+                <stop offset="100%" stopColor="#b91c1c" />
+              </linearGradient>
+            </defs>
+            <path
+              d="M3.1 4.1Q2.8 2.4 4.4 3.1L23.6 12.2Q25.1 12.9 23.5 13.5L16.2 15.6Q14.9 16.0 14.5 17.3L11.7 24.6Q11.1 26.2 10.4 24.6Z"
+              className="ms-ov-cursor-fill"
+              strokeWidth="1.95"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+            <path
+              d="M5.1 4.9L19.8 11.9"
+              className="ms-ov-cursor-sheen"
+              strokeWidth="1.05"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
         {pointer.label && (
           <div
             className={`ms-ov-pointer-badge${badgeOnLeft ? " left" : ""}${
@@ -299,11 +391,27 @@ export function OverlayApp() {
             }`}
           >
             <span className="ms-ov-pointer-dot" />
-            <span className="ms-ov-pointer-ai">AI</span>
+            <span className="ms-ov-pointer-ai">MySky</span>
+            <span className="ms-ov-pointer-sep" aria-hidden="true" />
             <span className="ms-ov-pointer-verb">{pointer.label}</span>
           </div>
         )}
       </div>
+
+      {/* Bottom-center live voice & AI subtitle platter */}
+      {caption && (
+        <div className="ms-ov-caption-anchor">
+          <div className={`ms-ov-caption tone-${caption.tone}`}>
+            {caption.showWave && (
+              <span className="ms-ov-caption-wave">
+                <LevelBars level={caption.audioLevel} connecting={caption.connecting} />
+              </span>
+            )}
+            <span className="ms-ov-caption-tag">{caption.tag}</span>
+            <span className="ms-ov-caption-text">{caption.text}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

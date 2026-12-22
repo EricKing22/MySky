@@ -19,6 +19,7 @@ interface SettingsDraft {
   voice_tts: boolean;
   safety_mode: SafetyMode;
   takeover_guard: boolean;
+  use_ax_tree: boolean;
   record_session: boolean;
   gateway_url: string;
   gateway_auth_token: string;
@@ -67,6 +68,7 @@ function toDraft(s: UiSettings): SettingsDraft {
     voice_tts: s.voice_tts,
     safety_mode: s.safety_mode,
     takeover_guard: s.takeover_guard,
+    use_ax_tree: Boolean(s.use_ax_tree),
     record_session: s.record_session,
     gateway_url: s.gateway_url,
     gateway_auth_token: "",
@@ -150,6 +152,7 @@ function buildSparsePatch(
   if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
   if (dirtyKeys.has("safety_mode")) patch.safety_mode = draft.safety_mode;
   if (dirtyKeys.has("takeover_guard")) patch.takeover_guard = draft.takeover_guard;
+  if (dirtyKeys.has("use_ax_tree")) patch.use_ax_tree = draft.use_ax_tree;
   if (dirtyKeys.has("record_session")) patch.record_session = draft.record_session;
   if (dirtyKeys.has("gateway_url")) {
     const trimmed = draft.gateway_url.trim();
@@ -533,9 +536,9 @@ function SettingsEditor({
                   value={draft.voice_channel}
                   onChange={(e) => update({ voice_channel: e.target.value as VoiceChannel })}
                 >
-                  <option value="local">本机极速识别（SenseVoice）</option>
+                  <option value="local">本机极速识别（默认，SenseVoice 离线）</option>
                   <option value="gateway">远端网关识别</option>
-                  <option value="off">关闭语音输入</option>
+                  <option value="off">关闭语音</option>
                 </select>
               </div>
               {voiceEnabled && (
@@ -591,6 +594,12 @@ function SettingsEditor({
                 desc="默认关闭；开启后，检测到移动鼠标将立即暂停并交还控制权"
                 checked={draft.takeover_guard}
                 onChange={(takeover_guard) => update({ takeover_guard })}
+              />
+              <SwitchRow
+                title="界面元素树（macOS AX Tree）"
+                desc="默认关闭，纯截图跨平台更通用；开启后在 macOS 上附带控件树辅助小图标定位，保存后下一轮立即生效"
+                checked={draft.use_ax_tree}
+                onChange={(use_ax_tree) => update({ use_ax_tree })}
               />
               <SwitchRow
                 title="本地录制会话轨迹"

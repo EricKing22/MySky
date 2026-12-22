@@ -35,6 +35,7 @@ export interface UiSettings {
   voice_tts: boolean;
   safety_mode: SafetyMode;
   takeover_guard: boolean;
+  use_ax_tree: boolean;
   record_session: boolean;
   gateway_url: string;
   has_auth_token: boolean;
@@ -53,6 +54,7 @@ export interface UiSettingsPatch {
   voice_tts?: boolean;
   safety_mode?: SafetyMode;
   takeover_guard?: boolean;
+  use_ax_tree?: boolean;
   record_session?: boolean;
   gateway_url?: string;
   gateway_auth_token?: string;
@@ -91,6 +93,8 @@ export interface AudioTranscriptEvent {
   audio_incomplete?: boolean;
   native_audio?: boolean;
   applied_steer?: boolean;
+  origin_run_id?: number;
+  stale_after_stop?: boolean;
   error?: string;
 }
 
@@ -116,6 +120,7 @@ export interface TraceEvent {
   model_latency_ms?: number | null;
   exec_latency_ms?: number | null;
   action?: Record<string, unknown>;
+  atomic_action?: string;
   window_app?: string;
   window_title?: string;
   ok?: boolean;
@@ -135,6 +140,7 @@ export interface ShellConfig {
   uiToken?: string;
   runtime?: "desktop" | "virtual";
   platform: string;
+  overlayEnabled?: boolean;
 }
 
 export interface HudLayout {
@@ -165,6 +171,17 @@ export type OverlayActionKind =
 
 export type OverlayScrollDirection = "up" | "down" | "left" | "right";
 
+export type OverlayCaptionTone = "speaking" | "barge_in" | "recognized" | "ask" | "done";
+
+export interface OverlayCaptionPayload {
+  tone: OverlayCaptionTone;
+  tag: string;
+  text: string;
+  showWave: boolean;
+  audioLevel: number;
+  connecting: boolean;
+}
+
 export type OverlayEvent =
   | {
       type: "pointer.action";
@@ -189,6 +206,13 @@ export type OverlayEvent =
       delayMs?: number;
     }
   | {
+      type: "caption.update";
+      caption: OverlayCaptionPayload;
+    }
+  | {
+      type: "caption.clear";
+    }
+  | {
       type: "overlay.reset";
     };
 
@@ -198,6 +222,7 @@ export interface MySkyDesktopBridge {
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   setHudIgnoreMouse?: (ignore: boolean) => void;
+  setTracePassthrough?: (ignore: boolean) => void;
   sendOverlayEvent?: (event: OverlayEvent) => void;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
@@ -220,6 +245,8 @@ export interface MySkyDesktopBridge {
     cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void,
   ) => () => void;
   onOverlayEvent?: (cb: (event: OverlayEvent) => void) => () => void;
+  onOverlayEnabled?: (cb: (enabled: boolean) => void) => () => void;
+  onTracePassthrough?: (cb: (passthrough: boolean) => void) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
 }
 

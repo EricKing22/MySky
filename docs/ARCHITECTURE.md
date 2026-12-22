@@ -13,6 +13,7 @@ src/mysky/
 ├── runtime/
 │   ├── base.py            # DesktopRuntime interface & ExecutionReceipt
 │   ├── virtual.py         # Deterministic headless PIL desktop for offline E2E testing
+│   ├── macos_ax.py        # Zero-dependency macOS AXUIElement ctypes accessibility tree extractor
 │   └── desktop.py         # Cross-platform macOS (Quartz/CoreGraphics) & Linux X11 (mss/xdotool) runtime
 ├── audio/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)

@@ -26,6 +26,7 @@ export interface HudPillProps {
   canStopTask: boolean;
   voiceActive: boolean;
   micStarting: boolean;
+  drainingReopen?: boolean;
   micOn: boolean;
   micDisabled: boolean;
   audioLevel: number;
@@ -59,6 +60,7 @@ export function HudPill(props: HudPillProps) {
     canStopTask,
     voiceActive,
     micStarting,
+    drainingReopen = false,
     micOn,
     micDisabled,
     audioLevel,
@@ -166,7 +168,14 @@ export function HudPill(props: HudPillProps) {
               className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
               onClick={onToggleVoice}
               disabled={micDisabled}
-              title={voiceActive ? "关闭麦克风 (⇧⌘M)" : "语音输入 (⇧⌘M)"}
+              aria-label={drainingReopen ? "取消重开" : voiceActive ? "关闭麦克风" : "语音输入"}
+              title={
+                drainingReopen
+                  ? "取消重开"
+                  : voiceActive
+                    ? "关闭麦克风 (⇧⌘M)"
+                    : "语音输入 (⇧⌘M)"
+              }
             >
               <VoiceGlyph size={14} />
             </button>
@@ -234,7 +243,8 @@ export function HudPill(props: HudPillProps) {
                   type="button"
                   className="ms-mini-act"
                   onClick={onToggleVoice}
-                  title="闭麦"
+                  aria-label={drainingReopen ? "取消重开" : "关闭麦克风"}
+                  title={drainingReopen ? "取消重开" : "闭麦"}
                 >
                   <DismissGlyph size={11} />
                 </button>
@@ -255,10 +265,17 @@ export function HudPill(props: HudPillProps) {
               <span className="ms-divider" />
               <button
                 type="button"
-                className="ms-mic-trigger"
+                className={`ms-mic-trigger${voiceActive ? " recording" : ""}`}
                 onClick={onToggleVoice}
                 disabled={micDisabled}
-                title="语音输入 (⇧⌘M)"
+                aria-label={drainingReopen ? "取消重开" : voiceActive ? "关闭麦克风" : "语音输入"}
+                title={
+                  drainingReopen
+                    ? "取消重开"
+                    : voiceActive
+                      ? "关闭麦克风 (⇧⌘M)"
+                      : "语音输入 (⇧⌘M)"
+                }
               >
                 <VoiceGlyph size={14} />
               </button>

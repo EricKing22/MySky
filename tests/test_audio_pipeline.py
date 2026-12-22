@@ -1245,3 +1245,182 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
             await t_race_ready
 
     asyncio.run(_exercise())
+
+
+def test_issue30_asr_hallucination_suppression_and_verbose_json_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #30: Whisper prompt-echo / hotword-list hallucinations must never execute as goals."""
+    import asyncio
+
+    from mysky.audio import (
+        AudioEvent,
+        AudioStreamSession,
+        HttpASRBackend,
+        is_asr_hallucination,
+        should_suppress_transcript,
+    )
+    from mysky.config import AudioSettings
+
+    issue30_prompt = (
+        "浏览器，Chrome，Safari，Firefox，Edge，哔哩哔哩，B站，小红书，知乎，微博，抖音，"
+        "淘宝，京东，微信，飞书，钉钉，GitHub，YouTube，Google，tab，标签页，关闭，停止，停下，打开。"
+    )
+    short_subset = "浏览器，Chrome，Safari，Firefox，Edge，哔哩哔哩"
+
+    # 1. Zero-config suppression in BOTH idle (active=False) and active (active=True) modes.
+    for sample in (issue30_prompt, short_subset):
+        assert is_asr_hallucination(sample) is True
+        assert should_suppress_transcript(sample, active=False) is True
+        assert should_suppress_transcript(sample, active=True) is True
+
+    # 2. Operator-configured MYSKY_ASR_SUPPRESS_PROMPTS splits on newlines only (never `;`)
+    #    and NEVER suppresses standalone emergency stop phrases.
+    monkeypatch.setenv(
+        "MYSKY_ASR_SUPPRESS_PROMPTS",
+        "浏览器;Chrome;打开;关闭;停止;取消;不对;Wait\n"
+        "CustomDict, AlphaTerm, BetaTerm, GammaTerm\n"
+        "Please transcribe accurately.\n"
+        "不对\nWait\n停止",
+    )
+    env_cfg = AudioSettings.from_env()
+    assert len(env_cfg.asr_suppress_prompts) == 6
+    assert (
+        is_asr_hallucination(
+            "Please transcribe accurately.", prompt_hints=env_cfg.asr_suppress_prompts
+        )
+        is True
+    )
+    assert (
+        should_suppress_transcript(
+            "AlphaTerm, BetaTerm, GammaTerm, CustomDict",
+            active=False,
+            prompt_hints=env_cfg.asr_suppress_prompts,
+        )
+        is True
+    )
+    assert (
+        is_asr_hallucination(
+            "浏览器，Chrome，打开，关闭，停止，取消", prompt_hints=env_cfg.asr_suppress_prompts
+        )
+        is True
+    )
+    for stop_word in ("不对。", "Wait.", "停止", "取消", "停一下", "stop"):
+        assert is_asr_hallucination(stop_word, prompt_hints=env_cfg.asr_suppress_prompts) is False
+        assert (
+            should_suppress_transcript(
+                stop_word, active=True, prompt_hints=env_cfg.asr_suppress_prompts
+            )
+            is False
+        )
+
+    # 3. Real multi-clause commands, app lists with verbs/negations, long dictation lists,
+    #    numeric lists, and emergency stops MUST NOT be suppressed (both with prompt_hints
+    #    containing issue30_prompt and zero-config).
+    combined_hints = (*env_cfg.asr_suppress_prompts, issue30_prompt)
+    for real_cmd in (
+        "关掉微信、淘宝、京东、微博、抖音、小红书、支付宝。",
+        "关掉微信、淘宝、京东、微博、抖音、小红书、浏览器。",
+        "退出微信、淘宝、京东、微博、抖音、小红书、浏览器。",
+        "关闭，微信、淘宝、京东、微博、抖音、小红书、浏览器。",
+        "Block Chrome, Safari, Firefox, edge, Google, YouTube, Github.",
+        "不要点击搜索微信、淘宝、京东、微博、抖音、小红书、支付宝。",
+        "微信、淘宝、京东、微博、抖音、小红书、支付宝",
+        "微信、淘宝、京东、微博、抖音、小红书、支付宝、网易、百度、谷歌、微软、苹果、美团、快手、优酷、携程、腾讯、百度。",
+        "打开微信、淘宝、京东、微博、抖音、小红书",
+        "搜索Chrome、Safari、Firefox、Edge、哔哩哔哩、B站",
+        "不要点击，Safari，Firefox，Edge，哔哩哔哩",
+        "Open Chrome, Safari, Firefox, Edge, GitHub, YouTube",
+        "Don't click bright, red, blue, green, gray, white, black, brown, yellow, pink, silver, gold, orange.",
+        "打开Chrome，进入B站，搜索具身智能，点击第一个视频，开启全屏，然后调大音量",
+        "输入 1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
+        "请打开哔哩哔哩搜索具身智能机器人",
+        "苹果，香蕉，橘子，西瓜，葡萄，草莓",
+        "停止",
+    ):
+        for hints in ((), env_cfg.asr_suppress_prompts, combined_hints):
+            assert is_asr_hallucination(real_cmd, prompt_hints=hints) is False
+            assert should_suppress_transcript(real_cmd, active=False, prompt_hints=hints) is False
+            assert should_suppress_transcript(real_cmd, active=True, prompt_hints=hints) is False
+
+    # 4. HttpASRBackend filters verbose_json segments with high no_speech_prob or compression_ratio.
+    class _Resp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    class _FakeClient:
+        def __init__(self, responses: list[dict[str, object]]) -> None:
+            self._responses = list(responses)
+
+        async def post(self, *_args: object, **_kwargs: object) -> _Resp:
+            return _Resp(self._responses.pop(0))
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _exercise_http_and_session() -> None:
+        backend = HttpASRBackend("http://127.0.0.1:8000/v1/audio/transcriptions")
+        backend._client = _FakeClient(  # type: ignore[assignment]
+            [
+                {
+                    "text": issue30_prompt,
+                    "segments": [{"no_speech_prob": 0.94, "compression_ratio": 1.4}],
+                },
+                {
+                    "text": "repeating hallucination",
+                    "segments": [{"no_speech_prob": 0.20, "compression_ratio": 3.4}],
+                },
+                {
+                    "text": "打开小红书",
+                    "segments": [{"no_speech_prob": 0.04, "compression_ratio": 1.1}],
+                },
+            ]
+        )
+        pcm = b"\x01\x02" * 800
+        assert await backend.transcribe(pcm) == ""
+        assert await backend.transcribe(pcm) == ""
+        assert await backend.transcribe(pcm) == "打开小红书"
+        await backend.close()
+
+        # 5. AudioStreamSession suppresses hallucinated partials AND finals (even truncated).
+        class _EchoAsr:
+            async def transcribe(self, _pcm: bytes, *, sample_rate: int = 16000) -> str:
+                _ = sample_rate
+                return issue30_prompt
+
+        sent: list[dict[str, object]] = []
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        session = AudioStreamSession(send_json=_send, asr=_EchoAsr(), sample_rate=16000)
+        await session.emit(
+            AudioEvent(kind="utterance_partial", pcm16=pcm, utterance_id=1), active=False
+        )
+        await session.emit(
+            AudioEvent(
+                kind="utterance_end",
+                pcm16=pcm,
+                utterance_id=1,
+                chunk_index=1,
+                truncated=True,
+            ),
+            active=False,
+        )
+        await session.emit_flushed()
+        await session.close()
+
+        assert not any(m.get("type") == "transcript.partial" for m in sent)
+        finals = [m for m in sent if m.get("type") == "transcript.final"]
+        assert len(finals) == 1
+        assert finals[0]["suppressed"] is True
+        assert finals[0]["text"] == ""
+        assert finals[0]["is_stop"] is False
+
+    asyncio.run(_exercise_http_and_session())

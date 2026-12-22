@@ -1,4 +1,11 @@
-import type { ConfirmRequest, EngineState, HudLayout, HudStatus, NoticeItem } from "../shared/types";
+import type {
+  ConfirmRequest,
+  EngineState,
+  HudLayout,
+  HudStatus,
+  NoticeItem,
+  VoiceChannel,
+} from "../shared/types";
 
 export const MAX_UTTERANCE_CHUNKS = 8;
 export const MAX_UTTERANCE_CHARS = 1200;
@@ -45,20 +52,9 @@ export const HUD_MOTION_TIMINGS = Object.freeze({
 });
 
 export type VoiceActivityPhase = "off" | "connecting" | "listening" | "speaking" | "barge_in";
-export type DialogueRole = "user" | "assistant";
-export type DialogueTone = "normal" | "action" | "ask" | "done" | "error";
-
-export interface DialogueEntry {
-  id: number;
-  role: DialogueRole;
-  text: string;
-  tone?: DialogueTone;
-  step?: number;
-}
 
 export const VOICE_SPEECH_RMS_THRESHOLD = 0.014;
 export const VOICE_SPEECH_HOLD_MS = 380;
-export const MAX_DIALOGUE_ENTRIES = 24;
 
 export const LEVEL_BAR_WEIGHTS: readonly number[] = [0.52, 0.88, 1.0, 0.78, 0.46];
 
@@ -77,6 +73,47 @@ export type VoiceFinalRoute =
 export type BargeInHoldReason = "draft" | "error";
 
 export type TextSubmitRoute = "start" | "steer" | "ignore";
+
+export type VoiceSettingsChangeAction =
+  | "none"
+  | "teardown_graceful"
+  | "teardown_immediate"
+  | "reconnect_graceful"
+  | "reconnect_immediate"
+  | "defer_reopen_switch"
+  | "defer_reopen_off";
+
+/**
+ * Pure transition policy when `settings.voice_channel` or `settings.gateway_url` updates
+ * while the HUD is running. Decouples microphone capture/routing from active barge-in pause
+ * so old capture stops immediately while any in-flight utterance drains safely and any
+ * barge-in pause or editable draft stays intact.
+ */
+export function decideVoiceSettingsChangeAction(params: {
+  prevChannel: VoiceChannel;
+  nextChannel: VoiceChannel;
+  gatewayChanged: boolean;
+  micOn: boolean;
+  micStarting: boolean;
+  drainingReopen: boolean;
+}): VoiceSettingsChangeAction {
+  const channelChanged = params.prevChannel !== params.nextChannel;
+  const affectsLiveAudio =
+    channelChanged || (params.gatewayChanged && params.nextChannel === "gateway");
+  if (!affectsLiveAudio || (!params.micOn && !params.micStarting)) {
+    return "none";
+  }
+  if (params.drainingReopen) {
+    return params.nextChannel === "off" ? "defer_reopen_off" : "defer_reopen_switch";
+  }
+  if (params.nextChannel === "off") {
+    return params.micOn ? "teardown_graceful" : "teardown_immediate";
+  }
+  if (channelChanged) {
+    return params.micOn ? "reconnect_graceful" : "reconnect_immediate";
+  }
+  return params.micOn ? "teardown_graceful" : "teardown_immediate";
+}
 
 /**
  * Pure speech-onset decision: trigger acoustic barge-in immediately when a task
@@ -134,11 +171,20 @@ export function decideVoiceFinalRoute(params: {
   hasNewerActiveSpeech?: boolean;
   bargeInRunId?: number | null;
   currentRunId?: number | null;
+  originRunId?: number | null;
+  staleAfterStop?: boolean;
 }): VoiceFinalRoute {
   if (params.isStop) {
     return "stop";
   }
   if (params.audioError) {
+    return "ignore";
+  }
+  const staleFromEndedRun =
+    Boolean(params.staleAfterStop) ||
+    (typeof params.originRunId === "number" &&
+      (!params.statusActive || params.currentRunId !== params.originRunId));
+  if (staleFromEndedRun) {
     return "ignore";
   }
   const canResumeBargeIn =
@@ -483,6 +529,23 @@ export function computeLevelBarScales(smoothedLevel: number, connecting: boolean
   });
 }
 
+const STEER_NOTICE_RE = /^已实时纠偏[：:]/;
+
+/**
+ * Keep steering acknowledgements concise when the bottom-center overlay owns spoken
+ * transcripts so the right-hand HUD never echoes the same spoken correction twice.
+ */
+export function sanitizeHudNoticeText(
+  text: string,
+  suppressVoiceTranscript?: boolean,
+): string {
+  if (!suppressVoiceTranscript || !text) return text;
+  if (STEER_NOTICE_RE.test(text.trim())) {
+    return "已实时纠偏";
+  }
+  return text;
+}
+
 export function deriveBriefText(params: {
   livePartial: string;
   toastText: string;
@@ -495,17 +558,24 @@ export function deriveBriefText(params: {
   hasPendingStart: boolean;
   voiceActive: boolean;
   voiceHint: string;
+  suppressVoiceTranscript?: boolean;
 }): string {
-  if (params.livePartial) return params.livePartial;
+  const showTranscript = !params.suppressVoiceTranscript;
+  if (showTranscript && params.livePartial) return params.livePartial;
   if (params.toastText) return params.toastText;
-  if (params.lastRecognized) return params.lastRecognized;
+  if (showTranscript && params.lastRecognized) return params.lastRecognized;
   if (params.statusActive && params.statusBargeIn) {
     return params.bargeInText || "已暂停，请直接说要改什么…";
   }
   if (params.engineState === "waiting_user") return "等待回复";
-  if (params.statusActive) return params.noticeText || "处理中…";
+  if (params.statusActive) {
+    return sanitizeHudNoticeText(params.noticeText, params.suppressVoiceTranscript) || "处理中…";
+  }
   if (params.hasPendingStart) return "发送中…";
-  if (params.voiceActive) return params.voiceHint || "聆听中";
+  if (params.voiceActive) {
+    if (!showTranscript && params.livePartial) return "收音中";
+    return params.voiceHint || "聆听中";
+  }
   return "";
 }
 
@@ -554,47 +624,12 @@ export function formatNativeAvCapability(
   };
 }
 
-export function appendDialogueEntry(
-  prev: readonly DialogueEntry[],
-  next: Omit<DialogueEntry, "id">,
-  id: number,
-): DialogueEntry[] {
-  const clean = next.text.trim();
-  if (!clean) return prev as DialogueEntry[];
-  const tone: DialogueTone = next.tone ?? "normal";
-  const last = prev[prev.length - 1];
-  if (last && last.role === next.role && last.text === clean && (last.tone ?? "normal") === tone) {
-    return prev as DialogueEntry[];
-  }
-  if (
-    last &&
-    last.role === "user" &&
-    next.role === "assistant" &&
-    ((clean.startsWith("已按新指令调整：") &&
-      clean.slice("已按新指令调整：".length).trim() === last.text) ||
-      (clean.startsWith("已实时纠偏：") && clean.slice("已实时纠偏：".length).trim() === last.text))
-  ) {
-    return prev as DialogueEntry[];
-  }
-  const entry: DialogueEntry = {
-    id,
-    role: next.role,
-    text: clean,
-    tone,
-    step: next.step,
-  };
-  const updated = [...prev, entry];
-  return updated.length > MAX_DIALOGUE_ENTRIES
-    ? updated.slice(updated.length - MAX_DIALOGUE_ENTRIES)
-    : updated;
-}
-
 export function computeHudLayout(params: {
   isOpen: boolean;
   isCollapsedActive: boolean;
   measuredHeight: number;
   hasCapabilityBadge?: boolean;
-  hasDialogueSheet?: boolean;
+  hasCollapsedAlert?: boolean;
 }): HudLayout {
   if (params.isOpen) {
     const minExpandedH = params.hasCapabilityBadge ? 90 : 58;
@@ -604,11 +639,11 @@ export function computeHudLayout(params: {
       height: Math.min(460, Math.max(minExpandedH, params.measuredHeight + 12)),
     };
   }
-  if (params.hasDialogueSheet) {
+  if (params.hasCollapsedAlert) {
     return {
       expanded: false,
-      width: 364,
-      height: Math.min(300, Math.max(50, params.measuredHeight + 12)),
+      width: 392,
+      height: Math.min(180, Math.max(96, params.measuredHeight + 12)),
     };
   }
   if (params.isCollapsedActive) {

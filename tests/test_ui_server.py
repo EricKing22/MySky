@@ -648,7 +648,11 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
             assert any(e["event"] == "step" and e["action_kind"] == "click" for e in entries)
             assert entries[-1]["event"] == "run.end" and entries[-1]["completed"] is True
 
-        # Audio WS proxy streams synthetic speech and returns final stop transcript.
+        # Audio WS proxy streams synthetic speech via gateway channel and returns final stop transcript.
+        cur_gw = ui_app.state.mysky_ui_store.get()
+        ui_app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur_gw.revision, voice_channel="gateway")
+        )
         audio_url = f"ws://127.0.0.1:{ui_port}/ws/hud-audio"
         async with websockets.connect(
             audio_url,
@@ -741,6 +745,10 @@ async def test_audio_relay_teardown_leaves_no_pending_tasks_on_cancel(
 
     for mode in ("normal", "cancel"):
         app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / mode)
+        cur_rev = app.state.mysky_ui_store.get().revision
+        app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur_rev, voice_channel="gateway")
+        )
         endpoint = next(r.endpoint for r in app.routes if getattr(r, "name", "") == "ws_hud_audio")
         fake_client = _FakeWs(app.state.mysky_ui_token)
         fake_upstream = _FakeUpstream()
@@ -1758,6 +1766,10 @@ async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallba
             runtime_factory=lambda: runtime,
             state_dir=tmp_path / "ui_native_state",
         )
+        cur_native_rev = ui_app.state.mysky_ui_store.get().revision
+        ui_app.state.mysky_ui_store.update(
+            UiSettingsPatch(expected_revision=cur_native_rev, voice_channel="gateway")
+        )
         ui_server = uvicorn.Server(
             uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
         )
@@ -1986,7 +1998,9 @@ async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
         )
         cur_rev = ui_app.state.mysky_ui_store.get().revision
         ui_app.state.mysky_ui_store.update(
-            UiSettingsPatch(expected_revision=cur_rev, voice_auto_send=False)
+            UiSettingsPatch(
+                expected_revision=cur_rev, voice_channel="gateway", voice_auto_send=False
+            )
         )
         ui_server = uvicorn.Server(
             uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
@@ -2438,6 +2452,7 @@ async def test_ui_local_voice_channel_streams_without_upstream_gateway(
 @pytest.mark.asyncio
 async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_redaction(
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     created: list[Any] = []
 
@@ -2456,6 +2471,30 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         async def close(self) -> None:
             self.closed = True
 
+    # Default voice_channel="local" automatically prewarms on lifespan startup and closes cleanly.
+    monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
+    app_default = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_prewarm_default",
+        ui_token="tok-prewarm-default",
+    )
+    with (
+        patch("mysky.ui_server.SenseVoiceLocalASRBackend", _FakeLocalBackend),
+        TestClient(app_default),
+    ):
+        for _ in range(50):
+            if created and created[0].ready:
+                break
+            await asyncio.sleep(0.01)
+        assert len(created) == 1
+        assert created[0].ready is True
+    assert created[0].closed is True
+    assert app_default.state.mysky_ui_hub._local_asr is None
+
+    # Starting in gateway mode skips startup prewarm, then switching to local triggers prewarm.
+    created.clear()
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
     app = create_ui_app(
         AppSettings(),
         virtual_runtime=True,
@@ -2576,11 +2615,19 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
     monkeypatch.setattr(desktop_mod, "probe_local_asr_status", _probe_unready)
 
+    # Default (unset MYSKY_VOICE_CHANNEL) now resolves to "local" and warns when unready.
     rep_default = desktop_mod.doctor_checks()
     assert rep_default["local_asr_ready"] is False
     assert rep_default["local_asr_detail"] == "未找到本机 SenseVoice 模型文件"
     assert seen_dirs == [custom_model_dir]
-    assert not any("local ASR" in w for w in rep_default["warnings"])
+    assert any("local ASR not ready" in w for w in rep_default["warnings"])
+
+    # Explicit gateway or off mode suppresses local ASR readiness warnings.
+    for non_local in ("gateway", "off"):
+        monkeypatch.setenv("MYSKY_VOICE_CHANNEL", non_local)
+        rep_non_local = desktop_mod.doctor_checks()
+        assert rep_non_local["local_asr_ready"] is False
+        assert not any("local ASR" in w for w in rep_non_local["warnings"])
 
     monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "local")
     rep_local_unready = desktop_mod.doctor_checks()
@@ -3090,3 +3137,1953 @@ async def test_ui_barge_in_hold_prevents_controller_auto_resume_and_isolates_run
             assert rt.buttons[0].clicked_count == 0
             await hub.stop_goal("test_done")
             await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_ui_defaults_local_voice_ax_tree_off_and_live_hot_switches(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mysky.client.controller import MySkyController
+    from mysky.config import AxTreeSettings
+    from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
+
+    monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
+    monkeypatch.delenv("MYSKY_AX_TREE_ENABLED", raising=False)
+    monkeypatch.delenv("MYSKY_GATEWAY_ACCEPT_AX_TREE", raising=False)
+
+    # 1. Defaults: voice_channel="local", use_ax_tree=False on UiSettings & AppSettings;
+    #    gateway accepts optional client AX trees by default so Settings hot-switch works.
+    default_ax = AxTreeSettings()
+    assert default_ax.enabled is False
+    assert default_ax.gateway_accept is True
+    default_ui = UiSettings()
+    assert default_ui.voice_channel == "local"
+    assert default_ui.use_ax_tree is False
+
+    app_cfg_default = AppSettings.from_env()
+    assert app_cfg_default.ax_tree.enabled is False
+    assert app_cfg_default.ax_tree.gateway_accept is True
+    from_app = UiSettings.from_app_settings(app_cfg_default)
+    assert from_app.voice_channel == "local"
+    assert from_app.use_ax_tree is False
+    assert from_app.to_app_settings(app_cfg_default).ax_tree.enabled is False
+
+    # Env overrides still take effect cleanly.
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    monkeypatch.setenv("MYSKY_AX_TREE_ENABLED", "1")
+    monkeypatch.setenv("MYSKY_GATEWAY_ACCEPT_AX_TREE", "0")
+    app_cfg_override = AppSettings.from_env()
+    assert app_cfg_override.ax_tree.gateway_accept is False
+    from_env_override = UiSettings.from_app_settings(app_cfg_override)
+    assert from_env_override.voice_channel == "gateway"
+    assert from_env_override.use_ax_tree is True
+    assert from_env_override.to_app_settings(app_cfg_default).ax_tree.enabled is True
+    monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
+    monkeypatch.delenv("MYSKY_AX_TREE_ENABLED", raising=False)
+    monkeypatch.delenv("MYSKY_GATEWAY_ACCEPT_AX_TREE", raising=False)
+
+    # 2. Settings API persists & hot-switches use_ax_tree on an active controller mid-run
+    #    and switches voice_channel ("local" <-> "gateway" <-> "off") with zero restart.
+    seen_ax: list[str] = []
+    step1_done = asyncio.Event()
+    step2_allow = asyncio.Event()
+    step2_done = asyncio.Event()
+    step3_allow = asyncio.Event()
+
+    class _HotTogglePlanner(VisionPlanner):
+        model_name = "hot-toggle-ax"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            seen_ax.append(ctx.frame.ax_tree)
+            if ctx.step == 1:
+                step1_done.set()
+                await asyncio.wait_for(step2_allow.wait(), timeout=3.0)
+                return PlannerResult(
+                    action=DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                    ),
+                    latency_ms=1.0,
+                    model=self.model_name,
+                )
+            if ctx.step == 2:
+                step2_done.set()
+                await asyncio.wait_for(step3_allow.wait(), timeout=3.0)
+                return PlannerResult(
+                    action=DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                    ),
+                    latency_ms=1.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.DONE, reason="hot_switch_verified"),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    # Default gateway (`AxTreeSettings()` with `enabled=False`, `gateway_accept=True`) accepts
+    # client opt-in AX trees immediately when toggled on in Settings, with zero server config.
+    gw_cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=6),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=_HotTogglePlanner())
+    gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_server.serve())
+    while not gw_server.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+    try:
+        state_dir = tmp_path / "hot_switch_state"
+        ui_cfg = replace(
+            AppSettings(),
+            gateway=replace(AppSettings().gateway, max_fps=15.0),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=replace(AppSettings().safety, mode="autonomous", max_steps=6),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            state_dir=state_dir,
+            ui_token="tok-hot",
+            local_asr=MockASRBackend(["ok"]),
+        )
+        hub = ui_app.state.mysky_ui_hub
+        store = ui_app.state.mysky_ui_store
+        assert store.get().voice_channel == "local"
+        assert store.get().use_ax_tree is False
+
+        # Live controller mid-run toggle: Step 1 (OFF) -> Step 2 (ON) -> Step 3 (OFF).
+        assert await hub.start_goal("Verify AX hot switch") is True
+        await asyncio.wait_for(step1_done.wait(), timeout=3.0)
+        active_ctrl = hub._controller
+        assert isinstance(active_ctrl, MySkyController)
+        assert active_ctrl.ax_tree_enabled is False
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ui_app),
+            base_url="http://127.0.0.1:8000",
+            headers={UI_TOKEN_HEADER: "tok-hot"},
+            trust_env=False,
+        ) as client:
+            r1 = await client.put(
+                "/api/settings",
+                json={"expected_revision": store.get().revision, "use_ax_tree": True},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["use_ax_tree"] is True
+            assert active_ctrl.ax_tree_enabled is True
+            step2_allow.set()
+
+            await asyncio.wait_for(step2_done.wait(), timeout=3.0)
+            r2 = await client.put(
+                "/api/settings",
+                json={"expected_revision": store.get().revision, "use_ax_tree": False},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["use_ax_tree"] is False
+            assert active_ctrl.ax_tree_enabled is False
+            step3_allow.set()
+
+            run_task = hub._task
+            assert run_task is not None
+            await asyncio.wait_for(run_task, timeout=3.0)
+
+            assert len(seen_ax) == 3
+            assert seen_ax[0] == ""
+            assert '[e1] button "CONFIRM (1)" @(500,500)' in seen_ax[1]
+            assert seen_ax[2] == ""
+
+            # Persistence check for use_ax_tree=True across reload.
+            r_persist = await client.put(
+                "/api/settings",
+                json={"expected_revision": store.get().revision, "use_ax_tree": True},
+            )
+            assert r_persist.status_code == 200
+            reloaded = UiSettingsStore(state_dir, UiSettings.from_app_settings(ui_cfg)).get()
+            assert reloaded.use_ax_tree is True
+
+            # Hot-switch voice_channel across all 3 values cleanly without restart.
+            for ch in ("gateway", "off", "local"):
+                rch = await client.put(
+                    "/api/settings",
+                    json={"expected_revision": store.get().revision, "voice_channel": ch},
+                )
+                assert rch.status_code == 200
+                assert rch.json()["voice_channel"] == ch
+                assert store.get().voice_channel == ch
+        await hub.close()
+    finally:
+        gw_server.should_exit = True
+        await gw_task
+
+
+@pytest.mark.asyncio
+async def test_audio_relay_handover_preserves_state_controls_across_native_transitions(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Issue #28: _relay_audio_streams preserves state across native <-> non-native handovers."""
+    from mysky.audio import AudioGatePipeline
+    from mysky.ui_server import (
+        _apply_local_audio_control,
+        _relay_audio_streams,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    # 600 Hz moderate tone: RMS ~= 0.0145 (passes tts_active=False >= 0.012, suppressed by tts_active=True >= 0.0162).
+    tone_t = np.arange(6000) / 16000
+    moderate_pcm = (np.sin(2 * np.pi * 600 * tone_t) * 680).astype("<i2").tobytes()
+    loud_pcm = (np.sin(2 * np.pi * 600 * tone_t) * 6500).astype("<i2").tobytes()
+
+    class _ScriptedClientWs:
+        def __init__(self, steps: list[Any]) -> None:
+            self._steps = list(steps)
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            while self._steps:
+                nxt = self._steps.pop(0)
+                if callable(nxt):
+                    nxt()
+                    continue
+                return nxt
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    class _CaptureUpstream:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+            self._done = asyncio.Event()
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _CaptureUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+    def _make_ctx(name: str) -> _UiAppContext:
+        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
+        return _UiAppContext(
+            store=app.state.mysky_ui_store,
+            hub=app.state.mysky_ui_hub,
+            tickets=_WsTicketStore(),
+            ui_token="tok-relay",
+            instance_id=f"inst-{name}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+
+    # Case 1: Entering native mode replays last_state_ctrl (tts_active + partial_interval_ms) into local_gate.
+    ctx1 = _make_ctx("case1")
+    native_flag1 = [False]
+    created_gates1: list[AudioGatePipeline] = []
+    orig_gate_cls = AudioGatePipeline
+
+    def _spy_gate(*args: Any, **kwargs: Any) -> AudioGatePipeline:
+        g = orig_gate_cls(*args, **kwargs)
+        created_gates1.append(g)
+        return g
+
+    state_tts_on = {"type": "state", "active": True, "tts_active": True, "partial_interval_ms": 250}
+    ws1 = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_tts_on)},
+            lambda: native_flag1.__setitem__(0, True),
+            {"type": "websocket.receive", "bytes": moderate_pcm},
+        ]
+    )
+    up1 = _CaptureUpstream()
+    with (
+        patch.object(ctx1.hub, "native_audio_active", side_effect=lambda: native_flag1[0]),
+        patch.object(ctx1.hub, "barge_in", return_value=True),
+        patch("mysky.ui_server.AudioGatePipeline", side_effect=_spy_gate),
+    ):
+        await _relay_audio_streams(
+            ws1,  # type: ignore[arg-type]
+            up1,
+            ctx=ctx1,
+            send_lock=asyncio.Lock(),
+        )
+    assert len(created_gates1) == 1
+    assert created_gates1[0].active is True
+    assert created_gates1[0].tts_active is True
+    assert created_gates1[0].partial_interval_ms == 250
+    # Moderate speech was suppressed by replayed tts_active=True (no false barge_in).
+    assert not any(ev.get("type") in {"speech_start", "barge_in"} for ev in ws1.sent)
+
+    # Case 2: Leaving native mode with PCM-first replays unsynced last_state_ctrl strictly before leftover PCM.
+    ctx2 = _make_ctx("case2")
+    native_flag2 = [True]
+    state_native_changed = {
+        "type": "state",
+        "active": False,
+        "tts_active": False,
+        "partial_interval_ms": 300,
+    }
+    ws2 = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_native_changed)},
+            {"type": "websocket.receive", "bytes": loud_pcm},
+            lambda: native_flag2.__setitem__(0, False),
+            {"type": "websocket.receive", "bytes": moderate_pcm},
+        ]
+    )
+    up2 = _CaptureUpstream()
+    with (
+        patch.object(ctx2.hub, "native_audio_active", side_effect=lambda: native_flag2[0]),
+        patch.object(ctx2.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws2,  # type: ignore[arg-type]
+            up2,
+            ctx=ctx2,
+            send_lock=asyncio.Lock(),
+        )
+    state_indices2 = [
+        idx
+        for idx, item in enumerate(up2.sent)
+        if isinstance(item, str) and json.loads(item) == state_native_changed
+    ]
+    pcm_indices2 = [idx for idx, item in enumerate(up2.sent) if isinstance(item, bytes)]
+    assert len(state_indices2) == 1
+    assert len(pcm_indices2) >= 2  # flushed leftover PCM + arriving PCM
+    assert state_indices2[0] < pcm_indices2[0]
+
+    # Case 3: Leaving native mode with state-first sends arriving state ONCE strictly before leftover PCM,
+    # and a real upstream AudioGatePipeline captures the moderate leftover speech under tts_active=False.
+    ctx3 = _make_ctx("case3")
+    native_flag3 = [False]
+    state_idle_clear = {"type": "state", "active": False, "tts_active": False}
+    ws3 = _ScriptedClientWs(
+        [
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"type": "state", "active": True, "tts_active": True}),
+            },
+            lambda: native_flag3.__setitem__(0, True),
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"type": "state", "active": True, "tts_active": False}),
+            },
+            {"type": "websocket.receive", "bytes": moderate_pcm},
+            lambda: native_flag3.__setitem__(0, False),
+            {"type": "websocket.receive", "text": json.dumps(state_idle_clear)},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up3 = _CaptureUpstream()
+    with (
+        patch.object(ctx3.hub, "native_audio_active", side_effect=lambda: native_flag3[0]),
+        patch.object(ctx3.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws3,  # type: ignore[arg-type]
+            up3,
+            ctx=ctx3,
+            send_lock=asyncio.Lock(),
+        )
+    idle_state_indices3 = [
+        idx
+        for idx, item in enumerate(up3.sent)
+        if isinstance(item, str) and json.loads(item) == state_idle_clear
+    ]
+    pcm_indices3 = [idx for idx, item in enumerate(up3.sent) if isinstance(item, bytes)]
+    assert len(idle_state_indices3) == 1, f"arriving state duplicated or missing: {up3.sent}"
+    assert len(pcm_indices3) == 1
+    assert idle_state_indices3[0] < pcm_indices3[0]
+
+    # Replay exact upstream wire sequence into a real AudioGatePipeline to prove no stale tts_active suppression.
+    upstream_gate = AudioGatePipeline(settings=ctx3.hub.audio_settings)
+    upstream_events: list[Any] = []
+    for item in up3.sent:
+        if isinstance(item, str):
+            upstream_events.extend(_apply_local_audio_control(upstream_gate, json.loads(item)))
+        else:
+            upstream_events.extend(upstream_gate.push_pcm16(item))
+    utterance_ends = [ev for ev in upstream_events if ev.kind == "utterance_end" and ev.pcm16]
+    assert len(utterance_ends) == 1
+
+    # Case 4: Unsubmitted native fallback replays unsynced last_state_ctrl before ev.pcm16 + flush.
+    ctx4 = _make_ctx("case4")
+    state_fallback = {
+        "type": "state",
+        "active": False,
+        "tts_active": False,
+        "partial_interval_ms": 350,
+    }
+    ws4 = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_fallback)},
+            {"type": "websocket.receive", "bytes": loud_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up4 = _CaptureUpstream()
+    with (
+        patch.object(ctx4.hub, "native_audio_active", return_value=True),
+        patch.object(ctx4.hub, "barge_in", return_value=True),
+        patch.object(ctx4.hub, "submit_native_audio", return_value=False),
+    ):
+        await _relay_audio_streams(
+            ws4,  # type: ignore[arg-type]
+            up4,
+            ctx=ctx4,
+            send_lock=asyncio.Lock(),
+        )
+    fb_state_indices = [
+        idx
+        for idx, item in enumerate(up4.sent)
+        if isinstance(item, str) and json.loads(item) == state_fallback
+    ]
+    fb_pcm_indices = [idx for idx, item in enumerate(up4.sent) if isinstance(item, bytes)]
+    fb_flush_indices = [
+        idx
+        for idx, item in enumerate(up4.sent)
+        if isinstance(item, str) and json.loads(item) == {"type": "flush"}
+    ]
+    assert len(fb_state_indices) == 1
+    assert len(fb_pcm_indices) == 1
+    assert len(fb_flush_indices) == 1
+    assert fb_state_indices[0] < fb_pcm_indices[0] < fb_flush_indices[0]
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_reports_executed_steps_on_cancel_and_unexpected_exception(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Issue #29: trace run.end and SessionRecorder JSONL both record executed steps on cancel/error."""
+    from mysky.protocol import ExecutionReceipt
+
+    state_dir = tmp_path / "issue29_state"
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
+    hub = app.state.mysky_ui_hub
+    store = app.state.mysky_ui_store
+    store.update(UiSettingsPatch(expected_revision=store.get().revision, record_session=True))
+
+    # Case A: Run cancelled via stop_goal() after 2 steps.
+    two_steps_done = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    class _CancelAfterTwoStepsController:
+        def __init__(self, _rt: Any, _cfg: Any, **kwargs: Any) -> None:
+            self._on_step: Any = kwargs.get("on_step")
+            self.has_active_session = False
+            self.supports_native_audio_stream = False
+            self.action_format = "json"
+            self.video_stream_fps = 0.0
+
+        def set_ax_tree_enabled(self, _enabled: bool) -> None:
+            return None
+
+        def cancel(self) -> None:
+            return None
+
+        async def run_goal(self, _goal: str, *, gateway_url: str) -> Any:
+            _ = gateway_url
+            for step_num in (1, 2):
+                self._on_step(
+                    step_num,
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    ExecutionReceipt(action_id=f"a-{step_num}", ok=True, detail="ok"),
+                )
+            two_steps_done.set()
+            await never_finish.wait()
+
+    with patch("mysky.ui_server.MySkyController", _CancelAfterTwoStepsController):
+        assert await hub.start_goal("Cancel after 2 steps") is True
+        await asyncio.wait_for(two_steps_done.wait(), timeout=2.0)
+        cancel_run_id = hub._run_id
+        assert await hub.stop_goal("user_cancel") is True
+
+    cancel_traces = [
+        ev
+        for ev in hub.traces_list()
+        if ev.get("kind") == "run.end" and ev.get("run_id") == cancel_run_id
+    ]
+    assert len(cancel_traces) == 1
+    assert cancel_traces[0]["completed"] is False
+    assert cancel_traces[0]["steps"] == 2
+    assert cancel_traces[0]["reason"] == "cancelled"
+
+    rec_files_a = sorted((state_dir / "sessions").glob(f"run-*-{cancel_run_id}.jsonl"))
+    assert len(rec_files_a) == 1
+    rec_rows_a = [json.loads(ln) for ln in rec_files_a[0].read_text("utf-8").splitlines()]
+    rec_ends_a = [r for r in rec_rows_a if r.get("event") == "run.end"]
+    assert len(rec_ends_a) == 1
+    assert rec_ends_a[0]["completed"] is False
+    assert rec_ends_a[0]["steps"] == 2
+    assert rec_ends_a[0]["reason_code"] == "cancelled"
+
+    # Case B: Run directly task-cancelled (without _invalidate_active_sync) after 2 steps.
+    two_steps_done.clear()
+    with patch("mysky.ui_server.MySkyController", _CancelAfterTwoStepsController):
+        assert await hub.start_goal("Direct task cancel after 2 steps") is True
+        await asyncio.wait_for(two_steps_done.wait(), timeout=2.0)
+        direct_run_id = hub._run_id
+        task_b = hub._task
+        assert task_b is not None
+        task_b.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_b
+
+    direct_traces = [
+        ev
+        for ev in hub.traces_list()
+        if ev.get("kind") == "run.end" and ev.get("run_id") == direct_run_id
+    ]
+    assert len(direct_traces) == 1
+    assert direct_traces[0]["steps"] == 2
+    assert direct_traces[0]["reason"] == "cancelled"
+
+    rec_files_b = sorted((state_dir / "sessions").glob(f"run-*-{direct_run_id}.jsonl"))
+    assert len(rec_files_b) == 1
+    rec_rows_b = [json.loads(ln) for ln in rec_files_b[0].read_text("utf-8").splitlines()]
+    rec_ends_b = [r for r in rec_rows_b if r.get("event") == "run.end"]
+    assert len(rec_ends_b) == 1
+    assert rec_ends_b[0]["steps"] == 2
+
+    # Case C: Unexpected Exception after 3 executed steps.
+    class _CrashAfterThreeStepsController(_CancelAfterTwoStepsController):
+        async def run_goal(self, _goal: str, *, gateway_url: str) -> Any:
+            _ = gateway_url
+            for step_num in (1, 2, 3):
+                self._on_step(
+                    step_num,
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)),
+                    ExecutionReceipt(action_id=f"c-{step_num}", ok=True, detail="ok"),
+                )
+            raise RuntimeError("gateway dropped mid-run")
+
+    with patch("mysky.ui_server.MySkyController", _CrashAfterThreeStepsController):
+        assert await hub.start_goal("Crash after 3 steps") is True
+        crash_run_id = hub._run_id
+        task_c = hub._task
+        assert task_c is not None
+        await asyncio.wait_for(task_c, timeout=2.0)
+
+    crash_traces = [
+        ev
+        for ev in hub.traces_list()
+        if ev.get("kind") == "run.end" and ev.get("run_id") == crash_run_id
+    ]
+    assert len(crash_traces) == 1
+    assert crash_traces[0]["completed"] is False
+    assert crash_traces[0]["steps"] == 3
+    assert crash_traces[0]["reason"] == "error:RuntimeError"
+
+    rec_files_c = sorted((state_dir / "sessions").glob(f"run-*-{crash_run_id}.jsonl"))
+    assert len(rec_files_c) == 1
+    rec_rows_c = [json.loads(ln) for ln in rec_files_c[0].read_text("utf-8").splitlines()]
+    rec_ends_c = [r for r in rec_rows_c if r.get("event") == "run.end"]
+    assert len(rec_ends_c) == 1
+    assert rec_ends_c[0]["completed"] is False
+    assert rec_ends_c[0]["steps"] == 3
+    assert rec_ends_c[0]["reason_code"] == "error:RuntimeError"
+
+    await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_audio_handover_partial_state_merge_and_mid_utterance_preservation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1 B + P2 D + P2 E: handover retires native IDs, states merge, mid-speech survives."""
+    from mysky.audio import AudioGatePipeline
+    from mysky.ui_server import (
+        _apply_local_audio_control,
+        _relay_audio_streams,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    moderate_pcm = (np.sin(2 * np.pi * 600 * np.arange(6000) / 16000) * 680).astype("<i2").tobytes()
+    part_pcm = (np.sin(2 * np.pi * 465 * np.arange(2048) / 16000) * 7800).astype("<i2").tobytes()
+
+    class _ScriptedClientWs:
+        def __init__(self, script: list[Any]) -> None:
+            self._script = list(script)
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            while self._script:
+                nxt = self._script.pop(0)
+                if callable(nxt):
+                    nxt()
+                    continue
+                return nxt
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    class _CaptureUpstream:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+            self._done = asyncio.Event()
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _CaptureUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+    def _make_ctx(name: str) -> _UiAppContext:
+        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
+        return _UiAppContext(
+            store=app.state.mysky_ui_store,
+            hub=app.state.mysky_ui_hub,
+            tickets=_WsTicketStore(),
+            ui_token="tok-rev2",
+            instance_id=f"inst-{name}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+
+    state_on = {"type": "state", "active": True, "tts_active": True, "partial_interval_ms": 450}
+    state_live = {"type": "state", "active": True, "tts_active": False, "partial_interval_ms": 250}
+    state_inc = {"type": "state", "active": True}
+
+    # 1. P2 D (enterPartial): partial state preserves tts_active=True & partial_interval_ms=450.
+    ctx_ep = _make_ctx("enter_partial")
+    flag_ep = [False]
+    ws_ep = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_on)},
+            {"type": "websocket.receive", "text": json.dumps(state_inc)},
+            lambda: flag_ep.__setitem__(0, True),
+            {"type": "websocket.receive", "bytes": moderate_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_ep = _CaptureUpstream()
+    with (
+        patch.object(ctx_ep.hub, "native_audio_active", side_effect=lambda: flag_ep[0]),
+        patch.object(ctx_ep.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws_ep,  # type: ignore[arg-type]
+            up_ep,
+            ctx=ctx_ep,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-ep-",
+        )
+    assert not any(ev.get("type") in {"speech_start", "barge_in"} for ev in ws_ep.sent)
+
+    # 2. P1 B + P2 D (exitPartial): leaving native emits audio.handover & merged full state.
+    ctx_xp = _make_ctx("exit_partial")
+    flag_xp = [False]
+    ws_xp = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_on)},
+            lambda: flag_xp.__setitem__(0, True),
+            {"type": "websocket.receive", "text": json.dumps(state_live)},
+            {"type": "websocket.receive", "bytes": moderate_pcm},
+            lambda: flag_xp.__setitem__(0, False),
+            {"type": "websocket.receive", "text": json.dumps(state_inc)},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_xp = _CaptureUpstream()
+    with (
+        patch.object(ctx_xp.hub, "native_audio_active", side_effect=lambda: flag_xp[0]),
+        patch.object(ctx_xp.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws_xp,  # type: ignore[arg-type]
+            up_xp,
+            ctx=ctx_xp,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-xp-",
+        )
+    handovers_xp = [ev for ev in ws_xp.sent if ev.get("type") == "audio.handover"]
+    assert handovers_xp == [{"type": "audio.handover", "utterance_ids": ["native-xp-1"]}]
+    merged_states_xp = [
+        idx
+        for idx, item in enumerate(up_xp.sent)
+        if isinstance(item, str) and json.loads(item) == state_live
+    ]
+    pcm_xp = [idx for idx, item in enumerate(up_xp.sent) if isinstance(item, bytes)]
+    assert len(merged_states_xp) == 1
+    assert len(pcm_xp) == 1 and merged_states_xp[0] < pcm_xp[0]
+    replay_gate_xp = AudioGatePipeline(settings=ctx_xp.hub.audio_settings)
+    replay_ev_xp: list[Any] = []
+    for item in up_xp.sent:
+        if isinstance(item, str):
+            replay_ev_xp.extend(_apply_local_audio_control(replay_gate_xp, json.loads(item)))
+        else:
+            replay_ev_xp.extend(replay_gate_xp.push_pcm16(item))
+    ends_xp = [ev for ev in replay_ev_xp if ev.kind == "utterance_end" and ev.pcm16]
+    assert len(ends_xp) == 1 and len(ends_xp[0].pcm16) == len(moderate_pcm)
+
+    # 3. P1 B (unsubmitted native fallback): audio.handover retires native ID before PCM upload.
+    ctx_fb = _make_ctx("fallback_handover")
+    timeline_fb: list[str] = []
+
+    class _OrderClientWs(_ScriptedClientWs):
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            timeline_fb.append(f"hud:{payload.get('type')}")
+            await super().send_json(payload)
+
+    class _OrderUpstream(_CaptureUpstream):
+        async def send(self, payload: bytes | str) -> None:
+            timeline_fb.append("up:pcm" if isinstance(payload, bytes) else "up:ctrl")
+            await super().send(payload)
+
+    ws_fb = _OrderClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_live)},
+            {"type": "websocket.receive", "bytes": part_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_fb = _OrderUpstream()
+    with (
+        patch.object(ctx_fb.hub, "native_audio_active", return_value=True),
+        patch.object(ctx_fb.hub, "barge_in", return_value=True),
+        patch.object(ctx_fb.hub, "submit_native_audio", return_value=False),
+    ):
+        await _relay_audio_streams(
+            ws_fb,  # type: ignore[arg-type]
+            up_fb,
+            ctx=ctx_fb,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-fb-",
+        )
+    handovers_fb = [ev for ev in ws_fb.sent if ev.get("type") == "audio.handover"]
+    assert handovers_fb == [{"type": "audio.handover", "utterance_ids": ["native-fb-1"]}]
+    assert timeline_fb.index("hud:audio.handover") < timeline_fb.index("up:pcm")
+
+    # 4. P2 E (split): entering native mid-speech defers until upstream utterance ends.
+    ctx_sp = _make_ctx("split_mid_speech")
+    flag_sp = [False]
+    ws_sp = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_live)},
+            {"type": "websocket.receive", "bytes": part_pcm},
+            {"type": "websocket.receive", "bytes": part_pcm},
+            lambda: flag_sp.__setitem__(0, True),
+            {"type": "websocket.receive", "bytes": part_pcm},
+            {"type": "websocket.receive", "bytes": part_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_sp = _CaptureUpstream()
+    with (
+        patch.object(ctx_sp.hub, "native_audio_active", side_effect=lambda: flag_sp[0]),
+        patch.object(ctx_sp.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws_sp,  # type: ignore[arg-type]
+            up_sp,
+            ctx=ctx_sp,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-sp-",
+        )
+    up_pcm_sp = [len(item) for item in up_sp.sent if isinstance(item, bytes)]
+    up_ctrls_sp = [json.loads(item)["type"] for item in up_sp.sent if isinstance(item, str)]
+    assert up_pcm_sp == [4096, 4096, 4096, 4096]
+    assert "reset" not in up_ctrls_sp
+    assert up_ctrls_sp == ["state", "flush"]
+
+    # 5. P2 E (onset): leaving native with pre-onset buffered PCM forwards it ahead of tail.
+    ctx_on = _make_ctx("onset_handover")
+    flag_on = [True]
+    ws_on = _ScriptedClientWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps(state_live)},
+            {"type": "websocket.receive", "bytes": part_pcm[:1024]},
+            lambda: flag_on.__setitem__(0, False),
+            {"type": "websocket.receive", "bytes": part_pcm[1024:]},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_on = _CaptureUpstream()
+    with (
+        patch.object(ctx_on.hub, "native_audio_active", side_effect=lambda: flag_on[0]),
+        patch.object(ctx_on.hub, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            ws_on,  # type: ignore[arg-type]
+            up_on,
+            ctx=ctx_on,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-on-",
+        )
+    up_pcm_on = [len(item) for item in up_on.sent if isinstance(item, bytes)]
+    assert up_pcm_on == [1024, 3072]
+    replay_gate_on = AudioGatePipeline(settings=ctx_on.hub.audio_settings)
+    replay_ev_on: list[Any] = []
+    for item in up_on.sent:
+        if isinstance(item, str):
+            replay_ev_on.extend(_apply_local_audio_control(replay_gate_on, json.loads(item)))
+        else:
+            replay_ev_on.extend(replay_gate_on.push_pcm16(item))
+    ends_on = [ev for ev in replay_ev_on if ev.kind == "utterance_end" and ev.pcm16]
+    assert len(ends_on) == 1 and len(ends_on[0].pcm16) == len(part_pcm)
+
+
+@pytest.mark.asyncio
+async def test_stale_mid_task_utterance_suppressed_after_stop_on_local_and_gateway_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1 C: external stop invalidates mid-task ASR finals while post-stop speech works."""
+    from mysky.audio import ASRBackend
+    from mysky.ui_server import (
+        _relay_audio_streams,
+        _run_local_asr_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
+
+    # Part 1: Local SenseVoice path (_run_local_asr_loop).
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    call_idx = [0]
+
+    class _DelayedLocalASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            _ = (pcm16, sample_rate)
+            call_idx[0] += 1
+            if call_idx[0] == 1:
+                first_started.set()
+                await release_first.wait()
+                return "旧任务指令"
+            return "新任务指令"
+
+    app_loc = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=tmp_path / "stale_local",
+        local_asr=_DelayedLocalASR(),
+    )
+    hub_loc = app_loc.state.mysky_ui_hub
+    hub_loc._run_id = 1
+    hub_loc._state = "running"
+    ctx_loc = _UiAppContext(
+        store=app_loc.state.mysky_ui_store,
+        hub=hub_loc,
+        tickets=_WsTicketStore(),
+        ui_token="tok-stale-loc",
+        instance_id="inst-stale-loc",
+        virtual_runtime=True,
+        dist_dir=tmp_path / "dist",
+    )
+    in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    sent_loc: list[dict[str, Any]] = []
+    final_count_ev = asyncio.Event()
+
+    class _QueueWs:
+        async def receive(self) -> dict[str, Any]:
+            return await in_q.get()
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            sent_loc.append(payload)
+            if payload.get("type") == "transcript.final":
+                final_count_ev.set()
+
+    loop_task = asyncio.create_task(
+        _run_local_asr_loop(_QueueWs(), asyncio.Lock(), ctx_loc)  # type: ignore[arg-type]
+    )
+    await in_q.put(
+        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})}
+    )
+    await in_q.put({"type": "websocket.receive", "bytes": pcm_300ms})
+    await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+    # External POST /api/stop stops run 1 before delayed ASR finishes.
+    assert await hub_loc.stop_goal("emergency_stop") is True
+    assert hub_loc.active_run_id() is None
+    release_first.set()
+    await asyncio.wait_for(final_count_ev.wait(), timeout=2.0)
+
+    # Subsequent utterance spoken AFTER stop succeeds cleanly.
+    final_count_ev.clear()
+    await in_q.put(
+        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})}
+    )
+    await in_q.put({"type": "websocket.receive", "bytes": pcm_300ms})
+    await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+    await asyncio.wait_for(final_count_ev.wait(), timeout=2.0)
+    await in_q.put({"type": "websocket.disconnect"})
+    await asyncio.wait_for(loop_task, timeout=2.0)
+
+    finals_loc = [m for m in sent_loc if m.get("type") == "transcript.final"]
+    assert len(finals_loc) == 2
+    assert finals_loc[0]["origin_run_id"] == 1
+    assert finals_loc[0]["stale_after_stop"] is True
+    assert finals_loc[0]["suppressed"] is True
+    assert finals_loc[0]["text"] == ""
+    assert finals_loc[1]["text"] == "新任务指令"
+    assert finals_loc[1].get("stale_after_stop") is None
+
+    # Part 2: Gateway relay path (_relay_audio_streams) + stopped native exit drops pre-stop PCM.
+    app_gw = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "stale_gw")
+    hub_gw = app_gw.state.mysky_ui_hub
+    hub_gw._run_id = 1
+    hub_gw._state = "running"
+    ctx_gw = _UiAppContext(
+        store=app_gw.state.mysky_ui_store,
+        hub=hub_gw,
+        tickets=_WsTicketStore(),
+        ui_token="tok-stale-gw",
+        instance_id="inst-stale-gw",
+        virtual_runtime=True,
+        dist_dir=tmp_path / "dist",
+    )
+    up_out_q: asyncio.Queue[str | None] = asyncio.Queue()
+    gw_in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    sent_gw: list[dict[str, Any]] = []
+    gw_ev = asyncio.Event()
+
+    class _RelayClientWs:
+        async def receive(self) -> dict[str, Any]:
+            return await gw_in_q.get()
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            sent_gw.append(payload)
+            gw_ev.set()
+
+    class _RelayUpstream:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _RelayUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            nxt = await up_out_q.get()
+            if nxt is None:
+                raise StopAsyncIteration
+            return nxt
+
+    up_gw = _RelayUpstream()
+    relay_task = asyncio.create_task(
+        _relay_audio_streams(
+            _RelayClientWs(),  # type: ignore[arg-type]
+            up_gw,
+            ctx=ctx_gw,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-stop-",
+        )
+    )
+    await up_out_q.put(json.dumps({"type": "barge_in", "utterance_id": 1}))
+    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
+    gw_ev.clear()
+
+    assert await hub_gw.stop_goal("emergency_stop") is True
+    await up_out_q.put(
+        json.dumps({"type": "transcript.final", "utterance_id": 1, "text": "停止前旧语音"})
+    )
+    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
+    gw_ev.clear()
+
+    await up_out_q.put(json.dumps({"type": "speech_start", "utterance_id": 2}))
+    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
+    gw_ev.clear()
+    await up_out_q.put(
+        json.dumps({"type": "transcript.final", "utterance_id": 2, "text": "停止后新语音"})
+    )
+    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
+    await gw_in_q.put({"type": "websocket.disconnect"})
+    await up_out_q.put(None)
+    await asyncio.wait_for(relay_task, timeout=2.0)
+
+    finals_gw = [m for m in sent_gw if m.get("type") == "transcript.final"]
+    assert len(finals_gw) == 2
+    assert finals_gw[0]["origin_run_id"] == 1
+    assert finals_gw[0]["stale_after_stop"] is True
+    assert finals_gw[0]["suppressed"] is True
+    assert finals_gw[0]["text"] == ""
+    assert finals_gw[1]["text"] == "停止后新语音"
+    assert finals_gw[1].get("stale_after_stop") is None
+
+    # Part 3: Stopped native run emits audio.handover and does NOT forward pre-stop native PCM.
+    app_nat = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "stale_nat")
+    hub_nat = app_nat.state.mysky_ui_hub
+    hub_nat._run_id = 1
+    hub_nat._state = "running"
+    ctx_nat = _UiAppContext(
+        store=app_nat.state.mysky_ui_store,
+        hub=hub_nat,
+        tickets=_WsTicketStore(),
+        ui_token="tok-stale-nat",
+        instance_id="inst-stale-nat",
+        virtual_runtime=True,
+        dist_dir=tmp_path / "dist",
+    )
+    nat_flag = [True]
+    nat_sent: list[dict[str, Any]] = []
+    nat_up = _RelayUpstream()
+    nat_script: list[Any] = [
+        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+        {"type": "websocket.receive", "bytes": pcm_300ms},
+        lambda: (
+            nat_flag.__setitem__(0, False),
+            setattr(hub_nat, "_state", "idle"),
+            setattr(hub_nat, "_run_id", 2),
+        ),
+        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
+    ]
+
+    class _NatScriptWs:
+        async def receive(self) -> dict[str, Any]:
+            while nat_script:
+                nxt = nat_script.pop(0)
+                if callable(nxt):
+                    nxt()
+                    continue
+                return nxt
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            nat_sent.append(payload)
+
+    with (
+        patch.object(hub_nat, "native_audio_active", side_effect=lambda: nat_flag[0]),
+        patch.object(hub_nat, "barge_in", return_value=True),
+    ):
+        await _relay_audio_streams(
+            _NatScriptWs(),  # type: ignore[arg-type]
+            nat_up,
+            ctx=ctx_nat,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-stop-",
+        )
+    assert any(
+        ev == {"type": "audio.handover", "utterance_ids": ["native-stop-1"]} for ev in nat_sent
+    )
+    assert not any(isinstance(item, bytes) for item in nat_up.sent)
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_same_tick_cancel_emits_unique_run_end_and_records_inflight_dispatch_step(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P2 F + P2 G: same-tick cancels emit unique run.end; in-flight dispatch steps are counted."""
+    import threading
+    import time
+
+    # Part 1 (P2 F): Same-tick instant stop, immediate replacement, and direct cancel
+    # all emit unique run.end in both Trace and JSONL (and Trace-only when record_session=False).
+    state_dir = tmp_path / "p2f_state"
+    gw_app = create_gateway_app(AppSettings(), planner=ScriptedPlanner([]))
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+
+    try:
+        cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+        app = create_ui_app(cfg, virtual_runtime=True, state_dir=state_dir)
+        store = app.state.mysky_ui_store
+        hub = app.state.mysky_ui_hub
+
+        # P2 F without session recording (recorder is None): Trace MUST still emit unique run.end.
+        assert await hub.start_goal("instant no recorder") is True
+        rid_norec = hub._run_id
+        assert await hub.stop_goal("instant") is True
+        ends_norec = [
+            ev
+            for ev in hub.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid_norec
+        ]
+        assert len(ends_norec) == 1
+        assert ends_norec[0]["steps"] == 0
+        assert ends_norec[0]["reason"] == "cancelled"
+
+        # Enable session recording for instant / immediateNew / early checks.
+        store.update(UiSettingsPatch(expected_revision=store.get().revision, record_session=True))
+
+        assert await hub.start_goal("instant with recorder") is True
+        rid_inst = hub._run_id
+        assert await hub.stop_goal("instant") is True
+
+        assert await hub.start_goal("replaced immediately") is True
+        rid_repl = hub._run_id
+        assert await hub.start_goal("replacement goal") is True
+        rid_new = hub._run_id
+        new_task = hub._task
+        assert new_task is not None
+        await asyncio.wait_for(new_task, timeout=3.0)
+
+        assert await hub.start_goal("early direct cancel") is True
+        rid_early = hub._run_id
+        early_task = hub._task
+        assert early_task is not None
+        early_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await early_task
+        await asyncio.sleep(0.02)
+
+        for rid in (rid_inst, rid_repl, rid_early):
+            t_ends = [
+                ev
+                for ev in hub.traces_list()
+                if ev.get("kind") == "run.end" and ev.get("run_id") == rid
+            ]
+            assert len(t_ends) == 1, f"missing/duplicate trace run.end for run {rid}: {t_ends}"
+            assert t_ends[0]["steps"] == 0
+            assert t_ends[0]["reason"] == "cancelled"
+            j_files = sorted((state_dir / "sessions").glob(f"run-*-{rid}.jsonl"))
+            assert len(j_files) == 1
+            j_rows = [json.loads(ln) for ln in j_files[0].read_text("utf-8").splitlines()]
+            j_ends = [r for r in j_rows if r.get("event") == "run.end"]
+            assert len(j_ends) == 1
+            assert j_ends[0]["steps"] == 0
+
+        new_ends = [
+            ev
+            for ev in hub.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid_new
+        ]
+        assert len(new_ends) == 1
+        assert new_ends[0]["completed"] is True
+        await hub.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+
+    # Part 2 (P2 G): stop_goal() during post-dispatch return window still counts executed click #2.
+    dispatched_kinds: list[str] = []
+    second_dispatch_entered = threading.Event()
+
+    class _SlowReturnRuntime(VirtualDesktopRuntime):
+        def dispatch(self, action: DesktopAction, action_id: str) -> Any:
+            receipt = super().dispatch(action, action_id)
+            dispatched_kinds.append(action.kind.value)
+            if len(dispatched_kinds) == 2:
+                second_dispatch_entered.set()
+                time.sleep(0.08)
+            return receipt
+
+    class _TwoClickPlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            if ctx.step >= 3:
+                await asyncio.sleep(5.0)
+            return await super().plan(replace(ctx, step=1))
+
+    rt = _SlowReturnRuntime()
+    gw_app2 = create_gateway_app(AppSettings(), planner=_TwoClickPlanner())
+    gw_srv2 = uvicorn.Server(uvicorn.Config(gw_app2, host="127.0.0.1", port=0, log_level="error"))
+    gw_task2 = asyncio.create_task(gw_srv2.serve())
+    while not gw_srv2.started:
+        await asyncio.sleep(0.01)
+    gw_port2 = gw_srv2.servers[0].sockets[0].getsockname()[1]
+
+    try:
+        state_dir2 = tmp_path / "p2g_state"
+        cfg2 = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port2}/ws/session")
+        app2 = create_ui_app(
+            cfg2,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt,
+            state_dir=state_dir2,
+        )
+        store2 = app2.state.mysky_ui_store
+        store2.update(UiSettingsPatch(expected_revision=store2.get().revision, record_session=True))
+        hub2 = app2.state.mysky_ui_hub
+
+        assert await hub2.start_goal("two clicks then stop during dispatch return") is True
+        rid_disp = hub2._run_id
+        assert await asyncio.to_thread(second_dispatch_entered.wait, 4.0) is True
+        assert await hub2.stop_goal("stop_during_dispatch") is True
+
+        assert len(dispatched_kinds) == 2
+        assert sum(b.clicked_count for b in rt.buttons) == 2
+
+        disp_traces = [
+            ev
+            for ev in hub2.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid_disp
+        ]
+        assert len(disp_traces) == 1
+        assert disp_traces[0]["steps"] == 2
+        assert disp_traces[0]["reason"] == "cancelled"
+
+        disp_files = sorted((state_dir2 / "sessions").glob(f"run-*-{rid_disp}.jsonl"))
+        assert len(disp_files) == 1
+        disp_rows = [json.loads(ln) for ln in disp_files[0].read_text("utf-8").splitlines()]
+        disp_steps = [r["step"] for r in disp_rows if r.get("event") == "step"]
+        disp_ends = [r for r in disp_rows if r.get("event") == "run.end"]
+        assert disp_steps == [1, 2]
+        assert len(disp_ends) == 1
+        assert disp_ends[0]["steps"] == 2
+        assert disp_ends[0]["reason_code"] == "cancelled"
+        await hub2.close()
+    finally:
+        gw_srv2.should_exit = True
+        await gw_task2
+
+
+@pytest.mark.asyncio
+async def test_rev3_native_audio_handover_stale_reconnect_subframe_and_slow_dispatch_reconciliation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rev 3 regression: P1 B (submitted native ID handover), P1 C (native loop stale reconnect),
+    P2 E (sub-frame <1024B carry on native entry), and P2 G (>1s slow dispatch receipt)."""
+    import contextlib
+    import threading
+    import time
+
+    from mysky.ui_server import (
+        _relay_audio_streams,
+        _run_native_audio_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    tone_4096 = (np.sin(2 * np.pi * 465 * np.arange(2048) / 16000) * 7800).astype("<i2").tobytes()
+    assert len(tone_4096) == 4096
+    silence_1s = b"\x00" * 32768
+
+    def _make_ctx(name: str) -> _UiAppContext:
+        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
+        return _UiAppContext(
+            store=app.state.mysky_ui_store,
+            hub=app.state.mysky_ui_hub,
+            tickets=_WsTicketStore(),
+            ui_token=f"tok-{name}",
+            instance_id=f"inst-{name}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+
+    class _ScriptWs:
+        def __init__(self, steps: list[Any]) -> None:
+            self._steps = list(steps)
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            while self._steps:
+                nxt = self._steps.pop(0)
+                if callable(nxt):
+                    nxt()
+                    continue
+                return nxt
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    class _CapUpstream:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+            self._done = asyncio.Event()
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _CapUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+        async def __aenter__(self) -> _CapUpstream:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            self._done.set()
+
+    # 1. P1 B: Submitted native utterance stopped before transcript.final MUST be retired on exit.
+    ctx_b = _make_ctx("rev3_p1b")
+    ctx_b.hub._run_id = 1
+    ctx_b.hub._state = "running"
+    native_b = [True]
+    submitted_ids_b: list[str] = []
+
+    async def _accept_native(
+        pcm: bytes, *, sample_rate: int, utterance_id: str, auto_steer: bool
+    ) -> bool:
+        _ = (pcm, sample_rate, auto_steer)
+        submitted_ids_b.append(utterance_id)
+        return True
+
+    ws_b = _ScriptWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "bytes": tone_4096},
+            {"type": "websocket.receive", "bytes": silence_1s},
+            lambda: (
+                native_b.__setitem__(0, False),
+                setattr(ctx_b.hub, "_state", "idle"),
+                setattr(ctx_b.hub, "_run_id", 2),
+            ),
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
+        ]
+    )
+    up_b = _CapUpstream()
+    with (
+        patch.object(ctx_b.hub, "native_audio_active", side_effect=lambda: native_b[0]),
+        patch.object(ctx_b.hub, "barge_in", return_value=True),
+        patch.object(ctx_b.hub, "submit_native_audio", side_effect=_accept_native),
+    ):
+        await _relay_audio_streams(
+            ws_b,  # type: ignore[arg-type]
+            up_b,
+            ctx=ctx_b,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-sub-",
+        )
+    assert submitted_ids_b == ["native-sub-1"]
+    assert any(
+        ev == {"type": "audio.handover", "utterance_ids": ["native-sub-1"]} for ev in ws_b.sent
+    ), f"missing handover for submitted native uid: {ws_b.sent}"
+
+    # 2. P1 C: _run_native_audio_loop must NOT replay pre-stop PCM on flush or silence after stop,
+    #    yet MUST reconnect and forward a genuine new utterance started while idle.
+    ctx_c = _make_ctx("rev3_p1c")
+    ctx_c.hub._run_id = 1
+    ctx_c.hub._state = "running"
+    reconnect_calls = [0]
+    up_c = _CapUpstream()
+
+    def _fake_upstream_conn(_cfg: Any) -> _CapUpstream:
+        reconnect_calls[0] += 1
+        return up_c
+
+    ws_c = _ScriptWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "bytes": tone_4096},
+            lambda: (
+                setattr(ctx_c.hub, "_state", "idle"),
+                setattr(ctx_c.hub, "_run_id", 2),
+            ),
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})},
+        ]
+    )
+    with (
+        patch.object(ctx_c.hub, "barge_in", return_value=True),
+        patch.object(ctx_c.hub, "submit_native_audio", return_value=False),
+        patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_fake_upstream_conn),
+    ):
+        await _run_native_audio_loop(
+            ws_c,  # type: ignore[arg-type]
+            asyncio.Lock(),
+            ctx_c,
+            native_utt_prefix="native-retry-",
+        )
+    assert reconnect_calls[0] == 0
+    assert up_c.sent == []
+    assert any(
+        ev == {"type": "audio.handover", "utterance_ids": ["native-retry-1"]} for ev in ws_c.sent
+    )
+    assert any(ev == {"type": "audio.flushed"} for ev in ws_c.sent)
+
+    # Genuine new idle utterance after stop STILL reconnects and forwards to upstream cleanly.
+    ctx_c2 = _make_ctx("rev3_p1c_idle")
+    ctx_c2.hub._run_id = 1
+    ctx_c2.hub._state = "running"
+    reconnect_calls2 = [0]
+    up_c2 = _CapUpstream()
+
+    def _fake_upstream_conn2(_cfg: Any) -> _CapUpstream:
+        reconnect_calls2[0] += 1
+        return up_c2
+
+    ws_c2 = _ScriptWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "bytes": tone_4096},
+            lambda: (
+                setattr(ctx_c2.hub, "_state", "idle"),
+                setattr(ctx_c2.hub, "_run_id", 2),
+            ),
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
+            {"type": "websocket.receive", "bytes": tone_4096},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    with (
+        patch.object(ctx_c2.hub, "barge_in", return_value=True),
+        patch.object(ctx_c2.hub, "submit_native_audio", return_value=False),
+        patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_fake_upstream_conn2),
+    ):
+        await _run_native_audio_loop(
+            ws_c2,  # type: ignore[arg-type]
+            asyncio.Lock(),
+            ctx_c2,
+            native_utt_prefix="native-retry2-",
+        )
+    assert reconnect_calls2[0] == 1
+    assert any(isinstance(item, bytes) and len(item) == 4096 for item in up_c2.sent)
+
+    # 3. P2 E: Sub-frame (<1024B) PCM buffered in upstream_gate before native entry is carried into local_gate.
+    ctx_e = _make_ctx("rev3_p2e")
+    ctx_e.hub._run_id = 1
+    ctx_e.hub._state = "running"
+    native_e = [False]
+    native_pcms_e: list[bytes] = []
+
+    async def _capture_native(
+        pcm: bytes, *, sample_rate: int, utterance_id: str, auto_steer: bool
+    ) -> bool:
+        _ = (sample_rate, utterance_id, auto_steer)
+        native_pcms_e.append(pcm)
+        return True
+
+    ws_e = _ScriptWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "bytes": tone_4096[:768]},
+            lambda: native_e.__setitem__(0, True),
+            {"type": "websocket.receive", "bytes": tone_4096[768:]},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    up_e = _CapUpstream()
+    with (
+        patch.object(ctx_e.hub, "native_audio_active", side_effect=lambda: native_e[0]),
+        patch.object(ctx_e.hub, "barge_in", return_value=True),
+        patch.object(ctx_e.hub, "submit_native_audio", side_effect=_capture_native),
+    ):
+        await _relay_audio_streams(
+            ws_e,  # type: ignore[arg-type]
+            up_e,
+            ctx=ctx_e,
+            send_lock=asyncio.Lock(),
+            native_utt_prefix="native-subframe-",
+        )
+    assert [len(b) for b in native_pcms_e] == [4096]
+
+    # 4. P2 G: >1s post-dispatch return keeps stop_goal() fast (<=0.6s) AND reconciles step #2 in Trace + JSONL.
+    dispatched_g: list[str] = []
+    second_entered = threading.Event()
+
+    class _VerySlowReturnRuntime(VirtualDesktopRuntime):
+        def dispatch(self, action: DesktopAction, action_id: str) -> Any:
+            receipt = super().dispatch(action, action_id)
+            dispatched_g.append(action.kind.value)
+            if len(dispatched_g) == 2:
+                second_entered.set()
+                time.sleep(1.25)
+            return receipt
+
+    class _TwoClickSlowPlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            if ctx.step >= 3:
+                await asyncio.sleep(5.0)
+            return await super().plan(replace(ctx, step=1))
+
+    rt_g = _VerySlowReturnRuntime()
+    gw_app_g = create_gateway_app(AppSettings(), planner=_TwoClickSlowPlanner())
+    gw_srv_g = uvicorn.Server(uvicorn.Config(gw_app_g, host="127.0.0.1", port=0, log_level="error"))
+    gw_task_g = asyncio.create_task(gw_srv_g.serve())
+    while not gw_srv_g.started:
+        await asyncio.sleep(0.01)
+    gw_port_g = gw_srv_g.servers[0].sockets[0].getsockname()[1]
+    try:
+        state_dir_g = tmp_path / "rev3_p2g_state"
+        cfg_g = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port_g}/ws/session")
+        app_g = create_ui_app(
+            cfg_g,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt_g,
+            state_dir=state_dir_g,
+        )
+        store_g = app_g.state.mysky_ui_store
+        store_g.update(
+            UiSettingsPatch(expected_revision=store_g.get().revision, record_session=True)
+        )
+        hub_g = app_g.state.mysky_ui_hub
+
+        assert await hub_g.start_goal("slow dispatch reconciliation") is True
+        rid_g = hub_g._run_id
+        assert await asyncio.to_thread(second_entered.wait, 4.0) is True
+        t_stop = time.monotonic()
+        assert await hub_g.stop_goal("stop_slow_dispatch") is True
+        stop_elapsed = time.monotonic() - t_stop
+        assert stop_elapsed < 0.75, f"stop_goal blocked too long: {stop_elapsed:.3f}s"
+        assert hub_g._state == "idle"
+        assert hub_g._task is None
+
+        # Wait for the 1.25s slow dispatch to return and finalize the cancelled run cleanly.
+        for draining in list(hub_g._draining_tasks):
+            if not draining.done():
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(asyncio.shield(draining), timeout=3.0)
+        assert len(dispatched_g) == 2
+        assert sum(b.clicked_count for b in rt_g.buttons) == 2
+        g_traces = [
+            ev
+            for ev in hub_g.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid_g
+        ]
+        assert len(g_traces) == 1
+        assert g_traces[0]["steps"] == 2
+        g_files = sorted((state_dir_g / "sessions").glob(f"run-*-{rid_g}.jsonl"))
+        assert len(g_files) == 1
+        g_rows = [json.loads(ln) for ln in g_files[0].read_text("utf-8").splitlines()]
+        assert [r["step"] for r in g_rows if r.get("event") == "step"] == [1, 2]
+        g_ends = [r for r in g_rows if r.get("event") == "run.end"]
+        assert len(g_ends) == 1
+        assert g_ends[0]["steps"] == 2
+        await hub_g.close()
+    finally:
+        gw_srv_g.should_exit = True
+        await gw_task_g
+
+
+@pytest.mark.asyncio
+async def test_rev4_triple_replace_shield_native_flush_defer_and_issue30_proxy_suppression(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rev 4: triple-replace shield, lock-ordered native audio.flushed, and Issue #30 proxy guard."""
+    import math
+    import struct
+    import threading
+    import time
+
+    from mysky.ui_server import (
+        _relay_audio_streams,
+        _run_native_audio_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    def _make_ctx(name: str) -> _UiAppContext:
+        app_ctx = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
+        return _UiAppContext(
+            store=app_ctx.state.mysky_ui_store,
+            hub=app_ctx.state.mysky_ui_hub,
+            tickets=_WsTicketStore(),
+            ui_token=f"tok-{name}",
+            instance_id=f"inst-{name}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+
+    def _tone_pcm16(n_bytes: int, amp: int = 8000, freq_hz: float = 440.0) -> bytes:
+        n_samples = n_bytes // 2
+        return b"".join(
+            struct.pack("<h", int(amp * math.sin(2.0 * math.pi * freq_hz * i / 16000.0)))
+            for i in range(n_samples)
+        )
+
+    # 1. Triple rapid replacement: R1 (1.25s slow click #2) -> R2 -> R3 must NOT drop R1 step #2
+    #    and must NOT overlap R3's physical click with R1's in-flight click.
+    dispatch_lock = threading.Lock()
+    in_flight = 0
+    max_concurrent = 0
+    dispatch_count = 0
+    r1_second_entered = threading.Event()
+    r1_second_finished_at = 0.0
+    r3_first_started_at = 0.0
+
+    class _OverlapProbeRuntime(VirtualDesktopRuntime):
+        def dispatch(self, action: Any, action_id: str) -> Any:
+            nonlocal in_flight, max_concurrent, dispatch_count
+            nonlocal r1_second_finished_at, r3_first_started_at
+            with dispatch_lock:
+                in_flight += 1
+                max_concurrent = max(max_concurrent, in_flight)
+                dispatch_count += 1
+                idx = dispatch_count
+                if idx == 3:
+                    r3_first_started_at = time.monotonic()
+            try:
+                receipt = super().dispatch(action, action_id)
+                if idx == 2:
+                    r1_second_entered.set()
+                    time.sleep(1.25)
+                    r1_second_finished_at = time.monotonic()
+                return receipt
+            finally:
+                with dispatch_lock:
+                    in_flight -= 1
+
+    class _SlowThenDonePlanner(ScriptedPlanner):
+        async def plan(self, ctx: Any) -> Any:
+            if ctx.goal == "run1 slow" and ctx.step >= 3:
+                await asyncio.sleep(5.0)
+            return await super().plan(replace(ctx, step=1))
+
+    rt = _OverlapProbeRuntime()
+    gw_app = create_gateway_app(AppSettings(), planner=_SlowThenDonePlanner())
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+    try:
+        state_dir = tmp_path / "rev4_triple_state"
+        cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+        app = create_ui_app(
+            cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt,
+            state_dir=state_dir,
+        )
+        store = app.state.mysky_ui_store
+        store.update(UiSettingsPatch(expected_revision=store.get().revision, record_session=True))
+        hub = app.state.mysky_ui_hub
+
+        assert await hub.start_goal("run1 slow") is True
+        rid1 = hub._run_id
+        assert await asyncio.to_thread(r1_second_entered.wait, 4.0) is True
+        # Replace R1 with R2, then immediately replace R2 with R3 while R1 is still draining.
+        assert await hub.start_goal("run2 cancelled fast") is True
+        rid2 = hub._run_id
+        assert await hub.start_goal("run3 successor") is True
+        rid3 = hub._run_id
+
+        t_end = time.monotonic() + 6.0
+        while time.monotonic() < t_end:
+            r3_ends = [
+                ev
+                for ev in hub.traces_list()
+                if ev.get("kind") == "run.end" and ev.get("run_id") == rid3
+            ]
+            if r3_ends and not hub._draining_tasks:
+                break
+            await asyncio.sleep(0.03)
+
+        assert max_concurrent == 1, f"OS clicks overlapped across runs: {max_concurrent}"
+        assert r1_second_finished_at > 0.0
+        assert r3_first_started_at >= r1_second_finished_at - 0.005
+        r1_traces = [
+            ev
+            for ev in hub.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid1
+        ]
+        assert len(r1_traces) == 1 and r1_traces[0]["steps"] == 2
+        r1_files = sorted((state_dir / "sessions").glob(f"run-*-{rid1}.jsonl"))
+        assert len(r1_files) == 1
+        r1_rows = [json.loads(ln) for ln in r1_files[0].read_text("utf-8").splitlines()]
+        assert [r["step"] for r in r1_rows if r.get("event") == "step"] == [1, 2]
+        assert [r["steps"] for r in r1_rows if r.get("event") == "run.end"] == [2]
+        r2_traces = [
+            ev
+            for ev in hub.traces_list()
+            if ev.get("kind") == "run.end" and ev.get("run_id") == rid2
+        ]
+        assert len(r2_traces) == 1 and r2_traces[0]["steps"] == 0
+        await hub.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+
+    # 2. _run_native_audio_loop must NOT emit premature audio.flushed while a submitted native UID
+    #    is unsettled — both when flush(ack=True) triggers submit AND when submit already happened.
+    class _QueueWs:
+        def __init__(self) -> None:
+            self.q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            return await self.q.get()
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    tone_8192 = _tone_pcm16(8192)
+    silence_32768 = b"\x00" * 32768
+
+    for case_name in ("flush_triggers_submit", "already_submitted_before_flush"):
+        ctx_n = _make_ctx(f"rev4_nat_{case_name}")
+        ws_n = _QueueWs()
+        lock_n = asyncio.Lock()
+        ctx_n.hub.register_audio_client(ws_n, lock_n)
+        submitted_uids: list[str] = []
+
+        async def _submit_ok(
+            pcm: bytes,
+            *,
+            sample_rate: int = 16000,
+            utterance_id: str = "",
+            auto_steer: bool | None = None,
+            sink: list[str] = submitted_uids,
+        ) -> bool:
+            _ = (pcm, sample_rate, auto_steer)
+            sink.append(utterance_id)
+            return True
+
+        with (
+            patch.object(ctx_n.hub, "active_run_id", return_value=7),
+            patch.object(ctx_n.hub, "barge_in", return_value=True),
+            patch.object(ctx_n.hub, "submit_native_audio", side_effect=_submit_ok),
+        ):
+            loop_task = asyncio.create_task(
+                _run_native_audio_loop(
+                    ws_n,  # type: ignore[arg-type]
+                    lock_n,
+                    ctx_n,
+                    native_utt_prefix="native-r4-",
+                )
+            )
+            await ws_n.q.put(
+                {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})}
+            )
+            await ws_n.q.put({"type": "websocket.receive", "bytes": tone_8192})
+            if case_name == "already_submitted_before_flush":
+                await ws_n.q.put({"type": "websocket.receive", "bytes": silence_32768})
+            await ws_n.q.put(
+                {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
+            )
+            for _ in range(50):
+                if submitted_uids:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert len(submitted_uids) == 1
+            # Strictly NO premature audio.flushed before transcript.final arrives!
+            assert not any(m.get("type") == "audio.flushed" for m in ws_n.sent), case_name
+            await ctx_n.hub.broadcast_audio_transcript(
+                {
+                    "type": "transcript.final",
+                    "text": "请打开黄色文件夹",
+                    "utterance_id": submitted_uids[0],
+                    "native_audio": True,
+                    "is_stop": False,
+                    "suppressed": False,
+                }
+            )
+            await ws_n.q.put({"type": "websocket.disconnect"})
+            await loop_task
+        ctx_n.hub.unregister_audio_client(ws_n)
+        types = [m.get("type") for m in ws_n.sent]
+        assert "transcript.final" in types and "audio.flushed" in types
+        assert types.index("transcript.final") < types.index("audio.flushed")
+
+    # 3. _relay_audio_streams native branch flush(ack=True) symmetry + Issue #30 proxy suppression.
+    class _UpstreamMock:
+        def __init__(self, incoming: list[str] | None = None) -> None:
+            self.sent: list[Any] = []
+            self._incoming = list(incoming or [])
+
+        async def send(self, payload: Any) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _UpstreamMock:
+            return self
+
+        async def __anext__(self) -> str:
+            if not self._incoming:
+                await asyncio.sleep(10.0)
+                raise StopAsyncIteration
+            return self._incoming.pop(0)
+
+    # 3a: Native idle flush(ack=True) + fallback flush(ack=True) forwarding in _relay_audio_streams.
+    ctx_r = _make_ctx("rev4_relay")
+    ws_r = _QueueWs()
+    lock_r = asyncio.Lock()
+    ctx_r.hub.register_audio_client(ws_r, lock_r)
+    up_r = _UpstreamMock()
+    with (
+        patch.object(ctx_r.hub, "native_audio_active", return_value=True),
+        patch.object(ctx_r.hub, "active_run_id", return_value=3),
+        patch.object(ctx_r.hub, "barge_in", return_value=True),
+        patch.object(ctx_r.hub, "submit_native_audio", return_value=False),
+    ):
+        await ws_r.q.put(
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
+        )
+        await ws_r.q.put({"type": "websocket.receive", "bytes": tone_8192})
+        await ws_r.q.put(
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
+        )
+        await ws_r.q.put({"type": "websocket.disconnect"})
+        await _relay_audio_streams(
+            ws_r,  # type: ignore[arg-type]
+            up_r,
+            ctx=ctx_r,
+            send_lock=lock_r,
+            native_utt_prefix="native-sym-",
+        )
+    ctx_r.hub.unregister_audio_client(ws_r)
+    assert any(m.get("type") == "audio.flushed" for m in ws_r.sent)
+    up_ctrls = [json.loads(x) for x in up_r.sent if isinstance(x, str)]
+    assert {"type": "flush", "ack": True} in up_ctrls
+
+    # 3b: Issue #30 un-upgraded external gateway proxy guard in _upstream_to_client.
+    hotword_hallucination = (
+        "浏览器，Chrome，Safari，Firefox，Edge，哔哩哔哩，B站，小红书，知乎，微博，抖音，"
+        "淘宝，京东，微信，飞书，钉钉，GitHub，YouTube，Google，tab，标签页，关闭，停止，停下，打开。"
+    )
+    ws_h = _QueueWs()
+    lock_h = asyncio.Lock()
+    up_h = _UpstreamMock(
+        incoming=[
+            json.dumps({"type": "speech_start", "utterance_id": 1}),
+            json.dumps(
+                {"type": "transcript.partial", "text": hotword_hallucination, "utterance_id": 1}
+            ),
+            json.dumps(
+                {
+                    "type": "transcript.final",
+                    "text": hotword_hallucination,
+                    "is_stop": False,
+                    "suppressed": False,
+                    "utterance_id": 1,
+                }
+            ),
+        ]
+    )
+    with patch.object(ctx_r.hub, "native_audio_active", return_value=False):
+        relay_h = asyncio.create_task(
+            _relay_audio_streams(
+                ws_h,  # type: ignore[arg-type]
+                up_h,
+                ctx=ctx_r,
+                send_lock=lock_h,
+                native_utt_prefix="native-h-",
+            )
+        )
+        for _ in range(50):
+            if any(m.get("type") == "transcript.final" for m in ws_h.sent):
+                break
+            await asyncio.sleep(0.01)
+        await ws_h.q.put({"type": "websocket.disconnect"})
+        await relay_h
+    assert not any(m.get("type") == "transcript.partial" for m in ws_h.sent)
+    finals_h = [m for m in ws_h.sent if m.get("type") == "transcript.final"]
+    assert len(finals_h) == 1
+    assert finals_h[0]["suppressed"] is True
+    assert finals_h[0]["text"] == ""
+    assert finals_h[0]["is_stop"] is False
+
+
+def test_rev5_atomic_action_trace_wire_and_privacy_redaction() -> None:
+    """Rev 5: Trace events carry raw atomic-action DSL (not JSON) with non-verbose redaction."""
+    from mysky.client.controller import _format_proposal_atomic_action
+    from mysky.protocol import ActionProposal
+    from mysky.ui_server import _sanitize_trace_event
+
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(540, 103))
+    prop = ActionProposal(
+        session_id="s1",
+        revision=1,
+        frame_seq=1,
+        action_id="a1",
+        action=click_act,
+        latency_ms=280.0,
+        model="AURA_2",
+        raw_text="<think>plan</think><|im_start|>move 540,103\nclick<|im_end|>",
+    )
+    wire = prop.to_wire()
+    assert wire["raw_text"] == prop.raw_text
+    assert _format_proposal_atomic_action(wire, click_act) == "move 540,103\nclick"
+
+    # Legacy gateway omitting raw_text, returning JSON, or mixing prose + JSON falls back to canonical DSL.
+    assert _format_proposal_atomic_action({"model": "legacy"}, click_act) == "move 540,103\nclick"
+    assert (
+        _format_proposal_atomic_action({"raw_text": '{"action": "click"}'}, click_act)
+        == "move 540,103\nclick"
+    )
+    type_act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="SecretPass1234")
+    assert _format_proposal_atomic_action({}, type_act) == "text SecretPass1234"
+    assert (
+        _format_proposal_atomic_action(
+            {
+                "raw_text": 'Click submit after typing SecretPass1234 into alice@corp.com\n{"action":"type_text","text":"SecretPass1234"}'
+            },
+            type_act,
+        )
+        == "text SecretPass1234"
+    )
+    assert _format_proposal_atomic_action({}, DesktopAction(kind=ActionKind.DONE)) == "stop"
+    assert (
+        _format_proposal_atomic_action(
+            {"raw_text": "<|silent|>"},
+            DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+        )
+        == "silent"
+    )
+    # Compact Skydive-17 syntax normalizes cleanly and bare CR in JSON ask reason cannot inject fake lines.
+    assert (
+        _format_proposal_atomic_action(
+            {"raw_text": "move200,250\nclick"},
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(200, 250)),
+        )
+        == "move 200,250\nclick"
+    )
+    ask_cr = DesktopAction(kind=ActionKind.ASK, reason="TEST\rclick ASKR_PRIVATE")
+    ask_atomic = _format_proposal_atomic_action({}, ask_cr)
+    assert "\n" not in ask_atomic and "\r" not in ask_atomic
+    assert ask_atomic == "confirm 5000 500,500 : TEST click ASKR_PRIVATE"
+
+    # Privacy redaction: verbose keeps typed text; default parses Skydive-17 strictly,
+    # redacts text/confirm notes (including tight `:NOTE` and spaced coords), and drops prose/malformed lines.
+    raw_ev = {
+        "kind": "step.proposal",
+        "run_id": 1,
+        "step": 2,
+        "action_id": "a2",
+        "model": "AURA_2",
+        "action": type_act.to_dict(),
+        "atomic_action": (
+            "move200,250\n"
+            "move 540,103\n"
+            "click\n"
+            "text SecretPass1234\n"
+            "confirm 3000 100,200:REVIEW_ONLY\n"
+            "confirm 3000 100, 200 : HIDDEN_SPACE\n"
+            "confirm 5000 500,500 : secret\n"
+            "confirm : MyBankPIN_4321\n"
+            "Click submit after typing SecretPass1234\n"
+            "Wait for 2FA token 847291\n"
+            "unknown_note leaked\n"
+            "<|silent|>"
+        ),
+    }
+    safe_ev = _sanitize_trace_event(raw_ev, verbose=False)
+    assert safe_ev["atomic_action"] == (
+        "move 200,250\n"
+        "move 540,103\n"
+        "click\n"
+        "text <14 chars>\n"
+        "confirm 3000 100,200\n"
+        "confirm 3000 100,200\n"
+        "confirm 5000 500,500\n"
+        "silent"
+    )
+    safe_dump = json.dumps(safe_ev, ensure_ascii=False)
+    for forbidden in (
+        "SecretPass1234",
+        "REVIEW_ONLY",
+        "HIDDEN_SPACE",
+        "secret",
+        "MyBankPIN_4321",
+        "847291",
+        "leaked",
+    ):
+        assert forbidden not in safe_dump
+
+    ask_safe = _sanitize_trace_event(
+        {
+            "kind": "step.proposal",
+            "run_id": 1,
+            "step": 3,
+            "action": ask_cr.to_dict(),
+            "atomic_action": ask_atomic,
+        },
+        verbose=False,
+    )
+    assert ask_safe["atomic_action"] == "confirm 5000 500,500"
+    assert "ASKR_PRIVATE" not in json.dumps(ask_safe, ensure_ascii=False)
+
+    verb_ev = _sanitize_trace_event(raw_ev, verbose=True)
+    assert "text SecretPass1234" in verb_ev["atomic_action"]

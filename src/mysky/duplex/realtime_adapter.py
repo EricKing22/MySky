@@ -19,6 +19,7 @@ import websockets
 from ..audio import is_stop_phrase, should_suppress_transcript
 from ..config import DuplexSettings
 from ..protocol import (
+    DEFAULT_AX_TREE_HEADER,
     ActionKind,
     DesktopAction,
     FrameRecord,
@@ -26,11 +27,13 @@ from ..protocol import (
     ProtocolError,
     format_platform_os_label,
     parse_action_payload,
+    sanitize_ax_tree_for_prompt,
 )
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
 from ..providers.openai_compat import SYSTEM_PROMPT
 from ..skydive_dsl import (
     SKYDIVE_17_SYSTEM_PROMPT,
+    SKYDIVE_AX_TREE_HEADER,
     UNCHANGED_ACTION_WARNING,
     build_skydive_user_prompt,
     format_history_entry_skydive,
@@ -50,6 +53,7 @@ _AURA_MIN_SPEECH_RMS = 0.002
 _CANCEL_DRAIN_TIMEOUT_S = 0.5
 _MAX_RETIRED_RESPONSE_IDS = 256
 _MAX_PENDING_VIDEO_SESSIONS = 16
+_MAX_PERSISTENT_AX_TURNS = 4
 
 _TEXT_DELTA_EVENTS: frozenset[str] = frozenset(
     {
@@ -134,6 +138,9 @@ class _TurnCancelledByClient(Exception):
 class _TurnReceiveState:
     saw_response_event: bool = False
     turn_response_ids: set[str] = field(default_factory=set)
+    sent_ax_tree: bool = False
+    next_ax_key: str = ""
+    next_window_title: str = ""
 
 
 @dataclass
@@ -141,7 +148,10 @@ class _PersistentDuplexSession:
     ws: Any
     revision: int
     turns_used: int = 0
+    ax_tree_turns: int = 0
     last_goal: str = ""
+    last_ax_key: str = ""
+    last_window_title: str = ""
     closed: bool = False
     in_flight: bool = False
     cancel_requested: bool = False
@@ -151,6 +161,21 @@ class _PersistentDuplexSession:
     last_video_digest: str = ""
     last_sent_video_digest: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _ax_tree_state_key(window_title: str, cleaned_ax: str) -> str:
+    if not cleaned_ax:
+        return ""
+    payload = f"{window_title}\x00{cleaned_ax}".encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _format_duplex_ax_tree(ax_tree: str, *, skydive_17: bool) -> str:
+    cleaned = sanitize_ax_tree_for_prompt(ax_tree)
+    if not cleaned:
+        return ""
+    header = SKYDIVE_AX_TREE_HEADER if skydive_17 else DEFAULT_AX_TREE_HEADER
+    return f"{header}\n{cleaned}"
 
 
 def _format_target_os_line(platform_os: str) -> str:
@@ -436,12 +461,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 platform_os=ctx.platform_os,
                 steering_text=ctx.steering_text,
                 extra_instructions=ctx.extra_instructions,
+                ax_tree=ctx.frame.ax_tree,
                 history=ctx.history,
                 passive_frame=ctx.passive_frame,
                 has_progress=_has_succeeded_mutating_history(ctx.history),
                 suppress_unchanged_warning=ctx.suppress_unchanged_warning,
             )
         steering = ctx.steering_text.strip()
+        is_passive_only = ctx.passive_frame and not steering
         lines = [
             f"Goal: {effective_goal}",
             f"Step: {ctx.step}",
@@ -458,11 +485,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
+        if not is_passive_only:
+            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=False)
+            if ax_block:
+                lines.append(ax_block)
         if ctx.history:
             lines.append(
                 f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
             )
-        is_passive_only = ctx.passive_frame and not steering
         unchanged_last = not ctx.suppress_unchanged_warning and last_mutating_action_unchanged(
             ctx.history
         )
@@ -500,6 +530,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         *,
         last_goal: str = "",
         has_speech: bool,
+        omit_ax_tree: bool = False,
     ) -> str:
         # `last_goal` is retained in signature for caller compatibility; always anchor `Goal:`.
         steering = ctx.steering_text.strip()
@@ -522,6 +553,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
+        if not omit_ax_tree:
+            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=self._uses_skydive_17())
+            if ax_block:
+                lines.append(ax_block)
         if ctx.history:
             if self._uses_skydive_17():
                 lines.append(
@@ -648,16 +683,27 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if ws is not None:
             await _close_ws(ws)
 
+    @staticmethod
+    def _can_reuse_session(
+        sess: _PersistentDuplexSession,
+        *,
+        revision: int,
+        max_turns: int,
+    ) -> bool:
+        return (
+            not sess.closed
+            and sess.revision == revision
+            and sess.turns_used < max_turns
+            and sess.ax_tree_turns < _MAX_PERSISTENT_AX_TURNS
+        )
+
     async def _get_or_create_session(
         self, session_id: str, revision: int
     ) -> _PersistentDuplexSession:
         existing = self._sessions.get(session_id)
         max_turns = max(1, self.settings.max_session_turns)
-        if (
-            existing is not None
-            and not existing.closed
-            and existing.revision == revision
-            and existing.turns_used < max_turns
+        if existing is not None and self._can_reuse_session(
+            existing, revision=revision, max_turns=max_turns
         ):
             return existing
         sess = _PersistentDuplexSession(ws=None, revision=revision)
@@ -764,10 +810,19 @@ class RealtimeDuplexPlanner(VisionPlanner):
         effective_goal: str,
         *,
         retired_ids: set[str] | None = None,
+        sent_ax: bool = False,
+        ax_key: str | None = None,
+        window_title: str | None = None,
     ) -> None:
         if retired_ids:
             sess.retired_response_ids.update(retired_ids)
         sess.turns_used += 1
+        if sent_ax:
+            sess.ax_tree_turns += 1
+        if ax_key is not None:
+            sess.last_ax_key = ax_key
+        if window_title is not None:
+            sess.last_window_title = window_title
         if effective_goal.strip():
             sess.last_goal = effective_goal.strip()
         sess.in_flight = False
@@ -793,7 +848,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 drained = False
             if drained and not sess.closed and self._sessions.get(session_id) is sess:
                 await self._finish_session_turn(
-                    session_id, sess, "", retired_ids=state.turn_response_ids
+                    session_id,
+                    sess,
+                    "",
+                    retired_ids=state.turn_response_ids,
+                    sent_ax=state.sent_ax_tree,
+                    ax_key="",
+                    window_title=state.next_window_title,
                 )
                 return
         await self._evict_and_close(session_id, sess)
@@ -818,12 +879,33 @@ class RealtimeDuplexPlanner(VisionPlanner):
             if is_aura
             else bool(upload_audio and ctx.audio_pcm16)
         )
+        has_steering = bool(ctx.steering_text.strip())
+        ax_allowed = (not ctx.passive_frame) or has_steering or (incremental and has_speech)
+        cleaned_ax = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree) if ax_allowed else ""
+        window_title = ctx.frame.window_title or ""
+        ax_key = _ax_tree_state_key(window_title, cleaned_ax)
+        omit_ax = bool(incremental and sess is not None and ax_key and ax_key == sess.last_ax_key)
+        sent_ax = bool(cleaned_ax and not omit_ax)
+        state.next_window_title = window_title
+        if ax_allowed:
+            state.next_ax_key = ax_key
+        else:
+            state.next_ax_key = (
+                sess.last_ax_key
+                if (sess is not None and window_title == sess.last_window_title)
+                else ""
+            )
         user_text = (
-            self._format_delta_turn(ctx, effective_goal, last_goal=last_goal, has_speech=has_speech)
+            self._format_delta_turn(
+                ctx,
+                effective_goal,
+                last_goal=last_goal,
+                has_speech=has_speech,
+                omit_ax_tree=omit_ax,
+            )
             if incremental
             else self._format_user_turn(ctx, effective_goal)
         )
-        has_steering = bool(ctx.steering_text.strip())
         if ctx.passive_frame and not has_steering and not has_speech:
             effective_force_respond: bool | None = False
         elif has_steering:
@@ -835,6 +917,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         video_frames = [b64 for _, b64 in video_items]
         if not video_frames:
             raise PlannerError("Cannot run duplex vision turn without a valid video frame")
+        state.sent_ax_tree = sent_ax
         if is_aura or not incremental:
             await _send_json(
                 ws,
@@ -907,7 +990,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             async with sess.lock:
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     continue
-                if sess.revision != ctx.revision or sess.turns_used >= max_turns:
+                if not self._can_reuse_session(sess, revision=ctx.revision, max_turns=max_turns):
                     await self._evict_and_close(ctx.session_id, sess)
                     continue
                 ws = await self._ensure_session_ws(ctx.session_id, sess)
@@ -931,7 +1014,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raise
                 except _TurnCancelledByClient as exc:
                     await self._finish_session_turn(
-                        ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                        ctx.session_id,
+                        sess,
+                        "",
+                        retired_ids=state.turn_response_ids,
+                        sent_ax=state.sent_ax_tree,
+                        ax_key="",
+                        window_title=state.next_window_title,
                     )
                     raise PlannerError("Duplex turn cancelled") from exc
                 except asyncio.TimeoutError as exc:
@@ -952,7 +1041,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
 
                 await self._finish_session_turn(
-                    ctx.session_id, sess, effective_goal, retired_ids=state.turn_response_ids
+                    ctx.session_id,
+                    sess,
+                    effective_goal,
+                    retired_ids=state.turn_response_ids,
+                    sent_ax=state.sent_ax_tree,
+                    ax_key=state.next_ax_key,
+                    window_title=state.next_window_title,
                 )
                 return raw_text, asr_text
 
@@ -1223,12 +1318,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
             async with sess.lock:
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     continue
-                if sess.revision != ctx.revision or sess.turns_used >= max_turns:
+                if not self._can_reuse_session(sess, revision=ctx.revision, max_turns=max_turns):
                     await self._evict_and_close(ctx.session_id, sess)
                     continue
                 ws = await self._ensure_session_ws(ctx.session_id, sess)
                 reusing = sess.turns_used >= 1
-                state = _TurnReceiveState()
+                state = _TurnReceiveState(next_window_title=ctx.frame.window_title or "")
                 try:
                     raw_text, asr_text = await self._execute_audio_stream_ws_turn(
                         ws,
@@ -1245,7 +1340,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raise
                 except _TurnCancelledByClient as exc:
                     await self._finish_session_turn(
-                        ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                        ctx.session_id,
+                        sess,
+                        "",
+                        retired_ids=state.turn_response_ids,
+                        sent_ax=False,
+                        ax_key="",
+                        window_title=state.next_window_title,
                     )
                     raise PlannerError("Duplex turn cancelled") from exc
                 except asyncio.TimeoutError as exc:
@@ -1266,7 +1367,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
 
                 await self._finish_session_turn(
-                    ctx.session_id, sess, "", retired_ids=state.turn_response_ids
+                    ctx.session_id,
+                    sess,
+                    "",
+                    retired_ids=state.turn_response_ids,
+                    sent_ax=False,
+                    ax_key="",
+                    window_title=state.next_window_title,
                 )
                 return raw_text, asr_text
 

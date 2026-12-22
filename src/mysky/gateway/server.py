@@ -8,6 +8,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -16,9 +17,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field, field_validator
 
 from .. import __version__
 from ..audio import (
@@ -26,6 +28,7 @@ from ..audio import (
     AudioGatePipeline,
     AudioStreamSession,
     HttpASRBackend,
+    is_asr_hallucination,
     is_stop_phrase,
     should_suppress_transcript,
 )
@@ -42,6 +45,7 @@ from ..protocol import (
     ProtocolError,
     now_ms,
     parse_strict_int,
+    parse_wire_ax_tree,
 )
 from ..providers import (
     OpenAICompatPlanner,
@@ -61,8 +65,20 @@ class StatelessPlanRequest(BaseModel):
     height: int = Field(default=720, ge=1)
     window_title: str = ""
     platform_os: str = ""
+    ax_tree: str = Field(default="", max_length=65536)
     step: int = Field(default=1, ge=1)
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("ax_tree")
+    @classmethod
+    def _validate_ax_tree_utf8(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("ax_tree must not contain NUL bytes")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("ax_tree contains invalid UTF-8 surrogate") from exc
+        return value
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,6 +93,23 @@ _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "no
 _MAX_PROPOSAL_FRAMES = 32
 
 
+def _sanitize_json_utf8(obj: Any) -> Any:
+    """Ensure validation error payloads never crash JSONResponse with lone surrogates or non-finite floats."""
+    if isinstance(obj, str):
+        return obj.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(obj, dict):
+        return {str(_sanitize_json_utf8(k)): _sanitize_json_utf8(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_sanitize_json_utf8(item) for item in obj]
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else str(obj)
+    if isinstance(obj, int | bool) or obj is None:
+        return obj
+    return _sanitize_json_utf8(str(obj))
+
+
 @dataclass
 class SessionState:
     session_id: str
@@ -85,6 +118,9 @@ class SessionState:
     step: int = 0
     latest_frame: FrameRecord | None = None
     latest_stream_frame: FrameRecord | None = None
+    frame_rx_seq: int = 0
+    latest_frame_rx_seq: int = 0
+    latest_stream_frame_rx_seq: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
     steer_history_floor: int = 0
     pending_effect_check: tuple[int, str, str] | None = None
@@ -232,6 +268,9 @@ def _reset_session(
     session.step = 0
     session.latest_frame = None
     session.latest_stream_frame = None
+    session.frame_rx_seq = 0
+    session.latest_frame_rx_seq = 0
+    session.latest_stream_frame_rx_seq = 0
     session.first_frame_event.clear()
     session.history.clear()
     session.steer_history_floor = 0
@@ -454,6 +493,13 @@ async def _handle_stateless_plan(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
 
+    try:
+        ax_tree = parse_wire_ax_tree(req.ax_tree, max_chars=state.settings.ax_tree.max_chars)
+    except ProtocolError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not state.settings.ax_tree.gateway_accept:
+        ax_tree = ""
+
     frame = FrameRecord(
         frame_seq=req.step,
         captured_ms=now_ms(),
@@ -462,6 +508,7 @@ async def _handle_stateless_plan(
         jpeg_bytes=jpeg_bytes,
         digest=f"http-{req.step}",
         window_title=req.window_title,
+        ax_tree=ax_tree,
     )
     ctx = TurnContext(
         session_id="stateless",
@@ -661,6 +708,9 @@ async def _handle_frame_push(
     width = _opt_strict_int(msg, "width", 1280, min_value=1)
     height = _opt_strict_int(msg, "height", 720, min_value=1)
     trigger = _parse_frame_trigger(msg.get("trigger"))
+    ax_tree = parse_wire_ax_tree(msg.get("ax_tree"), max_chars=state.settings.ax_tree.max_chars)
+    if not state.settings.ax_tree.gateway_accept:
+        ax_tree = ""
     try:
         jpeg_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
@@ -702,6 +752,9 @@ async def _handle_frame_push(
             window_title=str(msg.get("window_title") or ""),
         )
         session.latest_stream_frame = frame
+        if frame.jpeg_bytes:
+            session.frame_rx_seq += 1
+            session.latest_stream_frame_rx_seq = session.frame_rx_seq
         _reconcile_action_effect(session, frame, is_stream=True)
         push_fn = getattr(state.planner, "push_video_frame", None)
         if callable(push_fn):
@@ -738,9 +791,12 @@ async def _handle_frame_push(
         jpeg_bytes=jpeg_bytes,
         digest=digest,
         window_title=str(msg.get("window_title") or ""),
+        ax_tree=ax_tree,
     )
     _reconcile_action_effect(session, session.latest_frame, is_stream=False)
     if session.latest_frame.jpeg_bytes:
+        session.frame_rx_seq += 1
+        session.latest_frame_rx_seq = session.frame_rx_seq
         session.first_frame_event.set()
     await _send_ws_json(
         ws,
@@ -1130,10 +1186,23 @@ def _build_native_transcript_final(
 
 
 def _select_valid_video_frame(session: SessionState) -> FrameRecord | None:
-    for candidate in (session.latest_frame, session.latest_stream_frame):
-        if candidate is not None and candidate.jpeg_bytes:
-            return candidate
-    return None
+    active = (
+        session.latest_frame
+        if (session.latest_frame is not None and session.latest_frame.jpeg_bytes)
+        else None
+    )
+    stream = (
+        session.latest_stream_frame
+        if (session.latest_stream_frame is not None and session.latest_stream_frame.jpeg_bytes)
+        else None
+    )
+    if active is None:
+        return stream
+    if stream is None:
+        return active
+    if session.latest_stream_frame_rx_seq > session.latest_frame_rx_seq:
+        return stream
+    return active
 
 
 async def _reject_audio_chunk(ws: WebSocket, session: SessionState, detail: str) -> None:
@@ -1218,6 +1287,7 @@ def _apply_native_transcript(
     utterance_id: str,
     revision: int,
     auto_steer: bool,
+    prompt_hints: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], bool]:
     """Classify a native audio transcript, update session state, and return `(wire, is_stop)`."""
     if is_stop_phrase(transcript):
@@ -1235,7 +1305,20 @@ def _apply_native_transcript(
             ),
             True,
         )
-    if should_suppress_transcript(transcript, active=bool(session.goal)):
+    if is_asr_hallucination(transcript, prompt_hints=prompt_hints):
+        session.barge_in_paused = False
+        return (
+            _build_native_transcript_final(
+                text="",
+                utterance_id=utterance_id,
+                is_stop=False,
+                suppressed=True,
+                applied_steer=False,
+                revision=revision,
+            ),
+            False,
+        )
+    if should_suppress_transcript(transcript, active=bool(session.goal), prompt_hints=prompt_hints):
         session.barge_in_paused = False
         return (
             _build_native_transcript_final(
@@ -1401,6 +1484,7 @@ async def _run_audio_commit_task(
                 utterance_id=utterance_id,
                 revision=req_rev,
                 auto_steer=auto_steer,
+                prompt_hints=state.settings.audio.asr_suppress_prompts,
             )
             will_auto_plan = bool(
                 payload["applied_steer"]
@@ -1669,6 +1753,7 @@ async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
         send_json=_send_locked,
         asr=state.asr,
         sample_rate=cfg.audio.sample_rate,
+        prompt_hints=cfg.audio.asr_suppress_prompts,
     )
     try:
         while True:
@@ -1708,6 +1793,15 @@ def create_gateway_app(
 
     app = FastAPI(title="MySky Gateway", version=__version__, lifespan=_lifespan)
     app.state.mysky = state
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_json_utf8(exc.errors())},
+        )
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:

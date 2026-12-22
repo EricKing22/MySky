@@ -27,13 +27,18 @@ import {
   WS_TICKET_PREFIX,
 } from "../src/shared/client.ts";
 import {
-  appendDialogueEntry,
+  formatActionAsAtomicDsl,
+  formatRunsAsAtomicLog,
+  formatStepAtomicOutput,
+} from "../src/trace/traceHelpers.ts";
+import {
   classifyHudKeyAction,
   computeHudLayout,
   computeLevelBarScales,
   decideSpeechStartAction,
   decideTextSubmitRoute,
   decideVoiceFinalRoute,
+  decideVoiceSettingsChangeAction,
   deriveBriefText,
   deriveHudMood,
   deriveHudVisualTone,
@@ -43,19 +48,21 @@ import {
   HUD_MOTION_TIMINGS,
   isPointInHudRegions,
   joinUtteranceParts,
-  MAX_DIALOGUE_ENTRIES,
   mergeUtteranceChunk,
   quantizeAudioLevel,
   rememberBoundedId,
+  sanitizeHudNoticeText,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
   smoothAudioLevel,
 } from "../src/hud/hudHelpers.ts";
 import {
+  deriveOverlayCaption,
   extractOverlayActionFromTrace,
   formatOverlayActionLabel,
   inferScrollDirection,
   normToViewportPoint,
+  overlayCaptionsEqual,
 } from "../src/overlay/overlayHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -521,7 +528,7 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   assert.ok(built && Array.isArray(built[1]));
   assert.deepEqual(Array.from(built[1]), [
     "✓ 置顶悬浮",
-    "✓ 屏幕跟随动效",
+    "✓ 屏幕跟随动效与字幕",
     "开始录制本次会话",
     "separator",
     "模型返回日志…",
@@ -3038,35 +3045,6 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
     },
   );
 
-  // Single-capsule dialogue feed helpers: deduplication, steer-echo suppression, bounded length, and layout sizing.
-  let feed = [];
-  feed = appendDialogueEntry(feed, { role: "user", text: "   " }, 1);
-  assert.equal(feed.length, 0);
-  feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 1);
-  feed = appendDialogueEntry(feed, { role: "user", text: "打开浏览器" }, 2);
-  assert.equal(feed.length, 1);
-  feed = appendDialogueEntry(feed, { role: "assistant", text: "已按新指令调整：打开浏览器", tone: "action" }, 3);
-  assert.equal(feed.length, 1);
-  feed = appendDialogueEntry(feed, { role: "assistant", text: "已实时纠偏：打开浏览器", tone: "action" }, 3);
-  assert.equal(feed.length, 1);
-  feed = appendDialogueEntry(feed, { role: "assistant", text: "点击 (300, 400)", tone: "action", step: 1 }, 4);
-  assert.equal(feed.length, 2);
-  for (let i = 0; i < MAX_DIALOGUE_ENTRIES + 8; i += 1) {
-    feed = appendDialogueEntry(feed, { role: "assistant", text: `步骤 ${i}`, tone: "action", step: i }, 10 + i);
-  }
-  assert.equal(feed.length, MAX_DIALOGUE_ENTRIES);
-  assert.equal(feed[feed.length - 1].text, `步骤 ${MAX_DIALOGUE_ENTRIES + 7}`);
-
-  const collapsedWithFeed = computeHudLayout({
-    isOpen: false,
-    isCollapsedActive: true,
-    measuredHeight: 220,
-    hasDialogueSheet: true,
-  });
-  assert.equal(collapsedWithFeed.expanded, false);
-  assert.equal(collapsedWithFeed.width, 364);
-  assert.equal(collapsedWithFeed.height, 232);
-
   // AudioStreamHandle.setActive sends default streaming partial_interval_ms so live ASR partials work out of the box.
   assert.equal(DEFAULT_AUDIO_PARTIAL_INTERVAL_MS, 450);
   assert.equal(LOCAL_AUDIO_PARTIAL_INTERVAL_MS, 250);
@@ -3106,6 +3084,82 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
       { type: "state", active: true, tts_active: false, partial_interval_ms: 0 },
     ],
   );
+
+  // Caption derivation priorities & equality check
+  const idleCaption = deriveOverlayCaption({
+    voiceActive: false,
+    voicePhase: "off",
+    isBargeIn: false,
+    audioLevel: 0,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.equal(idleCaption, null);
+
+  const partialCaption = deriveOverlayCaption({
+    voiceActive: true,
+    voicePhase: "speaking",
+    isBargeIn: false,
+    audioLevel: 0.42,
+    livePartial: "打开日历",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.deepEqual(partialCaption, {
+    tone: "speaking",
+    tag: "语音输入",
+    text: "打开日历",
+    showWave: true,
+    audioLevel: 0.42,
+    connecting: false,
+  });
+  assert.equal(
+    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.428 }),
+    true,
+  );
+  assert.equal(
+    overlayCaptionsEqual(partialCaption, { ...partialCaption, audioLevel: 0.48 }),
+    false,
+  );
+
+  // Confirm dialog suppresses bottom subtitle platter.
+  assert.equal(
+    deriveOverlayCaption({
+      voiceActive: true,
+      voicePhase: "speaking",
+      isBargeIn: true,
+      audioLevel: 0.5,
+      livePartial: "停一下",
+      lastRecognized: "",
+      voiceHint: "",
+      notice: null,
+      noticeText: "",
+      confirmOpen: true,
+    }),
+    null,
+  );
+
+  const askCaption = deriveOverlayCaption({
+    voiceActive: false,
+    voicePhase: "off",
+    isBargeIn: false,
+    audioLevel: 0,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: "",
+    notice: { id: 1, kind: "ask", text: "请确认收件人邮箱", ok: true },
+    noticeText: "请确认收件人邮箱",
+    confirmOpen: false,
+  });
+  assert.equal(askCaption?.tone, "ask");
+  assert.equal(askCaption?.tag, "AI 提问");
 });
 
 test("Electron main shell lazily creates click-through overlay window, toggles via menu, and binds voice hotkey", async () => {
@@ -3305,7 +3359,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   // Unauthorized sender & passive clear events do NOT create overlay.
   handlers["hud:overlay-event"](badEv, { type: "pointer.action", action: "click", label: "点击", x: 500, y: 500 });
   handlers["hud:overlay-event"](ev, { type: "overlay.reset" });
-  handlers["hud:overlay-event"](ev, { type: "pointer.hide", delayMs: 200 });
+  handlers["hud:overlay-event"](ev, { type: "caption.clear" });
   assert.equal(windows.length, 1);
 
   // First active overlay event lazily builds the transparent click-through overlay window.
@@ -3316,7 +3370,6 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   assert.equal(overlayWin.loadedUrl, "http://127.0.0.1:8000/overlay.html");
   assert.equal(overlayWin.opts.focusable, false);
   assert.equal(overlayWin.opts.transparent, true);
-  assert.equal(overlayWin.opts.enableLargerThanScreen, true);
   assert.ok(overlayWin.ops.some((op) => op[0] === "setIgnoreMouseEvents" && op[1] === true));
   assert.ok(overlayWin.ops.some((op) => op[0] === "setContentProtection" && op[1] === true));
 
@@ -3338,7 +3391,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   overlayWin.sent.length = 0;
   overlayWin.ops.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效");
+  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效与字幕");
   assert.ok(toggleItem, "expected overlay toggle menu item");
   toggleItem.click();
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", { type: "overlay.reset" }]]);
@@ -3350,12 +3403,480 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
 
   // Re-enabling via menu restores overlay and forwards new events.
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效");
+  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效与字幕");
   assert.ok(enableItem);
   enableItem.click();
   assert.ok(overlayWin.ops.some((op) => op[0] === "showInactive"));
   handlers["hud:overlay-event"](ev, clickEv);
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", clickEv]]);
+});
+
+test("AudioStreamHandle.setActive sends partial_interval_ms when provided", () => {
+  const sent = [];
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = class FakeWs {
+    static OPEN = 1;
+    readyState = 1;
+    binaryType = "";
+    send(data) {
+      sent.push(JSON.parse(String(data)));
+    }
+    close() {}
+  };
+  try {
+    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onFinal() {},
+      onUnavailable() {},
+      onClose() {},
+    });
+    handle.setActive(false, false, DEFAULT_AUDIO_PARTIAL_INTERVAL_MS);
+    handle.setActive(true, true, 0);
+    handle.closeImmediate();
+  } finally {
+    globalThis.WebSocket = origWs;
+  }
+  assert.deepEqual(sent, [
+    { type: "state", active: false, tts_active: false, partial_interval_ms: DEFAULT_AUDIO_PARTIAL_INTERVAL_MS },
+    { type: "state", active: true, tts_active: true, partial_interval_ms: 0 },
+  ]);
+});
+
+test("main.cjs toggles Trace click-through while running and yields Settings/Trace focus when collapsed", async () => {
+  const source = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "electron", "main.cjs"),
+    "utf8",
+  );
+  const handlers = {};
+  const windows = [];
+  const appOps = [];
+  let focusedWindow = null;
+  let boot = null;
+
+  class MockBrowserWindow {
+    static getFocusedWindow() {
+      return focusedWindow;
+    }
+    constructor(opts) {
+      this.opts = opts;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 96, height: opts.height || 50 };
+      this.focused = false;
+      this.visible = Boolean(opts.show);
+      this.sent = [];
+      this.ops = [];
+      this._winEvents = {};
+      this._wcEvents = {};
+      this.webContents = {
+        mainFrame: {},
+        send: (ch, payload) => {
+          this.sent.push([ch, payload]);
+        },
+        focus() {},
+        setWindowOpenHandler() {},
+        on: (k, fn) => {
+          this._wcEvents[k] = fn;
+        },
+        once: (k, fn) => {
+          this._wcEvents[k] = fn;
+        },
+      };
+      windows.push(this);
+    }
+    isDestroyed() {
+      return false;
+    }
+    isFocused() {
+      return this.focused;
+    }
+    isVisible() {
+      return this.visible;
+    }
+    isMinimized() {
+      return false;
+    }
+    getBounds() {
+      return { ...this.bounds };
+    }
+    setBounds(next) {
+      this.bounds = { ...next };
+    }
+    setPosition(x, y) {
+      this.bounds.x = x;
+      this.bounds.y = y;
+    }
+    setIgnoreMouseEvents(ignore, opts) {
+      this.ops.push(["setIgnoreMouseEvents", Boolean(ignore), Boolean(opts?.forward)]);
+    }
+    setContentProtection() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setFocusable() {}
+    show() {
+      this.visible = true;
+      this.ops.push(["show"]);
+    }
+    showInactive() {
+      this.visible = true;
+      this.ops.push(["showInactive"]);
+    }
+    hide() {
+      this.visible = false;
+      this.ops.push(["hide"]);
+    }
+    focus() {
+      this.focused = true;
+      focusedWindow = this;
+      this.ops.push(["focus"]);
+    }
+    blur() {
+      this.focused = false;
+      if (focusedWindow === this) focusedWindow = null;
+      this.ops.push(["blur"]);
+    }
+    loadURL(u) {
+      this.loadedUrl = u;
+      this.webContents.mainFrame.url = u;
+    }
+    once(k, fn) {
+      this._winEvents[k] = fn;
+    }
+    on(k, fn) {
+      this._winEvents[k] = fn;
+    }
+  }
+
+  let lastMenuItems = [];
+  const electron = {
+    app: {
+      setPath() {},
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      hide() {
+        appOps.push("hide");
+        for (const w of windows) {
+          w.focused = false;
+        }
+        focusedWindow = null;
+      },
+      focus() {
+        appOps.push("focus");
+      },
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay() {
+        return {
+          bounds: { x: 0, y: 0, width: 1470, height: 956 },
+          workArea: { x: 0, y: 33, width: 1470, height: 923 },
+        };
+      },
+      getAllDisplays() {
+        return [this.getPrimaryDisplay()];
+      },
+      getDisplayMatching() {
+        return this.getPrimaryDisplay();
+      },
+      on() {},
+    },
+    clipboard: { writeText() {} },
+    dialog: { showErrorBox() {} },
+    session: { defaultSession: { setPermissionRequestHandler() {} } },
+    globalShortcut: { register: () => true, unregisterAll() {} },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: MockBrowserWindow,
+  };
+
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const hudWin = windows[0];
+  const hudEv = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+
+  // Enable Trace click-through BEFORE opening Trace; opening mid-run must use showInactive + click-through.
+  handlers["hud:set-trace-passthrough"](hudEv, true);
+  handlers["hud:open-trace"](hudEv);
+  const traceWin = windows[1];
+  assert.equal(traceWin.loadedUrl, "http://127.0.0.1:8000/trace.html");
+  assert.ok(traceWin.ops.some((op) => op[0] === "setIgnoreMouseEvents" && op[1] === true));
+  traceWin._winEvents["ready-to-show"]?.();
+  traceWin._wcEvents["did-finish-load"]?.();
+  assert.ok(traceWin.ops.some((op) => op[0] === "showInactive"));
+  assert.equal(traceWin.ops.some((op) => op[0] === "focus"), false);
+  assert.deepEqual(traceWin.sent.at(-1), ["trace:passthrough", true]);
+
+  // Unauthorized sender (Trace itself) cannot flip Trace passthrough.
+  const traceEv = { sender: traceWin.webContents, senderFrame: traceWin.webContents.mainFrame };
+  traceWin.ops.length = 0;
+  handlers["hud:set-trace-passthrough"](traceEv, false);
+  assert.equal(traceWin.ops.length, 0);
+
+  // Open Settings and focus it; yielding focus from a collapsed HUD must still call app.hide()
+  // and re-apply Trace click-through after trace.showInactive().
+  handlers["hud:show-menu"](hudEv, { recording: false, active: true });
+  const prefItem = lastMenuItems.find((it) => it.label === "偏好设置…");
+  assert.ok(prefItem);
+  prefItem.click();
+  const settingsWin = windows[2];
+  settingsWin._winEvents["ready-to-show"]?.();
+  assert.equal(settingsWin.isFocused(), true);
+
+  appOps.length = 0;
+  traceWin.ops.length = 0;
+  const syncEv = { ...hudEv, returnValue: undefined };
+  handlers["hud:set-layout"](syncEv, {
+    expanded: false,
+    width: 248,
+    height: 38,
+    releaseFocus: true,
+    yieldToExternal: true,
+    epoch: 1,
+  });
+  assert.equal(syncEv.returnValue, true);
+  assert.deepEqual(appOps, ["hide"]);
+  assert.deepEqual(traceWin.ops, [
+    ["showInactive"],
+    ["setIgnoreMouseEvents", true, false],
+  ]);
+
+  // Stopping the run immediately restores Trace clickability; HUD close also resets passthrough.
+  traceWin.ops.length = 0;
+  handlers["hud:set-trace-passthrough"](hudEv, false);
+  assert.deepEqual(traceWin.ops, [["setIgnoreMouseEvents", false, false]]);
+  assert.deepEqual(traceWin.sent.at(-1), ["trace:passthrough", false]);
+
+  handlers["hud:set-trace-passthrough"](hudEv, true);
+  traceWin.ops.length = 0;
+  hudWin._winEvents["closed"]?.();
+  assert.deepEqual(traceWin.ops, [["setIgnoreMouseEvents", false, false]]);
+});
+
+test("deriveBriefText suppresses duplicate voice transcripts when center overlay is active and overlay styles use emerald cursor", () => {
+  // When center overlay handles voice transcripts, right-hand HUD capsule must not repeat them.
+  assert.equal(
+    deriveBriefText({
+      livePartial: "打开小红书…",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "idle",
+      statusActive: false,
+      noticeText: "",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: "聆听中",
+      suppressVoiceTranscript: true,
+    }),
+    "收音中",
+  );
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "打开小红书",
+      engineState: "idle",
+      statusActive: false,
+      noticeText: "",
+      hasPendingStart: false,
+      voiceActive: false,
+      voiceHint: "",
+      suppressVoiceTranscript: true,
+    }),
+    "",
+  );
+  // Active task status and error toasts still surface on the right-hand HUD capsule.
+  assert.equal(
+    deriveBriefText({
+      livePartial: "点下面…",
+      toastText: "",
+      lastRecognized: "点下面",
+      engineState: "running",
+      statusActive: true,
+      noticeText: "滚动页面",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: "聆听中",
+      suppressVoiceTranscript: true,
+    }),
+    "滚动页面",
+  );
+  // Fallback when overlay is disabled still displays recognized text on the HUD.
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "打开小红书",
+      engineState: "idle",
+      statusActive: false,
+      noticeText: "",
+      hasPendingStart: false,
+      voiceActive: false,
+      voiceHint: "",
+      suppressVoiceTranscript: false,
+    }),
+    "打开小红书",
+  );
+
+  // Verify sculpted emerald Skydive cursor SVG and unified emerald overlay palette.
+  const overlayTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src", "overlay", "OverlayApp.tsx"),
+    "utf8",
+  );
+  const overlayCss = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src", "overlay", "styles.css"),
+    "utf8",
+  );
+  assert.ok(overlayTsx.includes("msOvCursorEmerald"), "expected emerald cursor gradient");
+  assert.ok(overlayTsx.includes("ms-ov-tip-halo"), "expected subtle tip beacon");
+  assert.ok(overlayCss.includes("--ov-emerald: #34d399"), "expected emerald theme token");
+  assert.ok(!overlayCss.includes("#0ea5e9"), "should not retain legacy cyan cursor fill");
+  assert.ok(!overlayCss.includes("#38bdf8"), "should not retain legacy cyan ripple/caption theme");
+
+  // Compact HUD listening capsule stays compact (84px inside 96px canvas) with emerald recording trigger.
+  const hudCss = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src", "hud", "styles.css"),
+    "utf8",
+  );
+  assert.ok(hudCss.includes(".ms-pill.collapsed.compact.listening"), "expected compact listening rule");
+  assert.ok(hudCss.includes(".ms-mic-trigger.recording"), "expected compact recording mic trigger");
+
+  // Spoken steering notices must not echo transcript text on the right HUD while overlay owns captions.
+  assert.equal(sanitizeHudNoticeText("已实时纠偏：向下滚动", true), "已实时纠偏");
+  assert.equal(sanitizeHudNoticeText("已实时纠偏:点第一个", true), "已实时纠偏");
+  assert.equal(sanitizeHudNoticeText("已实时纠偏：向下滚动", false), "已实时纠偏：向下滚动");
+  assert.equal(sanitizeHudNoticeText("点击「提交」", true), "点击「提交」");
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "向下滚动",
+      engineState: "running",
+      statusActive: true,
+      noticeText: "已实时纠偏：向下滚动",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: "聆听中",
+      suppressVoiceTranscript: true,
+    }),
+    "已实时纠偏",
+  );
+  assert.equal(
+    deriveBriefText({
+      livePartial: "",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      noticeText: "已实时纠偏：向下滚动",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: "聆听中",
+      suppressVoiceTranscript: false,
+    }),
+    "已实时纠偏：向下滚动",
+  );
+
+  // Reduced-motion query must cover `.ms-ov-cursor-body.pressing` specificity.
+  const reducedMotionIdx = overlayCss.indexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(reducedMotionIdx >= 0, "expected reduced-motion media query");
+  assert.ok(
+    overlayCss.slice(reducedMotionIdx).includes(".ms-ov-cursor-body.pressing"),
+    "reduced-motion media query must override .ms-ov-cursor-body.pressing transition duration",
+  );
+
+  // Overlay caption effect must invalidate cache on disable and depend on overlayEnabled for replay.
+  const hudTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src", "hud", "HudApp.tsx"),
+    "utf8",
+  );
+  const captionEffectIdx = hudTsx.indexOf("deriveOverlayCaption({");
+  assert.ok(captionEffectIdx >= 0);
+  const captionEffectSlice = hudTsx.slice(captionEffectIdx - 220, captionEffectIdx + 900);
+  assert.ok(
+    captionEffectSlice.includes("if (!overlayEnabled)") &&
+      captionEffectSlice.includes("lastOverlayCaptionRef.current = null"),
+    "disabling overlay must invalidate cached caption so re-enabling replays unchanged text",
+  );
+  assert.ok(
+    captionEffectSlice.includes("overlayEnabled,"),
+    "overlay caption effect must depend on overlayEnabled",
+  );
+  assert.ok(
+    hudTsx.includes("noticeText={hudNoticeText}"),
+    "HudSheets must receive sanitized hudNoticeText",
+  );
 });
 
 test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-pins HUD/overlay/trace", async () => {
@@ -3909,8 +4430,731 @@ test("superseding voice final defers until newer utterance resolves, flush_ack d
     const drainDoneH = hDrainH.whenDrained();
     hDrainH.closeImmediate();
     await drainDoneH;
+
+    // Case I (Astra P2 #2): throwing onFinal (legacy non-flush_ack) and throwing onUnavailable
+    // (transcript.error / audio.error) still close immediately and settle whenDrained() without timeout.
+    const hThrowFinal = new AudioStreamHandle(
+      "http://127.0.0.1:8000",
+      "ws://127.0.0.1:8000/ws/hud-audio",
+      {
+        onReady() {},
+        onSpeechStart() {},
+        onPartial() {},
+        onFinal() {
+          throw new Error("boom in onFinal");
+        },
+        onUnavailable() {},
+        onClose() {},
+      },
+    );
+    const sockThrowFinal = lastSocket;
+    sockThrowFinal.onmessage?.({ data: JSON.stringify({ type: "audio.ready" }) });
+    sockThrowFinal.onmessage?.({ data: JSON.stringify({ type: "speech_start", utterance_id: "t1" }) });
+    assert.equal(hThrowFinal.close({ graceful: true, drainTimeoutMs: 5000 }), true);
+    let settledFinal = false;
+    const drainFinalPromise = hThrowFinal.whenDrained().then(() => {
+      settledFinal = true;
+    });
+    assert.throws(
+      () =>
+        sockThrowFinal.onmessage?.({
+          data: JSON.stringify({ type: "transcript.final", text: "测试", utterance_id: "t1" }),
+        }),
+      /boom in onFinal/,
+    );
+    assert.equal(sockThrowFinal.closed, true);
+    await drainFinalPromise;
+    assert.equal(settledFinal, true);
+
+    for (const errType of ["transcript.error", "audio.error"]) {
+      const hThrowErr = new AudioStreamHandle(
+        "http://127.0.0.1:8000",
+        "ws://127.0.0.1:8000/ws/hud-audio",
+        {
+          onReady() {},
+          onSpeechStart() {},
+          onPartial() {},
+          onFinal() {},
+          onUnavailable() {
+            throw new Error(`boom in ${errType}`);
+          },
+          onClose() {},
+        },
+      );
+      const sockThrowErr = lastSocket;
+      sockThrowErr.onmessage?.({
+        data: JSON.stringify({ type: "audio.ready", asr_mode: "local", flush_ack: true }),
+      });
+      sockThrowErr.onmessage?.({
+        data: JSON.stringify({ type: "speech_start", utterance_id: 41 }),
+      });
+      assert.equal(hThrowErr.close({ graceful: true, drainTimeoutMs: 5000 }), true);
+      let settledErr = false;
+      const drainErrPromise = hThrowErr.whenDrained().then(() => {
+        settledErr = true;
+      });
+      assert.throws(
+        () =>
+          sockThrowErr.onmessage?.({
+            data: JSON.stringify({ type: errType, detail: "err", utterance_id: 41 }),
+          }),
+        new RegExp(`boom in ${errType}`),
+      );
+      assert.equal(sockThrowErr.closed, true);
+      await drainErrPromise;
+      assert.equal(settledErr, true);
+    }
   } finally {
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
   }
+});
+
+test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaking audio to old endpoint", () => {
+  // 1. Mic off -> no-op.
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "gateway",
+      gatewayChanged: false,
+      micOn: false,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "none",
+  );
+
+  // 2. Changing gateway_url while staying on local SenseVoice keeps local mic untouched.
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "local",
+      gatewayChanged: true,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "none",
+  );
+
+  // 3. Switching to "off" while mic is open tears down gracefully (never abrupt).
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "off",
+      gatewayChanged: false,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "teardown_graceful",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "off",
+      gatewayChanged: false,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: false,
+    }),
+    "teardown_immediate",
+  );
+
+  // 4. Switching local <-> gateway while mic is open immediately starts graceful drain & reconnect
+  //    (decoupled from task barge-in/draft pause so zero subsequent audio leaks to the old endpoint).
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "gateway",
+      gatewayChanged: false,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "reconnect_graceful",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "local",
+      gatewayChanged: false,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "reconnect_graceful",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "gateway",
+      gatewayChanged: false,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: false,
+    }),
+    "reconnect_immediate",
+  );
+
+  // 5. Active drainingReopen lets the old drain settle before opening on the latest channel (or stopping).
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "gateway",
+      gatewayChanged: false,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
+    }),
+    "defer_reopen_switch",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "off",
+      gatewayChanged: false,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
+    }),
+    "defer_reopen_off",
+  );
+
+  // 6. Changing gateway_url while on gateway tears down gracefully (never leaking new audio to Gateway A).
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: true,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "teardown_graceful",
+  );
+});
+
+test("Rev 3 P1 A/B/C: decoupled voice switch cuts old capture immediately, audio.handover retires native IDs, and stale post-stop finals never start tasks", async () => {
+  // Wiring guard in useHudVoice.ts: no deferred barge-in coupling; immediate graceful teardown/reconnect,
+  // audio.handover cleanup, and origin_run_id stale-final suppression.
+  const voiceSrc = fs.readFileSync(new URL("../src/hud/useHudVoice.ts", import.meta.url), "utf8");
+  assert.ok(!voiceSrc.includes("pendingVoiceSwitchRef"), "useHudVoice.ts should not defer voice switch across barge-in");
+  assert.ok(!voiceSrc.includes("defer_barge_in"), "useHudVoice.ts should not keep defer_barge_in");
+  for (const symbol of [
+    "activeAudioBindingRef",
+    "onHandover:",
+    "utteranceOriginRunIdRef",
+    "staleFromEndedRun",
+    "bargeInActiveRef.current && !bargeInHoldReasonRef.current",
+  ]) {
+    assert.ok(voiceSrc.includes(symbol), `useHudVoice.ts missing ${symbol}`);
+  }
+
+  // P1 B & P1 C: AudioStreamHandle handles audio.handover & parses origin_run_id / stale_after_stop.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.sent = [];
+      this.closed = false;
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  globalThis.window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  };
+
+  try {
+    const handedOffLog = [];
+    const finalsLog = [];
+    const flushedLog = [];
+    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial() {},
+      onHandover(ids) {
+        handedOffLog.push(ids);
+      },
+      onFinal(payload) {
+        finalsLog.push(payload);
+      },
+      onFlushed(info) {
+        flushedLog.push(info);
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    const sock = lastSocket;
+    sock.onmessage?.({ data: JSON.stringify({ type: "audio.ready", flush_ack: true }) });
+    sock.onmessage?.({ data: JSON.stringify({ type: "barge_in", utterance_id: "native-abcd-1" }) });
+    assert.equal(handle.hasUnfinalizedSpeech(), true);
+
+    // audio.handover clears orphaned native ID so subsequent upstream finals & mic-off never wedge.
+    sock.onmessage?.({
+      data: JSON.stringify({ type: "audio.handover", utterance_ids: ["native-abcd-1"] }),
+    });
+    assert.deepEqual(handedOffLog, [["native-abcd-1"]]);
+    assert.equal(handle.hasUnfinalizedSpeech(), false);
+
+    // Upstream utterance arrives with origin_run_id & stale_after_stop fields parsed cleanly.
+    sock.onmessage?.({ data: JSON.stringify({ type: "barge_in", utterance_id: 1 }) });
+    assert.equal(handle.hasUnfinalizedSpeech(), true);
+    sock.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        utterance_id: 1,
+        text: "",
+        suppressed: true,
+        origin_run_id: 7,
+        stale_after_stop: true,
+      }),
+    });
+    assert.equal(handle.hasUnfinalizedSpeech(), false);
+    assert.equal(finalsLog.length, 1);
+    assert.equal(finalsLog[0].originRunId, 7);
+    assert.equal(finalsLog[0].staleAfterStop, true);
+
+    // Graceful close + audio.flushed reports hadUnfinalizedSpeech === false.
+    assert.equal(handle.close({ graceful: true, drainTimeoutMs: 500 }), true);
+    const drainDone = handle.whenDrained();
+    sock.onmessage?.({ data: JSON.stringify({ type: "audio.flushed" }) });
+    await drainDone;
+    assert.deepEqual(flushedLog, [{ hadUnfinalizedSpeech: false }]);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+
+  // P1 C: decideVoiceFinalRoute blocks stale post-stop utterances while allowing fresh idle speech.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "请打开黄色文件夹",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      staleAfterStop: true,
+      originRunId: 1,
+      currentRunId: 2,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "请打开黄色文件夹",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 2,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "请打开黄色文件夹",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 2,
+    }),
+    "ignore",
+  );
+  // Same active run steers normally.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "请打开黄色文件夹",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 1,
+    }),
+    "steer",
+  );
+  // Fresh utterance spoken while idle (no originRunId) starts a new task normally.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "请显示红色文档",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      currentRunId: 2,
+    }),
+    "start",
+  );
+  // Emergency stop STILL wins even if staleAfterStop is set.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: true,
+      staleAfterStop: true,
+      originRunId: 1,
+      currentRunId: 2,
+    }),
+    "stop",
+  );
+});
+
+test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi-chunk suppressed utterances, and MYSKY_ALLOW_SCREEN_CAPTURE toggles contentProtection", () => {
+  // 1. Atomic action DSL rendering prefers verbatim `atomicAction` and falls back to Skydive-17 DSL.
+  assert.equal(
+    formatStepAtomicOutput({
+      step: 1,
+      atomicAction: "move 540,103\nclick",
+      action: { action: "click", x: 540, y: 103 },
+    }),
+    "move 540,103\nclick",
+  );
+  assert.equal(formatActionAsAtomicDsl({ action: "click", x: 540, y: 103 }), "move 540,103\nclick");
+  assert.equal(
+    formatActionAsAtomicDsl({ action: "right_click", x: 540, y: 103 }),
+    "move 540,103\nclick right",
+  );
+  assert.equal(formatActionAsAtomicDsl({ action: "type_text", text: "具身智能" }), "text 具身智能");
+  assert.equal(formatActionAsAtomicDsl({ action: "type_text", text_len: 4 }), "text <4 chars>");
+  assert.equal(formatActionAsAtomicDsl({ action: "hotkey", keys: ["enter"] }), "press enter");
+  assert.equal(formatActionAsAtomicDsl({ action: "scroll", delta_y: -3 }), "scroll -3");
+  assert.equal(formatActionAsAtomicDsl({ action: "scroll", delta_y: -3, delta_x: 2 }), "scroll -3,2");
+  assert.equal(formatActionAsAtomicDsl({ action: "wait", duration_ms: 500 }), "sleep 500");
+  assert.equal(formatActionAsAtomicDsl({ action: "done", reason: "skydive_stop" }), "stop");
+  assert.equal(
+    formatActionAsAtomicDsl({ action: "ask", x: 400, y: 300, reason: "confirm delete" }),
+    "confirm 3000 400,300 : confirm delete",
+  );
+
+  const logText = formatRunsAsAtomicLog([
+    {
+      runId: 1,
+      goal: "搜索具身智能",
+      state: "done",
+      endReason: "skydive_stop",
+      steps: [
+        { step: 1, model: "AURA_2", modelLatencyMs: 311, atomicAction: "move 540,103\nclick", status: "ok" },
+        { step: 2, model: "AURA_2", modelLatencyMs: 290, action: { action: "done" }, status: "ok" },
+      ],
+    },
+  ]);
+  assert.match(logText, /move 540,103\nclick/);
+  assert.match(logText, /\nstop\b/);
+  assert.doesNotMatch(logText, /"action":/);
+
+  // 2. TraceApp.tsx no longer renders JSON.stringify for normal actions or "复制 JSON".
+  const traceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/trace/TraceApp.tsx"),
+    "utf8",
+  );
+  assert.match(traceSrc, /formatStepAtomicOutput/);
+  assert.match(traceSrc, /复制日志/);
+  assert.doesNotMatch(traceSrc, /复制 JSON/);
+  assert.doesNotMatch(traceSrc, /JSON\.stringify\(rawAction/);
+
+  // 3. Astra P1 B: multi-chunk reassembly keeps lastIndex intact across suppressed truncated chunks.
+  const m0 = mergeUtteranceChunk(null, { utteranceId: "u1", chunkIndex: 0, text: "" });
+  assert.equal(m0.ok, true);
+  assert.deepEqual(m0.parts, []);
+  assert.equal(m0.lastIndex ?? m0.chunkIdx, 0);
+  const m1 = mergeUtteranceChunk(
+    { key: m0.uttKey, parts: m0.parts, lastIndex: m0.chunkIdx },
+    { utteranceId: "u1", chunkIndex: 1, text: "先不要点击" },
+  );
+  assert.equal(m1.ok, true);
+  assert.equal(m1.joined, "先不要点击");
+  const m2 = mergeUtteranceChunk(
+    { key: m1.uttKey, parts: m1.parts, lastIndex: m1.chunkIdx },
+    { utteranceId: "u1", chunkIndex: 2, text: "" },
+  );
+  assert.equal(m2.ok, true);
+  assert.equal(m2.joined, "先不要点击");
+
+  const hookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(hookSrc, /isTruncatedSuppressed\s*=\s*Boolean\(\s*payload\.suppressed\s*&&\s*payload\.chunkTruncated/);
+  assert.match(hookSrc, /pendingUtteranceRef\.current\.parts\.length\s*>\s*0/);
+  assert.match(hookSrc, /suppressed:\s*Boolean\(payload\.suppressed\s*&&\s*!finalText\)/);
+
+  // 4. Opt-in screen capture toggle defaults to contentProtection=true and allows demo capture when set.
+  const mainSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/main.cjs"),
+    "utf8",
+  );
+  assert.match(mainSrc, /MYSKY_ALLOW_SCREEN_CAPTURE/);
+  assert.match(mainSrc, /win\.setContentProtection\(!ALLOW_SCREEN_CAPTURE\)/);
+
+  // 5. Rev 6: collapsed error alert sizes non-macOS windows cleanly, never leaks voice sheet,
+  //    scopes suppressed pending-utterance cleanup, and keeps compact drainingReopen label in sync.
+  assert.deepEqual(
+    computeHudLayout({
+      isOpen: false,
+      isCollapsedActive: true,
+      hasCollapsedAlert: true,
+      measuredHeight: 110,
+    }),
+    { expanded: false, width: 392, height: 122 },
+  );
+  assert.deepEqual(
+    computeHudLayout({
+      isOpen: false,
+      isCollapsedActive: false,
+      hasCollapsedAlert: true,
+      measuredHeight: 60,
+    }),
+    { expanded: false, width: 392, height: 96 },
+  );
+  const sheetsSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudSheets.tsx"),
+    "utf8",
+  );
+  assert.match(sheetsSrc, /\{isOpen\s*&&\s*!confirmReq\s*&&\s*!dispatchError\s*&&\s*voiceActive\s*&&/);
+  assert.match(sheetsSrc, /\{isOpen\s*&&\s*confirmReq\s*&&/);
+  assert.match(sheetsSrc, /\{isOpen\s*&&\s*!confirmReq\s*&&\s*dispatchError\s*&&/);
+
+  const hudAppSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.match(hudAppSrc, /hasCollapsedAlert\s*=\s*Boolean\(/);
+  assert.match(hudAppSrc, /\(!isOpen\s*&&\s*!hasCollapsedAlert\)/);
+
+  assert.match(
+    hookSrc,
+    /if\s*\(!payload\.utteranceId\s*\|\|\s*pendingUtteranceRef\.current\?\.key\s*===\s*uttKey\)\s*\{\s*clearPendingUtterance\(\);/,
+  );
+
+  const pillSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudPill.tsx"),
+    "utf8",
+  );
+  assert.match(pillSrc, /aria-label=\{drainingReopen\s*\?\s*"取消重开"/);
+});
+
+test("macOS releaseHudFocus tracks appActive when Electron is frontmost without a focused window", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const handlers = {};
+  const appEvents = {};
+  const windows = [];
+  const appOps = [];
+  let lastMenuItems = [];
+  let boot;
+
+  class MockWindow {
+    static getFocusedWindow() {
+      return null;
+    }
+    constructor(opts) {
+      this.opts = opts;
+      this.visible = true;
+      this._winEvents = {};
+      this.webContents = {
+        mainFrame: {},
+        send() {},
+        focus() {},
+        setWindowOpenHandler() {},
+        on() {},
+        once() {},
+      };
+      windows.push(this);
+    }
+    isDestroyed() {
+      return false;
+    }
+    isVisible() {
+      return this.visible;
+    }
+    isFocused() {
+      return false;
+    }
+    isMinimized() {
+      return false;
+    }
+    setVisibleOnAllWorkspaces() {}
+    setAlwaysOnTop() {}
+    setIgnoreMouseEvents() {}
+    setContentProtection() {}
+    setFocusable() {}
+    show() {
+      this.visible = true;
+    }
+    showInactive() {
+      this.visible = true;
+    }
+    hide() {
+      this.visible = false;
+    }
+    focus() {}
+    blur() {}
+    loadURL(u) {
+      this.webContents.mainFrame.url = u;
+    }
+    once(k, fn) {
+      this._winEvents[k] = fn;
+    }
+    on(k, fn) {
+      this._winEvents[k] = fn;
+    }
+  }
+
+  const electron = {
+    app: {
+      dock: { hide() {} },
+      setPath() {},
+      focus(opts) {
+        appOps.push(["app.focus", opts]);
+      },
+      hide() {
+        appOps.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on(k, fn) {
+        appEvents[k] = fn;
+      },
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        workArea: { x: 0, y: 25, width: 1440, height: 855 },
+      }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true, unregisterAll() {} },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: MockWindow,
+  };
+
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  const hudWin = windows[0];
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+
+  // 1) Opening Preferences steals macOS app focus; closing/hiding it leaves zero focused windows,
+  //    yet Electron stays frontmost until releaseHudFocus calls app.hide().
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  const settingsWin = windows[1];
+  settingsWin._winEvents["ready-to-show"]?.();
+  settingsWin._winEvents["close"]?.({ preventDefault() {} });
+  assert.equal(settingsWin.isVisible(), false);
+
+  appOps.length = 0;
+  handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["app.hide"]]);
+
+  // 2) Immediately releasing again does not double-hide once appActive was cleared.
+  appOps.length = 0;
+  handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 2 });
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), []);
+
+  // 3) OS activation without any focused BrowserWindow still yields on releaseHudFocus.
+  appEvents["did-become-active"]?.();
+  appOps.length = 0;
+  handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 3 });
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["app.hide"]]);
+
+  // 4) When the user switches to an external app (did-resign-active), stale focus flags clear
+  //    so subsequent voice starts do not redundantly call app.hide().
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  appEvents["did-resign-active"]?.();
+  appOps.length = 0;
+  handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 4 });
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), []);
 });

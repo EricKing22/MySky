@@ -10,6 +10,7 @@ import inspect
 import json
 import math
 import platform
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -37,10 +38,47 @@ from ..protocol import (
     parse_non_empty_str,
     parse_strict_int,
     summarize_action,
+    truncate_ax_tree,
 )
 from ..runtime import DesktopRuntime, register_macos_main_loop
 from ..runtime.base import DispatchAborted, WindowInfo
 from ..safety import SafetyGuard
+from ..skydive_dsl import desktop_action_to_skydive_program, parse_skydive_program
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CONTROL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_CODE_FENCE_EDGE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
+
+
+def _format_proposal_atomic_action(reply: dict[str, Any], action: DesktopAction) -> str:
+    """Return canonical Skydive-17 atomic-action DSL (never JSON/prose) for trace display."""
+    raw = reply.get("raw_text")
+    if isinstance(raw, str) and raw.strip():
+        cleaned = _THINK_BLOCK_RE.sub("", raw)
+        cleaned = _CODE_FENCE_EDGE_RE.sub("", cleaned.strip()).strip()
+        if cleaned.lower() in {"<|silent|>", "silent"}:
+            return "silent"
+        cleaned = _CONTROL_TAG_RE.sub("", cleaned).strip()
+        if cleaned:
+            with contextlib.suppress(ProtocolError):
+                program = parse_skydive_program(
+                    cleaned,
+                    allow_markdown_fence=True,
+                    require_balanced_release=False,
+                )
+                if program.silent:
+                    return "silent"
+                rendered = program.to_text().strip()
+                if rendered:
+                    return rendered[:2000]
+    with contextlib.suppress(Exception):
+        program = desktop_action_to_skydive_program(action)
+        if program.silent:
+            return "silent"
+        rendered = program.to_text().strip()
+        if rendered:
+            return rendered[:2000]
+    return ""
 
 
 class _DispatchOutcome(str, Enum):
@@ -394,9 +432,13 @@ class MySkyController:
         self.monitor = self._new_monitor()
         self.revision = 0
         self._lock = threading.Lock()
+        self._ax_tree_enabled: bool = bool(settings.ax_tree.enabled)
         self._active_token: _RunToken | None = None
         self._active_ws: Any = None
         self._active_state: _GoalLoopState | None = None
+        self._pending_dispatch_reconcile: (
+            tuple[asyncio.Task[Any], Any, _GoalLoopState, int, DesktopAction, str] | None
+        ) = None
 
     def _emit_trace(self, event: dict[str, Any]) -> None:
         if self._on_trace is not None:
@@ -434,18 +476,20 @@ class MySkyController:
             if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
             else None
         )
-        self._emit_trace(
-            {
-                "kind": "step.proposal",
-                "step": step,
-                "action_id": proposal[0],
-                "model": str(reply.get("model") or ""),
-                "model_latency_ms": model_latency_ms,
-                "action": proposal[1].to_dict(),
-                "window_app": frame.window_app or frame.window_owner,
-                "window_title": frame.window_title,
-            }
-        )
+        atomic_action = _format_proposal_atomic_action(reply, proposal[1])
+        trace_ev: dict[str, Any] = {
+            "kind": "step.proposal",
+            "step": step,
+            "action_id": proposal[0],
+            "model": str(reply.get("model") or ""),
+            "model_latency_ms": model_latency_ms,
+            "action": proposal[1].to_dict(),
+            "window_app": frame.window_app or frame.window_owner,
+            "window_title": frame.window_title,
+        }
+        if atomic_action:
+            trace_ev["atomic_action"] = atomic_action
+        self._emit_trace(trace_ev)
 
     @property
     def has_active_session(self) -> bool:
@@ -470,6 +514,16 @@ class MySkyController:
         with self._lock:
             st = self._active_state
             return st.video_stream_fps if st is not None else 0.0
+
+    @property
+    def ax_tree_enabled(self) -> bool:
+        with self._lock:
+            return self._ax_tree_enabled
+
+    def set_ax_tree_enabled(self, enabled: bool) -> None:
+        """Toggle foreground AX tree capture live for the next captured step."""
+        with self._lock:
+            self._ax_tree_enabled = bool(enabled)
 
     def _new_guard(
         self, confirm_callback: Callable[[DesktopAction, str], bool] | None = None
@@ -1813,9 +1867,8 @@ class MySkyController:
 
         # Update only this run's isolated baseline using the deterministic dispatched target —
         # never blindly trust a post-dispatch readback that may already reflect human takeover.
-        if receipt.ok and expected_ptr is not None:
-            if not token.is_cancelled():
-                guard.record_dispatched_pointer(expected_ptr)
+        if receipt.ok and expected_ptr is not None and not token.is_cancelled():
+            guard.record_dispatched_pointer(expected_ptr)
             post_ptr = self._wait_for_dispatched_pointer_sync(
                 guard,
                 pre_ptr=last_pre_ptr[0],
@@ -1889,9 +1942,8 @@ class MySkyController:
             payload["stream_frames"] = True
         return payload
 
-    @staticmethod
     def _build_frame_push_payload(
-        frame: FrameRecord, *, trigger: str | None = None, revision: int | None = None
+        self, frame: FrameRecord, *, trigger: str | None = None, revision: int | None = None
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "type": "frame.push",
@@ -1907,6 +1959,8 @@ class MySkyController:
             payload["trigger"] = trigger
         if revision is not None:
             payload["revision"] = revision
+        if frame.ax_tree and trigger != "stream" and self.ax_tree_enabled:
+            payload["ax_tree"] = frame.ax_tree
         return payload
 
     async def _push_initial_context_frame_if_safe(
@@ -2581,6 +2635,15 @@ class MySkyController:
                 ),
                 False,
             )
+        if self.ax_tree_enabled:
+            ax_tree = await asyncio.to_thread(self._capture_ax_tree_safe, state.guard, frame)
+            if state.token.is_cancelled():
+                return None, await self._cancel_run(ws, state, step - 1), False
+            if state.token.has_barge_in_or_steer():
+                if not state.last_pushed_digest and state.token.is_barge_in_active():
+                    await self._push_initial_context_frame_if_safe(ws, state, frame)
+                return None, None, True
+            frame.ax_tree = ax_tree if self.ax_tree_enabled else ""
         return frame, None, False
 
     async def _continuous_video_pump(self, ws: Any, state: _GoalLoopState) -> None:
@@ -2702,6 +2765,27 @@ class MySkyController:
                     continue
             state.drain_stale_wire = False
             return msg, "ok"
+
+    def _capture_ax_tree_safe(self, guard: SafetyGuard, frame: FrameRecord) -> str:
+        """Collect a bounded accessibility tree ONLY after protected-window & stability checks pass."""
+        if not self.ax_tree_enabled:
+            return ""
+        ax_cfg = self.settings.ax_tree
+        if not frame.window_stable or self._frame_window_violation(guard, frame) is not None:
+            return ""
+        try:
+            raw = self.runtime.capture_ax_tree(
+                frame,
+                max_nodes=ax_cfg.max_nodes,
+                max_depth=ax_cfg.max_depth,
+                timeout_ms=ax_cfg.timeout_ms,
+                max_chars=ax_cfg.max_chars,
+                is_protected_title=guard.is_protected_window,
+                is_protected_bundle_id=guard.is_protected_bundle_id,
+            )
+        except Exception:
+            return ""
+        return truncate_ax_tree(raw, max_chars=ax_cfg.max_chars)
 
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
@@ -3059,15 +3143,50 @@ class MySkyController:
                 ws, state, step, action_id, action, live_title, frame.digest
             )
 
-        outcome, maybe_receipt, detail = await asyncio.to_thread(
-            self._safe_dispatch_sync,
-            action,
-            action_id,
-            live_title,
-            state.token,
-            expected_window=live_fg if is_mutating else None,
-            allow_focus_handoff_settle=(verdict.reason == "user_confirmed"),
+        dispatch_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._safe_dispatch_sync,
+                action,
+                action_id,
+                live_title,
+                state.token,
+                expected_window=live_fg if is_mutating else None,
+                allow_focus_handoff_settle=(verdict.reason == "user_confirmed"),
+            )
         )
+        try:
+            outcome, maybe_receipt, detail = await asyncio.shield(dispatch_task)
+        except asyncio.CancelledError:
+            state.token.cancel()
+            dispatch_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            try:
+                outcome, maybe_receipt, detail = await asyncio.wait_for(
+                    asyncio.shield(dispatch_task), timeout=0.15
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                self._pending_dispatch_reconcile = (
+                    dispatch_task,
+                    ws,
+                    state,
+                    step,
+                    action,
+                    frame.digest,
+                )
+            except BaseException:
+                pass
+            else:
+                if outcome is _DispatchOutcome.DISPATCHED and maybe_receipt is not None:
+                    with contextlib.suppress(BaseException):
+                        await self._record_step_receipt(
+                            ws,
+                            state,
+                            step,
+                            action,
+                            maybe_receipt,
+                            frame_digest=frame.digest,
+                            send_ws=False,
+                        )
+            raise
         if outcome is _DispatchOutcome.CANCELLED:
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
         if outcome is _DispatchOutcome.PREEMPTED:
@@ -3097,6 +3216,28 @@ class MySkyController:
             state.guard.rollback_failed_dispatch(action, loop_snapshot)
         return _StepDispatchResult(receipt=maybe_receipt, post_takeover=detail)
 
+    async def await_pending_dispatch_reconcile(self, timeout: float = 5.0) -> None:
+        """Wait for an in-flight OS dispatch after cancel so executed steps are recorded."""
+        pending = self._pending_dispatch_reconcile
+        self._pending_dispatch_reconcile = None
+        if pending is None:
+            return
+        dispatch_task, ws, state, step, action, frame_digest = pending
+        with contextlib.suppress(BaseException):
+            outcome, maybe_receipt, _ = await asyncio.wait_for(
+                asyncio.shield(dispatch_task), timeout=timeout
+            )
+            if outcome is _DispatchOutcome.DISPATCHED and maybe_receipt is not None:
+                await self._record_step_receipt(
+                    ws,
+                    state,
+                    step,
+                    action,
+                    maybe_receipt,
+                    frame_digest=frame_digest,
+                    send_ws=False,
+                )
+
     async def _record_step_receipt(
         self,
         ws: Any,
@@ -3106,6 +3247,7 @@ class MySkyController:
         receipt: ExecutionReceipt,
         *,
         frame_digest: str = "",
+        send_ws: bool = True,
     ) -> None:
         state.title_reobserve_count = 0
         if frame_digest:
@@ -3129,15 +3271,16 @@ class MySkyController:
         if self._on_step is not None:
             with contextlib.suppress(Exception):
                 self._on_step(step, action, receipt)
-        await self._ws_send_json(
-            ws,
-            state,
-            {
-                "type": "action.receipt",
-                **receipt.to_dict(),
-                "action": summarize_action(action),
-            },
-        )
+        if send_ws:
+            await self._ws_send_json(
+                ws,
+                state,
+                {
+                    "type": "action.receipt",
+                    **receipt.to_dict(),
+                    "action": summarize_action(action),
+                },
+            )
 
     @staticmethod
     def _frame_progress_key(frame: FrameRecord) -> tuple[str, str, str, str]:
@@ -3353,7 +3496,10 @@ class MySkyController:
                             action,
                             dispatched.receipt,
                             frame_digest=frame.digest,
+                            send_ws=not token.is_cancelled(),
                         )
+                        if token.is_cancelled():
+                            return await self._cancel_run(ws, state, step)
                         if dispatched.post_takeover:
                             return state.fail(step, dispatched.post_takeover)
                         if action.kind in TERMINAL_ACTIONS:

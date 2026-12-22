@@ -77,7 +77,7 @@ export class MicStreamCapture {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(2048, 1, 1);
+      const processor = ctx.createScriptProcessor(1024, 1, 1);
       const sink = ctx.createGain();
       sink.gain.value = 0;
 

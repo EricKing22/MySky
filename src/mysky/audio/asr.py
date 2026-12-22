@@ -220,6 +220,23 @@ class HttpASRBackend(ASRBackend):
         payload = resp.json()
         if not isinstance(payload, dict):
             raise ValueError("ASR backend returned non-object JSON payload")
+        raw_segments = payload.get("segments")
+        if isinstance(raw_segments, list) and raw_segments:
+            dict_segments = [s for s in raw_segments if isinstance(s, dict)]
+            if dict_segments and all(
+                (
+                    isinstance(s.get("no_speech_prob"), int | float)
+                    and not isinstance(s.get("no_speech_prob"), bool)
+                    and float(s["no_speech_prob"]) > 0.85
+                )
+                or (
+                    isinstance(s.get("compression_ratio"), int | float)
+                    and not isinstance(s.get("compression_ratio"), bool)
+                    and float(s["compression_ratio"]) > 2.8
+                )
+                for s in dict_segments
+            ):
+                return ""
         return str(payload.get("text") or "").strip()
 
 

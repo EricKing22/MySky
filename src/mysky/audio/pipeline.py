@@ -79,6 +79,170 @@ _STRIP_UNICODE_CATEGORIES: frozenset[str] = frozenset({"P", "S", "Z", "C"})
 _KEEP_SYMBOL_CHARS: frozenset[str] = frozenset("&@#+/%$¥€£")
 _REPEAT_CHAR_RE = re.compile(r"(.)\1+")
 _TRIPLE_REPEAT_CHAR_RE = re.compile(r"(.)\1{2,}")
+_ENUM_SPLIT_RE = re.compile(r"[,，、;；]+")
+_OUTER_PUNCT_RE = re.compile(
+    r"^[\s.。!！?？:：\"'“”‘’()（）\[\]【】]+|[\s.。!！?？:：\"'“”‘’()（）\[\]【】]+$"
+)
+_HOTWORD_BROWSERS: frozenset[str] = frozenset(
+    {
+        "浏览器",
+        "chrome",
+        "safari",
+        "firefox",
+        "edge",
+    }
+)
+_HOTWORD_SITES_APPS: frozenset[str] = frozenset(
+    {
+        "哔哩哔哩",
+        "b站",
+        "小红书",
+        "知乎",
+        "微博",
+        "抖音",
+        "淘宝",
+        "京东",
+        "微信",
+        "飞书",
+        "钉钉",
+        "github",
+        "youtube",
+        "google",
+    }
+)
+_HOTWORD_UI_ACTIONS: frozenset[str] = frozenset(
+    {
+        "tab",
+        "标签页",
+        "关闭",
+        "停止",
+        "停下",
+        "打开",
+        "点击",
+        "搜索",
+        "桌面",
+        "窗口",
+        "滚动",
+        "输入",
+    }
+)
+_ASR_HOTWORD_LEXICON: frozenset[str] = _HOTWORD_BROWSERS | _HOTWORD_SITES_APPS | _HOTWORD_UI_ACTIONS
+_EMERGENCY_STOP_GUARD_PHRASES: frozenset[str] = STOP_PHRASES | frozenset(
+    {
+        "停止执行",
+        "停止操作",
+        "停止任务",
+        "全部停止",
+        "停一下",
+        "停下来",
+        "停手",
+        "停住",
+        "停停停",
+        "停停",
+        "暂停执行",
+        "暂停操作",
+        "暂停任务",
+        "暂停",
+        "暂停一下",
+        "取消执行",
+        "取消操作",
+        "取消任务",
+        "算了",
+        "别点",
+        "不要点",
+        "别点了",
+        "不要点了",
+        "别动",
+        "不要动",
+        "别操作",
+        "别操作了",
+        "不要操作",
+        "不要操作了",
+        "stopnow",
+        "stopit",
+        "pleasestop",
+        "pause",
+        "cancelit",
+        "cancelthat",
+    }
+)
+_EN_CLAUSE_LEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "open",
+        "click",
+        "search",
+        "close",
+        "type",
+        "enter",
+        "press",
+        "select",
+        "switch",
+        "find",
+        "check",
+        "don't",
+        "dont",
+        "do",
+        "not",
+        "no",
+        "please",
+        "stop",
+        "wait",
+        "cancel",
+        "delete",
+        "remove",
+        "copy",
+        "paste",
+        "send",
+        "go",
+        "navigate",
+        "scroll",
+    }
+)
+_CLAUSE_PREFIXES: tuple[str, ...] = (
+    "不要",
+    "别",
+    "请",
+    "帮",
+    "给",
+    "把",
+    "先",
+    "再",
+    "然后",
+    "改",
+    "换",
+    "千万",
+    "马上",
+    "立刻",
+)
+_VERB_OBJECT_PREFIXES: tuple[str, ...] = (
+    "打开",
+    "点击",
+    "搜索",
+    "关闭",
+    "关掉",
+    "退出",
+    "输入",
+    "查找",
+    "对比",
+    "查看",
+    "进入",
+    "切换",
+    "取消",
+    "暂停",
+)
+_STANDALONE_COMMAND_LEAD_VERBS: frozenset[str] = frozenset(
+    {
+        *_VERB_OBJECT_PREFIXES,
+        *_EN_CLAUSE_LEAD_WORDS,
+        "停止",
+        "停下",
+        "block",
+        "quit",
+        "exit",
+        "mute",
+        "pin",
+    }
+)
 MIN_PARTIAL_INTERVAL_MS = 250
 
 
@@ -90,6 +254,84 @@ def normalize_phrase(text: str) -> str:
     )
 
 
+def _split_enum_items(text: str) -> list[str]:
+    cleaned = _OUTER_PUNCT_RE.sub("", unicodedata.normalize("NFKC", text or "").strip())
+    if not cleaned:
+        return []
+    out: list[str] = []
+    for part in _ENUM_SPLIT_RE.split(cleaned):
+        item = _OUTER_PUNCT_RE.sub("", part.strip())
+        if item:
+            out.append(item)
+    return out
+
+
+def _is_pure_hotword_item(item: str) -> bool:
+    """Return True only for isolated short dictionary headwords, never natural command clauses."""
+    words = item.split()
+    if not item or len(item) > 12 or len(words) > 2:
+        return False
+    if len(words) >= 2 and words[0].lower() in _EN_CLAUSE_LEAD_WORDS:
+        return False
+    cjk_count = sum(1 for ch in item if "\u4e00" <= ch <= "\u9fff")
+    if cjk_count > 4:
+        return False
+    if any(item.startswith(prefix) for prefix in _CLAUSE_PREFIXES):
+        return False
+    return not (len(item) > 2 and any(item.startswith(verb) for verb in _VERB_OBJECT_PREFIXES))
+
+
+def is_asr_hallucination(text: str, *, prompt_hints: tuple[str, ...] = ()) -> bool:
+    """Detect Whisper `initial_prompt` echoes and comma-separated hotword-list hallucinations."""
+    raw_norm = normalize_phrase(text)
+    if not raw_norm or raw_norm in _EMERGENCY_STOP_GUARD_PHRASES:
+        return False
+
+    # 1. Explicit match or high token overlap against operator-configured ASR prompt hints.
+    text_items = _split_enum_items(text)
+    text_tokens = [tok for item in text_items if (tok := normalize_phrase(item))]
+    all_pure_items = bool(text_items) and all(_is_pure_hotword_item(item) for item in text_items)
+    starts_with_command_verb = (
+        bool(text_tokens) and text_tokens[0] in _STANDALONE_COMMAND_LEAD_VERBS
+    )
+    for hint in prompt_hints:
+        hint_norm = normalize_phrase(hint)
+        if not hint_norm:
+            continue
+        if raw_norm == hint_norm:
+            return True
+        if (
+            len(hint_norm) >= 12
+            and len(raw_norm) >= 12
+            and (raw_norm in hint_norm or raw_norm.replace(hint_norm, "") == "")
+        ):
+            return True
+        if all_pure_items and not starts_with_command_verb:
+            hint_tokens = {
+                tok for item in _split_enum_items(hint) if (tok := normalize_phrase(item))
+            }
+            if (
+                len(hint_tokens) >= 4
+                and len(text_tokens) >= 4
+                and len(set(text_tokens)) >= 4
+                and all(tok in hint_tokens for tok in text_tokens)
+            ):
+                return True
+
+    # 2. Zero-config detector for pure Whisper hotword-dictionary lists (100% known headwords).
+    if len(text_items) < 6 or not all_pure_items or starts_with_command_verb:
+        return False
+    if not all(tok in _ASR_HOTWORD_LEXICON for tok in text_tokens):
+        return False
+    token_set = set(text_tokens)
+    categories_hit = sum(
+        1
+        for cat in (_HOTWORD_BROWSERS, _HOTWORD_SITES_APPS, _HOTWORD_UI_ACTIONS)
+        if token_set & cat
+    )
+    return categories_hit >= 2 and len(token_set) >= 5
+
+
 def is_stop_phrase(text: str) -> bool:
     norm = normalize_phrase(text)
     if not norm:
@@ -97,13 +339,20 @@ def is_stop_phrase(text: str) -> bool:
     return norm in STOP_PHRASES
 
 
-def should_suppress_transcript(text: str, *, active: bool) -> bool:
-    """Suppress empty or pure filler-noise transcripts while preserving short steering commands."""
+def should_suppress_transcript(
+    text: str,
+    *,
+    active: bool,
+    prompt_hints: tuple[str, ...] = (),
+) -> bool:
+    """Suppress empty, prompt-echo/hotword hallucinations, or active filler-noise transcripts."""
     norm = normalize_phrase(text)
     if not norm:
         return True
     if is_stop_phrase(norm):
         return False
+    if is_asr_hallucination(text, prompt_hints=prompt_hints):
+        return True
     if not active:
         return False
     return (
@@ -257,6 +506,26 @@ class AudioGatePipeline:
         self._pre_roll.clear()
         self._onset_frames.clear()
         self._raw_buffer.clear()
+
+    @property
+    def has_active_speech(self) -> bool:
+        """Return True while an utterance is open or voiced onset frames are accumulating."""
+        return self._in_speech or self._speech_streak > 0 or bool(self._onset_frames)
+
+    def drain_pre_onset_pcm(self) -> bytes:
+        """Extract buffered pre-onset speech or sub-frame PCM before a mode handover and reset."""
+        if self._in_speech:
+            return b""
+        chunks: list[bytes] = []
+        if self._onset_frames:
+            chunks.extend(self._pre_roll)
+            chunks.extend(self._onset_frames)
+        if self._pending_pcm:
+            chunks.append(bytes(self._pending_pcm))
+        if not chunks:
+            return b""
+        self.reset()
+        return b"".join(chunks)
 
     def push_pcm16(self, pcm16: bytes) -> list[AudioEvent]:
         """Accumulate 16-bit mono LE PCM bytes and process exact fixed-size frames in O(N)."""

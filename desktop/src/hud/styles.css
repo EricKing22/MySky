@@ -161,6 +161,12 @@ body,
   cursor: pointer;
 }
 
+.ms-pill.collapsed.compact.listening {
+  width: 84px;
+  padding: 0 5px 0 13px;
+  gap: 6px;
+}
+
 .ms-pill.collapsed.compact:hover {
   background:
     radial-gradient(125% 88% at 50% -24%, rgba(255, 255, 255, 0.27) 0%, rgba(255, 255, 255, 0.045) 50%, transparent 70%),
@@ -302,21 +308,21 @@ body,
 .ms-pill[data-voice-phase="speaking"]::before {
   background: linear-gradient(
     138deg,
-    rgba(186, 230, 253, 0.96) 0%,
-    rgba(56, 189, 248, 0.44) 36%,
-    rgba(52, 211, 153, 0.24) 64%,
-    rgba(167, 243, 208, 0.82) 100%
+    rgba(167, 243, 208, 0.96) 0%,
+    rgba(52, 211, 153, 0.48) 38%,
+    rgba(16, 185, 129, 0.24) 64%,
+    rgba(167, 243, 208, 0.84) 100%
   );
 }
 
 .ms-pill[data-voice-phase="speaking"]::after {
-  background: radial-gradient(92% 120% at 16% 50%, rgba(56, 189, 248, 0.24) 0%, transparent 72%);
+  background: radial-gradient(92% 120% at 16% 50%, rgba(52, 211, 153, 0.24) 0%, transparent 72%);
   opacity: 1;
   animation: msSoftAmbient 1.25s ease-in-out infinite;
 }
 
 .ms-pill[data-voice-phase="speaking"] .ms-wave-bar {
-  background: linear-gradient(180deg, #bae6fd 0%, #38bdf8 55%, #34d399 100%);
+  background: linear-gradient(180deg, #d1fae5 0%, #34d399 55%, #10b981 100%);
 }
 
 .ms-pill[data-tone="done"]::before {
@@ -566,12 +572,14 @@ body,
   cursor: not-allowed;
 }
 
+.ms-mic-trigger.recording,
 .ms-icon-btn.recording {
   background: rgba(52, 211, 153, 0.24);
   color: #a7f3d0;
   box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.32);
 }
 
+.ms-mic-trigger.recording:hover:not(:disabled),
 .ms-icon-btn.recording:hover:not(:disabled) {
   background: rgba(52, 211, 153, 0.34);
   color: #ecfdf5;
@@ -1018,211 +1026,6 @@ body,
   }
 }
 
-/* Single-capsule attached live dialogue feed (inside HUD stack, never a second pill) */
-.ms-sheet.ms-dialogue {
-  width: 344px;
-  max-width: calc(100vw - 16px);
-  border-radius: 16px;
-  padding: 8px 10px 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  pointer-events: auto;
-  animation: msSheetRise var(--ms-dur-reveal) var(--ms-ease-out) both;
-}
-
-.ms-sheet.ms-dialogue[data-voice-phase="speaking"]::before {
-  background: linear-gradient(
-    138deg,
-    rgba(56, 189, 248, 0.72) 0%,
-    rgba(52, 211, 153, 0.36) 52%,
-    rgba(125, 211, 252, 0.56) 100%
-  );
-}
-
-.ms-sheet.ms-dialogue[data-voice-phase="barge_in"]::before {
-  background: linear-gradient(
-    138deg,
-    rgba(251, 191, 36, 0.78) 0%,
-    rgba(251, 191, 36, 0.28) 54%,
-    rgba(253, 224, 71, 0.58) 100%
-  );
-}
-
-.ms-dialogue-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 2px 5px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.ms-dialogue-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.ms-dialogue-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: rgba(148, 163, 184, 0.75);
-  flex-shrink: 0;
-}
-
-.ms-dialogue-dot.active {
-  background: var(--sky);
-  box-shadow: 0 0 6px rgba(147, 197, 253, 0.7);
-}
-
-.ms-dialogue-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.01em;
-}
-
-.ms-dialogue-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.ms-dialogue-text-btn {
-  border: none;
-  background: transparent;
-  color: var(--dim);
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
-}
-
-.ms-dialogue-text-btn:hover {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.09);
-}
-
-.ms-dialogue-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 158px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding-right: 2px;
-  user-select: text;
-}
-
-.ms-dialogue-list::-webkit-scrollbar {
-  width: 4px;
-}
-
-.ms-dialogue-list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
-  border-radius: 999px;
-}
-
-.ms-dialogue-empty {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--dim);
-  padding: 4px 2px;
-}
-
-.ms-msg {
-  max-width: 92%;
-  padding: 6px 9px;
-  border-radius: 11px;
-  font-size: 12.5px;
-  line-height: 1.42;
-  word-break: break-word;
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 5px;
-}
-
-.ms-msg.user {
-  align-self: flex-end;
-  background: rgba(56, 189, 248, 0.16);
-  border: 0.5px solid rgba(125, 211, 252, 0.28);
-  color: #f0f9ff;
-}
-
-.ms-msg.user.live {
-  background: rgba(52, 211, 153, 0.16);
-  border-color: rgba(52, 211, 153, 0.44);
-  color: #ecfdf5;
-}
-
-.ms-msg.user.live.barge {
-  background: rgba(251, 191, 36, 0.16);
-  border-color: rgba(251, 191, 36, 0.48);
-  color: #fefce8;
-}
-
-.ms-msg.assistant {
-  align-self: flex-start;
-  background: rgba(255, 255, 255, 0.065);
-  border: 0.5px solid rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.9);
-}
-
-.ms-msg.assistant.tone-action {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.ms-msg.assistant.tone-ask {
-  background: rgba(251, 191, 36, 0.12);
-  border-color: rgba(251, 191, 36, 0.34);
-  color: #fef3c7;
-}
-
-.ms-msg.assistant.tone-done {
-  background: rgba(52, 211, 153, 0.12);
-  border-color: rgba(52, 211, 153, 0.32);
-  color: #d1fae5;
-}
-
-.ms-msg.assistant.tone-error {
-  background: rgba(255, 94, 87, 0.14);
-  border-color: rgba(255, 94, 87, 0.36);
-  color: #fee2e2;
-}
-
-.ms-msg-step {
-  flex-shrink: 0;
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--sky);
-  opacity: 0.85;
-  padding-top: 1px;
-}
-
-.ms-msg-live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  margin-top: 6px;
-  flex-shrink: 0;
-  background: var(--green);
-  animation: msSoftDot 1s ease-in-out infinite;
-}
-
-.ms-msg.user.live.barge .ms-msg-live-dot {
-  background: var(--amber);
-}
-
-.ms-msg-text {
-  min-width: 0;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ms-pill,
   .ms-pill.collapsed,
@@ -1233,8 +1036,7 @@ body,
   .ms-mini-act,
   .ms-send-btn,
   .ms-sheet-close,
-  .ms-btn,
-  .ms-dialogue-text-btn {
+  .ms-btn {
     transition-duration: 1ms;
   }
   .ms-expanded-body,
@@ -1245,7 +1047,6 @@ body,
   .ms-sheet,
   .ms-pill::after,
   .ms-dot,
-  .ms-msg-live-dot,
   .ms-wave.connecting .ms-wave-bar {
     animation: none;
   }

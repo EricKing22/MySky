@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
+
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
@@ -220,6 +222,7 @@ class AudioSettings:
     asr_url: str = ""
     asr_api_key: str = ""
     asr_model: str = "whisper-1"
+    asr_suppress_prompts: tuple[str, ...] = ()
     local_asr_model_dir: str = ""
     local_asr_language: str = "auto"
     local_asr_threads: int = 0
@@ -248,6 +251,11 @@ class AudioSettings:
             asr_url=_env_str("MYSKY_ASR_URL", ""),
             asr_api_key=_env_str("MYSKY_ASR_API_KEY", ""),
             asr_model=_env_str("MYSKY_ASR_MODEL", "whisper-1") or "whisper-1",
+            asr_suppress_prompts=tuple(
+                part.strip()
+                for part in re.split(r"[\r\n]+", _env_str("MYSKY_ASR_SUPPRESS_PROMPTS", ""))
+                if part.strip()
+            ),
             local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
             local_asr_language=_env_choice(
                 "MYSKY_LOCAL_ASR_LANGUAGE",
@@ -319,6 +327,30 @@ class SafetySettings:
 
 
 @dataclass(frozen=True)
+class AxTreeSettings:
+    enabled: bool = False
+    gateway_accept: bool = True
+    max_nodes: int = 120
+    max_depth: int = DEFAULT_AX_MAX_DEPTH
+    timeout_ms: int = 80
+    max_chars: int = 3200
+
+    @classmethod
+    def from_env(cls) -> AxTreeSettings:
+        return cls(
+            enabled=_env_bool("MYSKY_AX_TREE_ENABLED", False),
+            gateway_accept=_env_bool("MYSKY_GATEWAY_ACCEPT_AX_TREE", True),
+            max_nodes=min(500, max(1, _env_int("MYSKY_AX_TREE_MAX_NODES", 120))),
+            max_depth=min(
+                MAX_AX_MAX_DEPTH,
+                max(1, _env_int("MYSKY_AX_TREE_MAX_DEPTH", DEFAULT_AX_MAX_DEPTH)),
+            ),
+            timeout_ms=min(2000, max(10, _env_int("MYSKY_AX_TREE_TIMEOUT_MS", 80))),
+            max_chars=min(16_000, max(256, _env_int("MYSKY_AX_TREE_MAX_CHARS", 3200))),
+        )
+
+
+@dataclass(frozen=True)
 class DuplexSettings:
     """Environment-driven settings for an external Realtime full-duplex Omni server."""
 
@@ -379,6 +411,7 @@ class AppSettings:
     model: ModelSettings = field(default_factory=ModelSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
     safety: SafetySettings = field(default_factory=SafetySettings)
+    ax_tree: AxTreeSettings = field(default_factory=AxTreeSettings)
     duplex: DuplexSettings = field(default_factory=DuplexSettings)
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
 
@@ -391,6 +424,7 @@ class AppSettings:
             model=ModelSettings.from_env(),
             audio=AudioSettings.from_env(),
             safety=SafetySettings.from_env(),
+            ax_tree=AxTreeSettings.from_env(),
             duplex=DuplexSettings.from_env(),
             gateway_url=_env_str("MYSKY_GATEWAY_URL", default_url),
         )

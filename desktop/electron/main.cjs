@@ -21,6 +21,9 @@ const ENV_DATA_DIR = String(process.env.MYSKY_ELECTRON_DATA || "").trim();
 const DATA_DIR = ENV_DATA_DIR
   ? path.resolve(ENV_DATA_DIR)
   : path.join(PROJECT_ROOT, ".electron-data");
+const ALLOW_SCREEN_CAPTURE = /^(1|true|yes|on)$/i.test(
+  String(process.env.MYSKY_ALLOW_SCREEN_CAPTURE || "").trim(),
+);
 
 const MARGIN_EDGE = 20;
 const CAPSULE_W = 96;
@@ -50,6 +53,7 @@ const shell = {
   runtimeKind: "desktop",
   pinned: true,
   tracePinned: true,
+  traceClickThrough: false,
   overlayEnabled: true,
   overlayReady: false,
   overlayVisible: false,
@@ -60,6 +64,7 @@ const shell = {
   hudContentW: CAPSULE_W,
   hudContentH: CAPSULE_H,
   stoleAppFocus: false,
+  appActive: false,
   clientFocusEpoch: 0,
   anchorRight: 0,
   anchorBottom: 0,
@@ -535,8 +540,9 @@ function createHudWindow() {
   if (typeof win.setContentProtection === "function") {
     // Exclude the floating HUD overlay (and its running spinner) from OS screen captures
     // (macOS NSWindow.sharingType = .none; Windows WDA_EXCLUDEFROMCAPTURE) so screen
-    // capture / frame_digest / VLM grounding observe only the underlying desktop.
-    win.setContentProtection(true);
+    // capture / frame_digest / VLM grounding observe only the underlying desktop,
+    // unless explicitly opted into screen recording via MYSKY_ALLOW_SCREEN_CAPTURE=1.
+    win.setContentProtection(!ALLOW_SCREEN_CAPTURE);
   }
   applyFloatingSpacePinning(win, {
     pinned: shell.pinned,
@@ -562,6 +568,7 @@ function createHudWindow() {
     shell.hud = null;
     shell.hudFixedCanvas = false;
     shell.hudIgnoreMouse = false;
+    applyTraceClickThrough(false);
   });
 
   shell.hud = win;
@@ -581,6 +588,8 @@ function openPreferencesWindow() {
     if (shell.settings.isMinimized()) shell.settings.restore();
     if (process.platform === "darwin" && typeof app.focus === "function") {
       app.focus({ steal: true });
+      shell.stoleAppFocus = true;
+      shell.appActive = true;
     }
     shell.settings.show();
     shell.settings.focus();
@@ -613,6 +622,8 @@ function openPreferencesWindow() {
     if (!win.isDestroyed()) {
       if (process.platform === "darwin" && typeof app.focus === "function") {
         app.focus({ steal: true });
+        shell.stoleAppFocus = true;
+        shell.appActive = true;
       }
       win.show();
       win.focus();
@@ -641,6 +652,25 @@ function applyTracePinState(nextPinned) {
   });
 }
 
+function applyTraceClickThrough(nextIgnore) {
+  shell.traceClickThrough = Boolean(nextIgnore);
+  if (
+    shell.trace &&
+    !shell.trace.isDestroyed() &&
+    typeof shell.trace.setIgnoreMouseEvents === "function"
+  ) {
+    shell.trace.setIgnoreMouseEvents(shell.traceClickThrough);
+  }
+  if (
+    shell.trace &&
+    !shell.trace.isDestroyed() &&
+    shell.trace.webContents &&
+    typeof shell.trace.webContents.send === "function"
+  ) {
+    shell.trace.webContents.send("trace:passthrough", shell.traceClickThrough);
+  }
+}
+
 function showTraceWindow(win) {
   if (!win || win.isDestroyed()) return;
   applyFloatingSpacePinning(win, {
@@ -649,11 +679,13 @@ function showTraceWindow(win) {
     relativeLevel: 0,
   });
   if (
-    process.platform === "darwin" &&
-    shell.tracePinned &&
+    (shell.traceClickThrough || (process.platform === "darwin" && shell.tracePinned)) &&
     typeof win.showInactive === "function"
   ) {
     win.showInactive();
+    if (shell.traceClickThrough && typeof win.setIgnoreMouseEvents === "function") {
+      win.setIgnoreMouseEvents(true);
+    }
     return;
   }
   win.show();
@@ -665,6 +697,7 @@ function openTraceWindow() {
     if (typeof shell.trace.isMinimized === "function" && shell.trace.isMinimized()) {
       shell.trace.restore();
     }
+    applyTraceClickThrough(shell.traceClickThrough);
     showTraceWindow(shell.trace);
     return;
   }
@@ -698,17 +731,27 @@ function openTraceWindow() {
   });
 
   if (typeof win.setContentProtection === "function") {
-    win.setContentProtection(true);
+    win.setContentProtection(!ALLOW_SCREEN_CAPTURE);
   }
   applyFloatingSpacePinning(win, {
     pinned: shell.tracePinned,
     level: "screen-saver",
     relativeLevel: 0,
   });
+  if (shell.traceClickThrough && typeof win.setIgnoreMouseEvents === "function") {
+    win.setIgnoreMouseEvents(true);
+  }
   lockWindowNavigation(win);
   win.once("ready-to-show", () => {
     showTraceWindow(win);
   });
+  if (win.webContents && typeof win.webContents.once === "function") {
+    win.webContents.once("did-finish-load", () => {
+      if (shell.trace === win && !win.isDestroyed()) {
+        win.webContents.send("trace:passthrough", shell.traceClickThrough);
+      }
+    });
+  }
   win.on("close", (ev) => {
     if (!shell.shuttingDown) {
       ev.preventDefault();
@@ -787,8 +830,9 @@ function ensureOverlayWindow() {
     win.setIgnoreMouseEvents(true);
   }
   if (typeof win.setContentProtection === "function") {
-    // Exclude AI pointer & subtitle overlay from OS screen capture so model frames stay clean.
-    win.setContentProtection(true);
+    // Exclude AI pointer & subtitle overlay from OS screen capture so model frames stay clean,
+    // unless explicitly opted into demo screen recording via MYSKY_ALLOW_SCREEN_CAPTURE=1.
+    win.setContentProtection(!ALLOW_SCREEN_CAPTURE);
   }
   applyFloatingSpacePinning(win, {
     pinned: true,
@@ -848,7 +892,10 @@ function forwardOverlayEvent(payload) {
   if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
     return;
   }
-  const passiveClear = payload.type === "overlay.reset" || payload.type === "pointer.hide";
+  const passiveClear =
+    payload.type === "overlay.reset" ||
+    payload.type === "caption.clear" ||
+    payload.type === "pointer.hide";
   if (!shell.overlayEnabled) return;
   if (passiveClear && (!shell.overlay || shell.overlay.isDestroyed())) {
     return;
@@ -881,6 +928,14 @@ function forwardOverlayEvent(payload) {
 
 function applyOverlayEnabled(nextEnabled) {
   shell.overlayEnabled = Boolean(nextEnabled);
+  if (
+    shell.hud &&
+    !shell.hud.isDestroyed() &&
+    shell.hud.webContents &&
+    typeof shell.hud.webContents.send === "function"
+  ) {
+    shell.hud.webContents.send("hud:overlay-enabled", shell.overlayEnabled);
+  }
   if (!shell.overlay || shell.overlay.isDestroyed()) {
     shell.overlayPendingEvents = [];
     return;
@@ -959,11 +1014,18 @@ function releaseHudFocus(opts) {
   const yieldToExternal = Boolean(opts && typeof opts === "object" && opts.yieldToExternal);
   const wasFocused = Boolean(
     shell.stoleAppFocus ||
+      shell.appActive ||
+      (typeof BrowserWindow.getFocusedWindow === "function" &&
+        BrowserWindow.getFocusedWindow() !== null) ||
       (typeof shell.hud.isFocused === "function" && shell.hud.isFocused()) ||
       (shell.trace &&
         !shell.trace.isDestroyed() &&
         typeof shell.trace.isFocused === "function" &&
-        shell.trace.isFocused()),
+        shell.trace.isFocused()) ||
+      (shell.settings &&
+        !shell.settings.isDestroyed() &&
+        typeof shell.settings.isFocused === "function" &&
+        shell.settings.isFocused()),
   );
   const settingsVisible = Boolean(
     shell.settings &&
@@ -1005,6 +1067,7 @@ function releaseHudFocus(opts) {
     if (process.platform === "darwin" && wasFocused) {
       shell.stoleAppFocus = false;
       if (willHideDarwinApp) {
+        shell.appActive = false;
         const traceVisible = Boolean(
           shell.trace &&
             !shell.trace.isDestroyed() &&
@@ -1036,6 +1099,9 @@ function releaseHudFocus(opts) {
             level: "screen-saver",
             relativeLevel: 0,
           });
+          if (shell.traceClickThrough && typeof shell.trace.setIgnoreMouseEvents === "function") {
+            shell.trace.setIgnoreMouseEvents(true);
+          }
         }
         if (
           shell.overlayEnabled &&
@@ -1068,6 +1134,7 @@ function focusHudWindow(opts) {
   if (process.platform === "darwin" && typeof app.focus === "function") {
     app.focus({ steal: true });
     shell.stoleAppFocus = true;
+    shell.appActive = true;
   }
   if (typeof shell.hud.show === "function") shell.hud.show();
   if (typeof shell.hud.focus === "function") shell.hud.focus();
@@ -1112,6 +1179,7 @@ function registerIpcEndpoints() {
       uiToken: shell.uiToken,
       runtime: shell.runtimeKind,
       platform: process.platform,
+      overlayEnabled: Boolean(shell.overlayEnabled),
     };
   });
 
@@ -1144,6 +1212,11 @@ function registerIpcEndpoints() {
   ipcMain.on("hud:set-ignore-mouse", (event, ignore) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     applyHudIgnoreMouse(Boolean(ignore));
+  });
+
+  ipcMain.on("hud:set-trace-passthrough", (event, ignore) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    applyTraceClickThrough(Boolean(ignore));
   });
 
   ipcMain.on("hud:overlay-event", (event, payload) => {
@@ -1222,7 +1295,7 @@ function registerIpcEndpoints() {
         click: () => applyPinState(!shell.pinned),
       },
       {
-        label: shell.overlayEnabled ? "✓ 屏幕跟随动效" : "屏幕跟随动效",
+        label: shell.overlayEnabled ? "✓ 屏幕跟随动效与字幕" : "屏幕跟随动效与字幕",
         click: () => applyOverlayEnabled(!shell.overlayEnabled),
       },
       {
@@ -1314,6 +1387,19 @@ function stopDaemonChild() {
   }
   shell.daemonChild = null;
 }
+
+app.on("did-become-active", () => {
+  shell.appActive = true;
+});
+
+app.on("did-resign-active", () => {
+  shell.appActive = false;
+  shell.stoleAppFocus = false;
+});
+
+app.on("browser-window-focus", () => {
+  shell.appActive = true;
+});
 
 app.on("activate", () => {
   if (!shell.shuttingDown && shell.daemonOrigin && (!shell.hud || shell.hud.isDestroyed())) {

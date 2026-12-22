@@ -19,7 +19,7 @@ from typing import Any, Literal
 from fastapi import WebSocketDisconnect
 
 from .asr import ASRBackend
-from .pipeline import AudioEvent, is_stop_phrase, should_suppress_transcript
+from .pipeline import AudioEvent, is_asr_hallucination, is_stop_phrase, should_suppress_transcript
 
 SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
 _FinalQueueItem = tuple[AudioEvent, bool, int] | tuple[Literal["flush_ack"], int] | None
@@ -34,10 +34,12 @@ class AudioStreamSession:
         send_json: SendJsonFn,
         asr: ASRBackend | None,
         sample_rate: int,
+        prompt_hints: tuple[str, ...] = (),
     ) -> None:
         self._send_json = send_json
         self._asr = asr
         self._sample_rate = max(8000, int(sample_rate))
+        self._prompt_hints: tuple[str, ...] = tuple(prompt_hints)
         self._generation: int = 0
         self._closed: bool = False
         self._partial_task: asyncio.Task[None] | None = None
@@ -214,6 +216,10 @@ class AudioStreamSession:
                             # Interim partial errors degrade silently without disrupting finals
                             # or blocking subsequent pending partials from draining.
                             partial_text = ""
+                        if partial_text and is_asr_hallucination(
+                            partial_text, prompt_hints=self._prompt_hints
+                        ):
+                            partial_text = ""
                         if (
                             partial_text
                             and not self._closed
@@ -305,11 +311,19 @@ class AudioStreamSession:
                 return
         if self._closed or gen != self._generation:
             return
+        hallucinated = bool(
+            transcript and is_asr_hallucination(transcript, prompt_hints=self._prompt_hints)
+        )
         suppressed = bool(
-            transcript
-            and ev.chunk_index == 0
-            and not ev.truncated
-            and should_suppress_transcript(transcript, active=active)
+            hallucinated
+            or (
+                transcript
+                and ev.chunk_index == 0
+                and not ev.truncated
+                and should_suppress_transcript(
+                    transcript, active=active, prompt_hints=self._prompt_hints
+                )
+            )
         )
         if suppressed:
             transcript = ""

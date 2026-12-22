@@ -51,6 +51,7 @@ from .protocol import (
     format_platform_os_label,
     normalize_key_name,
     parse_canonical_hotkey,
+    sanitize_ax_tree_for_prompt,
 )
 from .safety import RISKY_HOTKEY_COMBOS, RISKY_TEXT_TOKENS
 
@@ -1284,7 +1285,7 @@ def desktop_action_to_skydive_program(
     cmds: list[SkydiveCommand] = []
     k = action.kind
     is_destructive = _is_destructive_action(action)
-    confirm_reason = (action.label or action.reason or k.value).replace("\n", " ")[:120]
+    confirm_reason = " ".join((action.label or action.reason or k.value).split())[:120] or k.value
 
     def _maybe_confirm(coord: NormCoord | None) -> None:
         if is_destructive:
@@ -1360,7 +1361,7 @@ def desktop_action_to_skydive_program(
     elif k is ActionKind.DONE:
         cmds.append(SkydiveCommand(verb=SkydiveVerb.STOP))
     elif k is ActionKind.ASK:
-        reason = (action.reason or "confirm").replace("\n", " ")[:120]
+        reason = " ".join((action.reason or "confirm").split())[:120] or "confirm"
         cx = action.target.x if action.target is not None else 500
         cy = action.target.y if action.target is not None else 500
         cmds.append(
@@ -1460,6 +1461,14 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
     return cmd_str
 
 
+SKYDIVE_AX_TREE_HEADER = (
+    "Foreground UI accessibility tree (normalized [0,1000] centers; "
+    "prefer matching centers for `move X,Y` and cross-check the screenshot):"
+)
+
+sanitize_duplex_ax_tree = sanitize_ax_tree_for_prompt
+
+
 def build_skydive_user_prompt(
     *,
     goal: str,
@@ -1468,6 +1477,7 @@ def build_skydive_user_prompt(
     platform_os: str = "",
     steering_text: str = "",
     extra_instructions: str = "",
+    ax_tree: str = "",
     history: Sequence[dict[str, Any]] = (),
     passive_frame: bool = False,
     has_progress: bool = False,
@@ -1475,6 +1485,7 @@ def build_skydive_user_prompt(
 ) -> str:
     """Build a compact zero-JSON user prompt for Skydive-17 single-brain execution."""
     steering = steering_text.strip()
+    is_passive_only = passive_frame and not steering
     lines = [
         f"Goal: {goal}",
         f"Step: {step}",
@@ -1489,11 +1500,13 @@ def build_skydive_user_prompt(
         lines.append(f"[Live user steering]: {steering}")
     if extra_instructions:
         lines.append(f"Constraints: {extra_instructions}")
+    cleaned_ax = sanitize_ax_tree_for_prompt(ax_tree) if not is_passive_only else ""
+    if cleaned_ax:
+        lines.append(f"{SKYDIVE_AX_TREE_HEADER}\n{cleaned_ax}")
     if history:
         lines.append("Recent commands:")
         for idx, item in enumerate(list(history[-6:]), start=1):
             lines.append(f"{idx}. {format_history_entry_skydive(item, platform_os=platform_os)}")
-    is_passive_only = passive_frame and not steering
     unchanged_last = not suppress_unchanged_warning and last_mutating_action_unchanged(history)
     if not is_passive_only and (steering or (step >= 1 and goal.strip())):
         if steering:

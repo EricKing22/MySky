@@ -14,6 +14,7 @@ from typing import Any, Literal
 from PIL import Image
 
 from ..protocol import (
+    DEFAULT_AX_MAX_DEPTH,
     ActionKind,
     DesktopAction,
     ExecutionReceipt,
@@ -250,6 +251,56 @@ class DesktopRuntime(ABC):
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         """Execute one safety-approved `DesktopAction` and return an `ExecutionReceipt`."""
         raise NotImplementedError
+
+    @staticmethod
+    def _is_frame_protected(
+        frame: FrameRecord,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+        extra_titles: tuple[str, ...] = (),
+    ) -> bool:
+        if is_protected_bundle_id is not None and any(
+            bool(bid and is_protected_bundle_id(bid))
+            for bid in (frame.pre_window_bundle_id, frame.window_bundle_id)
+        ):
+            return True
+        if is_protected_title is not None:
+            for cand in (
+                frame.pre_window_app,
+                frame.pre_window_owner,
+                frame.pre_window_title,
+                frame.window_app,
+                frame.window_owner,
+                frame.window_title,
+                *extra_titles,
+            ):
+                if cand and is_protected_title(cand):
+                    return True
+        return False
+
+    def capture_ax_tree(
+        self,
+        frame: FrameRecord,
+        *,
+        max_nodes: int = 120,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
+        timeout_ms: int = 80,
+        max_chars: int = 3200,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Extract a compact normalized `[0, 1000]` UI accessibility tree for a verified frame."""
+        _ = (
+            frame,
+            max_nodes,
+            max_depth,
+            timeout_ms,
+            max_chars,
+            is_protected_title,
+            is_protected_bundle_id,
+        )
+        return ""
 
     def capture_frame(
         self,

@@ -44,7 +44,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
-from .audio import ASRBackend, AudioGatePipeline, AudioStreamSession, SenseVoiceLocalASRBackend
+from .audio import (
+    ASRBackend,
+    AudioGatePipeline,
+    AudioStreamSession,
+    SenseVoiceLocalASRBackend,
+    is_asr_hallucination,
+)
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
 from .config import (
@@ -54,13 +60,14 @@ from .config import (
     gateway_origin_key,
     parse_gateway_url,
 )
-from .protocol import ActionKind, DesktopAction, ExecutionReceipt
+from .protocol import ActionKind, DesktopAction, ExecutionReceipt, ProtocolError
 from .runtime import (
     DesktopRuntime,
     LocalDesktopRuntime,
     VirtualDesktopRuntime,
     register_macos_main_loop,
 )
+from .skydive_dsl import SkydiveVerb, parse_skydive_line
 
 try:
     import fcntl
@@ -85,6 +92,7 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "voice_tts",
     "safety_mode",
     "takeover_guard",
+    "use_ax_tree",
     "record_session",
     "max_fps",
     "max_steps",
@@ -308,17 +316,29 @@ class _WsTicketStore:
         return rec_scope == scope and exp > now
 
 
+def _env_voice_channel(default: VoiceChannel = "local") -> VoiceChannel:
+    raw = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
+    if raw == "local":
+        return "local"
+    if raw == "gateway":
+        return "gateway"
+    if raw == "off":
+        return "off"
+    return default
+
+
 class UiSettings(BaseModel):
     """Unified, validated user-configurable preferences for the MySky desktop UI."""
 
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     work_mode: WorkMode = "continuous"
-    voice_channel: VoiceChannel = "gateway"
+    voice_channel: VoiceChannel = "local"
     voice_auto_send: bool = True
     voice_tts: bool = False
     safety_mode: SafetyMode = "supervised"
     takeover_guard: bool = False
+    use_ax_tree: bool = False
     record_session: bool = False
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
     gateway_auth_token: str = ""
@@ -343,16 +363,11 @@ class UiSettings(BaseModel):
     @classmethod
     def from_app_settings(cls, cfg: AppSettings) -> UiSettings:
         token = cfg.gateway.auth_token.strip()
-        raw_voice_ch = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
-        voice_channel: VoiceChannel = "gateway"
-        if raw_voice_ch == "local":
-            voice_channel = "local"
-        elif raw_voice_ch == "off":
-            voice_channel = "off"
         return cls(
-            voice_channel=voice_channel,
+            voice_channel=_env_voice_channel("local"),
             safety_mode=cfg.safety.mode,
             takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
+            use_ax_tree=cfg.ax_tree.enabled,
             gateway_url=cfg.gateway_url,
             gateway_auth_token=token,
             auth_token_source="env" if token else "none",
@@ -406,6 +421,7 @@ class UiSettings(BaseModel):
                 takeover_mouse_threshold_px=takeover_px,
                 max_steps=self.max_steps,
             ),
+            ax_tree=replace(base.ax_tree, enabled=self.use_ax_tree),
             gateway_url=self.gateway_url,
         )
 
@@ -423,6 +439,7 @@ class UiSettingsPatch(BaseModel):
     voice_tts: bool | None = None
     safety_mode: SafetyMode | None = None
     takeover_guard: bool | None = None
+    use_ax_tree: bool | None = None
     record_session: bool | None = None
     gateway_url: str | None = None
     gateway_auth_token: str | None = None
@@ -806,6 +823,39 @@ def _sanitize_trace_detail(event: dict[str, Any]) -> str | None:
     return "ok"
 
 
+def _sanitize_trace_atomic_action(raw_atomic: Any, *, verbose: bool) -> str | None:
+    if not isinstance(raw_atomic, str):
+        return None
+    text = raw_atomic.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return None
+    if verbose:
+        return text
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lower = stripped.lower()
+        if lower in {"<|silent|>", "silent"}:
+            out_lines.append("silent")
+            continue
+        if lower == "text":
+            out_lines.append("text")
+            continue
+        try:
+            cmd = parse_skydive_line(stripped)
+        except ProtocolError:
+            continue
+        if cmd.verb is SkydiveVerb.TEXT:
+            out_lines.append(f"text <{len(cmd.text)} chars>" if cmd.text else "text")
+        elif cmd.verb is SkydiveVerb.CONFIRM:
+            out_lines.append(f"confirm {cmd.duration_ms} {cmd.x},{cmd.y}")
+        else:
+            out_lines.append(cmd.to_line())
+    return "\n".join(out_lines) if out_lines else None
+
+
 def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, Any]:
     if verbose:
         clean = {k: v for k, v in event.items() if k != "reason_code"}
@@ -815,6 +865,12 @@ def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, 
                 clean["action"] = sanitized_act
             else:
                 clean.pop("action", None)
+        if "atomic_action" in clean:
+            sanitized_atomic = _sanitize_trace_atomic_action(clean["atomic_action"], verbose=True)
+            if sanitized_atomic is not None:
+                clean["atomic_action"] = sanitized_atomic
+            else:
+                clean.pop("atomic_action", None)
         return clean
 
     clean = {k: event[k] for k in _SAFE_TRACE_KEYS_BASE if k in event and event[k] is not None}
@@ -822,6 +878,10 @@ def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, 
         sanitized_act = _sanitize_trace_action(event["action"], verbose=False)
         if sanitized_act is not None:
             clean["action"] = sanitized_act
+    if "atomic_action" in event:
+        sanitized_atomic = _sanitize_trace_atomic_action(event["atomic_action"], verbose=False)
+        if sanitized_atomic is not None:
+            clean["atomic_action"] = sanitized_atomic
     safe_detail = _sanitize_trace_detail(event)
     if safe_detail is not None:
         clean["detail"] = safe_detail
@@ -831,6 +891,14 @@ def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, 
     elif isinstance(event.get("reason"), str) and event["reason"] in _SAFE_TRACE_REASONS:
         clean["reason"] = event["reason"]
     return clean
+
+
+@dataclass
+class _AudioClientState:
+    send_lock: asyncio.Lock
+    open_native_uids: set[str] = field(default_factory=set)
+    submitted_native_uids: set[str] = field(default_factory=set)
+    pending_flush_ack: bool = False
 
 
 class UiControlHub:
@@ -861,6 +929,7 @@ class UiControlHub:
         self._clients: set[Any] = set()
         self._observers: set[Any] = set()
         self._task: asyncio.Task[None] | None = None
+        self._draining_tasks: set[asyncio.Task[None]] = set()
         self._ready_event: asyncio.Event | None = None
         self._controller: MySkyController | None = None
         self._active_recorder: tuple[int, _SessionRecorder] | None = None
@@ -874,7 +943,7 @@ class UiControlHub:
         self._cancelled_req_ids: collections.deque[str] = collections.deque(maxlen=64)
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
-        self._audio_clients: dict[Any, asyncio.Lock] = {}
+        self._audio_clients: dict[Any, _AudioClientState] = {}
         self._cached_gw_url: str = ""
         self._cached_action_format: str = "json"
         self._cached_native_audio_stream: bool = False
@@ -1099,6 +1168,10 @@ class UiControlHub:
             self._local_asr = backend
             return backend
 
+    def active_run_id(self) -> int | None:
+        """Return the active run generation when a task is in progress, else `None`."""
+        return self._run_id if self._state != "idle" else None
+
     def native_audio_active(self) -> bool:
         ctrl = self._controller
         return bool(
@@ -1107,18 +1180,42 @@ class UiControlHub:
             and ctrl.supports_native_audio_stream
         )
 
-    def register_audio_client(self, ws: Any, send_lock: asyncio.Lock) -> None:
-        self._audio_clients[ws] = send_lock
+    def register_audio_client(
+        self, ws: Any, send_lock: asyncio.Lock, state: _AudioClientState | None = None
+    ) -> _AudioClientState:
+        client_state = state if state is not None else _AudioClientState(send_lock=send_lock)
+        self._audio_clients[ws] = client_state
+        return client_state
+
+    def get_audio_client_state(self, ws: Any) -> _AudioClientState | None:
+        return self._audio_clients.get(ws)
 
     def unregister_audio_client(self, ws: Any) -> None:
         self._audio_clients.pop(ws, None)
 
     async def broadcast_audio_transcript(self, msg: dict[str, Any]) -> None:
+        is_terminal = msg.get("type") in {"transcript.final", "transcript.error"} and not msg.get(
+            "chunk_truncated"
+        )
+        raw_uid = msg.get("utterance_id")
+        uid = str(raw_uid).strip() if raw_uid is not None else ""
         dead: list[Any] = []
-        for ws, lock in list(self._audio_clients.items()):
+        for ws, state in list(self._audio_clients.items()):
             try:
-                async with lock:
+                async with state.send_lock:
                     await asyncio.wait_for(ws.send_json(msg), timeout=5.0)
+                    if is_terminal and uid:
+                        state.submitted_native_uids.discard(uid)
+                    if (
+                        state.pending_flush_ack
+                        and not state.open_native_uids
+                        and not state.submitted_native_uids
+                    ):
+                        state.pending_flush_ack = False
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                ws.send_json({"type": "audio.flushed"}), timeout=5.0
+                            )
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -1315,6 +1412,12 @@ class UiControlHub:
         for ws in dead:
             self.unregister(ws)
 
+    def apply_live_settings(self, settings: UiSettings) -> None:
+        """Apply hot-switchable settings immediately to any active controller."""
+        ctrl = self._controller
+        if ctrl is not None:
+            ctrl.set_ax_tree_enabled(settings.use_ax_tree)
+
     async def broadcast_settings(self) -> None:
         await self.broadcast(
             {"type": "settings.updated", "settings": self._store.get().public_dict()}
@@ -1355,7 +1458,7 @@ class UiControlHub:
         self._step = 0
         self._active_client_req_id = None
         self._bump_status_seq()
-        if active_rec is not None:
+        if active_rec is not None and (task is None or task.done()):
             rec_run_id, rec = active_rec
             with contextlib.suppress(OSError):
                 rec.end(
@@ -1366,6 +1469,8 @@ class UiControlHub:
         if ready is not None:
             ready.set()
         if task is not None and not task.done():
+            self._draining_tasks.add(task)
+            task.add_done_callback(self._draining_tasks.discard)
             task.cancel()
         return task, had_active, (denied[0] if denied else None)
 
@@ -1480,13 +1585,11 @@ class UiControlHub:
         run_id: int,
         last_ask: list[str],
         recorder: _SessionRecorder | None,
+        executed_steps: list[int] | None = None,
     ) -> Callable[[int, DesktopAction, ExecutionReceipt], None]:
         def _on_step(step: int, action: DesktopAction, receipt: ExecutionReceipt) -> None:
-            if run_id != self._run_id:
-                return
-            self._step = step
-            if action.kind is ActionKind.ASK:
-                last_ask.append(action.reason or "需要你补充信息或确认下一步")
+            if executed_steps is not None:
+                executed_steps[0] = max(executed_steps[0], int(step))
             if recorder is not None:
                 with contextlib.suppress(OSError):
                     recorder.write(
@@ -1506,6 +1609,11 @@ class UiControlHub:
                             "latency_ms": round(receipt.latency_ms, 2),
                         }
                     )
+            if run_id != self._run_id:
+                return
+            self._step = step
+            if action.kind is ActionKind.ASK:
+                last_ask.append(action.reason or "需要你补充信息或确认下一步")
             if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
                 return
             desc = _describe_action_concrete(action)
@@ -1533,12 +1641,18 @@ class UiControlHub:
             return False
 
         prev_task, _, denied_req = self._invalidate_active_sync()
+        prev_tasks = tuple(
+            t for t in ({prev_task} | self._draining_tasks) if t is not None and not t.done()
+        )
         run_id = self._run_id
         self._active_client_req_id = clean_req_id
         loop = asyncio.get_running_loop()
         ui_cfg = self._store.get()
         app_cfg = ui_cfg.to_app_settings(self._base_settings)
         last_ask: list[str] = []
+        executed_steps: list[int] = [0]
+        run_end_emitted: list[bool] = [False]
+        t_run_start = time.perf_counter()
         recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
 
         def _on_barge_in_change(active: bool) -> None:
@@ -1567,8 +1681,34 @@ class UiControlHub:
             asyncio.run_coroutine_threadsafe(_sync_caps(), loop)
 
         async def _on_transcript(msg: dict[str, Any]) -> None:
-            await self.broadcast_audio_transcript(msg)
-            if run_id != self._run_id:
+            enriched = dict(msg)
+            enriched["origin_run_id"] = run_id
+            mtype = enriched.get("type")
+            raw_text = str(enriched.get("text") or "")
+            prompt_hints = self._base_settings.audio.asr_suppress_prompts
+            is_stale = run_id != self._run_id or self._state == "idle"
+            if (
+                mtype == "transcript.partial"
+                and raw_text
+                and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
+            ):
+                return
+            if (
+                mtype == "transcript.final"
+                and not enriched.get("suppressed")
+                and raw_text
+                and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
+            ):
+                enriched["text"] = ""
+                enriched["suppressed"] = True
+                enriched["is_stop"] = False
+                enriched["applied_steer"] = False
+            elif is_stale and not enriched.get("is_stop"):
+                enriched["text"] = ""
+                enriched["suppressed"] = True
+                enriched["stale_after_stop"] = True
+            await self.broadcast_audio_transcript(enriched)
+            if is_stale or enriched.get("suppressed") is True:
                 return
             raw_err = msg.get("error")
             has_err = isinstance(raw_err, str) and bool(raw_err.strip())
@@ -1613,7 +1753,7 @@ class UiControlHub:
             self._make_runtime(),
             app_cfg,
             confirm_callback=self._make_confirm_callback(loop, run_id),
-            on_step=self._build_step_callback(loop, run_id, last_ask, recorder),
+            on_step=self._build_step_callback(loop, run_id, last_ask, recorder, executed_steps),
             on_barge_in_change=_on_barge_in_change,
             on_transcript=_on_transcript,
             on_capabilities_change=_on_capabilities_change,
@@ -1622,24 +1762,57 @@ class UiControlHub:
         ready_event = asyncio.Event()
         task = asyncio.create_task(
             self._run_worker(
-                run_id, controller, clean_goal, ui_cfg, ready_event, prev_task, last_ask, recorder
+                run_id,
+                controller,
+                clean_goal,
+                ui_cfg,
+                ready_event,
+                prev_tasks,
+                last_ask,
+                recorder,
+                executed_steps,
+                run_end_emitted,
+                t_run_start,
             )
         )
         self._controller = controller
         self._task = task
         self._ready_event = ready_event
         self._active_recorder = (run_id, recorder) if recorder is not None else None
-        if recorder is not None:
 
-            def _ensure_rec_closed(
-                _t: asyncio.Task[None],
-                rec: _SessionRecorder = recorder,
-                rid: int = run_id,
-            ) -> None:
+        def _ensure_run_closed(
+            _t: asyncio.Task[None],
+            rec: _SessionRecorder | None = recorder,
+            rid: int = run_id,
+            steps_ref: list[int] = executed_steps,
+            emitted_ref: list[bool] = run_end_emitted,
+            started_at: float = t_run_start,
+        ) -> None:
+            if rec is not None:
                 with contextlib.suppress(OSError):
-                    rec.end(run_id=rid, completed=False, steps=0, reason_code="cancelled")
+                    rec.end(
+                        run_id=rid,
+                        completed=False,
+                        steps=steps_ref[0],
+                        reason_code="cancelled",
+                    )
+            if not emitted_ref[0]:
+                emitted_ref[0] = True
+                with contextlib.suppress(Exception):
+                    self.record_trace_sync(
+                        {
+                            "kind": "run.end",
+                            "run_id": rid,
+                            "completed": False,
+                            "steps": steps_ref[0],
+                            "reason": "cancelled",
+                            "reason_code": "cancelled",
+                            "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+                        },
+                        loop=loop,
+                    )
 
-            task.add_done_callback(_ensure_rec_closed)
+        task.add_done_callback(_ensure_run_closed)
         self._state = "running"
         self._barge_in = False
         self._goal = clean_goal
@@ -1665,7 +1838,7 @@ class UiControlHub:
         task, had_active, denied_req = self._invalidate_active_sync()
         if task is not None:
             with contextlib.suppress(BaseException):
-                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.20)
         if denied_req:
             await self._broadcast_confirm_resolved(denied_req, False)
         if had_active:
@@ -1809,26 +1982,47 @@ class UiControlHub:
         goal: str,
         ui_cfg: UiSettings,
         ready_event: asyncio.Event,
-        prev_task: asyncio.Task[None] | None,
+        prev_task: asyncio.Task[None] | tuple[asyncio.Task[None], ...] | None,
         last_ask: list[str],
         recorder: _SessionRecorder | None,
+        executed_steps: list[int] | None = None,
+        run_end_emitted: list[bool] | None = None,
+        t_run_start: float | None = None,
     ) -> None:
+        steps_box = executed_steps if executed_steps is not None else [0]
+        run_end_box = run_end_emitted if run_end_emitted is not None else [False]
         end_completed = False
         end_steps = 0
         end_reason = "cancelled"
         end_reason_detail = "cancelled"
         outcome_locked = False
-        t_run_start = time.perf_counter()
+        started_at = t_run_start if t_run_start is not None else time.perf_counter()
+        prev_tasks: tuple[asyncio.Task[None], ...] = (
+            ()
+            if prev_task is None
+            else (prev_task,)
+            if isinstance(prev_task, asyncio.Task)
+            else tuple(prev_task)
+        )
         try:
-            if prev_task is not None and not prev_task.done():
-                with contextlib.suppress(BaseException):
-                    await prev_task
+            for prev in prev_tasks:
+                if prev.done():
+                    continue
+                try:
+                    await asyncio.shield(prev)
+                except asyncio.CancelledError:
+                    if run_id != self._run_id or self._controller is not controller:
+                        raise
+                    if not prev.done():
+                        raise
+                except Exception:
+                    pass
             await ready_event.wait()
             if run_id != self._run_id or self._controller is not controller:
                 return
             summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
             end_completed = summary.completed
-            end_steps = summary.steps
+            end_steps = max(int(summary.steps), steps_box[0])
             end_reason_detail = summary.reason or ("done" if summary.completed else "failed")
             end_reason = _classify_end_reason_code(
                 completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
@@ -1848,12 +2042,14 @@ class UiControlHub:
             if not outcome_locked:
                 controller.cancel()
                 end_completed = False
+                end_steps = steps_box[0]
                 end_reason = "cancelled"
                 end_reason_detail = "cancelled"
             raise
         except Exception as exc:
             if not outcome_locked:
                 end_completed = False
+                end_steps = steps_box[0]
                 end_reason = f"error:{type(exc).__name__}"
                 end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
                 if run_id == self._run_id:
@@ -1866,6 +2062,10 @@ class UiControlHub:
                         }
                     )
         finally:
+            if not outcome_locked:
+                with contextlib.suppress(BaseException):
+                    await controller.await_pending_dispatch_reconcile(timeout=5.0)
+                end_steps = max(end_steps, steps_box[0])
             if recorder is not None:
                 with contextlib.suppress(OSError):
                     recorder.end(
@@ -1874,18 +2074,20 @@ class UiControlHub:
                         steps=end_steps,
                         reason_code=end_reason,
                     )
-            with contextlib.suppress(Exception):
-                await self.record_trace_async(
-                    {
-                        "kind": "run.end",
-                        "run_id": run_id,
-                        "completed": end_completed,
-                        "steps": end_steps,
-                        "reason": end_reason_detail,
-                        "reason_code": end_reason,
-                        "elapsed_ms": round((time.perf_counter() - t_run_start) * 1000.0, 1),
-                    }
-                )
+            if not run_end_box[0]:
+                run_end_box[0] = True
+                with contextlib.suppress(Exception):
+                    await self.record_trace_async(
+                        {
+                            "kind": "run.end",
+                            "run_id": run_id,
+                            "completed": end_completed,
+                            "steps": end_steps,
+                            "reason": end_reason_detail,
+                            "reason_code": end_reason,
+                            "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+                        }
+                    )
             await self._finalize_worker_run(run_id)
 
     async def close(self) -> None:
@@ -1897,6 +2099,13 @@ class UiControlHub:
             with contextlib.suppress(BaseException):
                 await prewarm
         await self.stop_goal("shutdown")
+        draining = [t for t in self._draining_tasks if not t.done()]
+        if draining:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(
+                    asyncio.gather(*(asyncio.shield(t) for t in draining), return_exceptions=True),
+                    timeout=2.0,
+                )
         async with self._local_asr_lock:
             if self._local_asr is not None:
                 asr_to_close = self._local_asr
@@ -2017,6 +2226,7 @@ async def _update_settings_response(ctx: _UiAppContext, patch: UiSettingsPatch) 
                 },
             )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ctx.hub.apply_live_settings(updated)
     await ctx.hub.broadcast_settings()
     if updated.voice_channel == "local":
         ctx.hub.prewarm_local_asr_background()
@@ -2274,43 +2484,217 @@ def _build_upstream_audio_conn(ui_cfg: UiSettings) -> Any:
     return ws_conn
 
 
+_MAX_AUDIO_ORIGIN_TRACKED = 64
+
+
+def _merge_audio_state_ctrl(
+    prev: dict[str, Any] | None, incoming: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge an incremental `type=='state'` control packet into effective gate state."""
+    merged: dict[str, Any] = dict(prev) if prev is not None else {}
+    merged["type"] = "state"
+    active = bool(incoming.get("active", False))
+    merged["active"] = active
+    if "tts_active" in incoming:
+        merged["tts_active"] = bool(incoming.get("tts_active"))
+    elif not active:
+        merged["tts_active"] = False
+    raw_partial = incoming.get("partial_interval_ms")
+    if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
+        merged["partial_interval_ms"] = raw_partial
+    for key, val in incoming.items():
+        if key not in {"type", "active", "tts_active", "partial_interval_ms"} and val is not None:
+            merged[key] = val
+    return merged
+
+
+def _remember_utt_origin_run(
+    origins: dict[str, int | None], utt_id: Any, active_run_id: int | None
+) -> None:
+    if utt_id is None:
+        return
+    key = str(utt_id).strip()
+    if not key or key in origins:
+        return
+    origins[key] = active_run_id
+    while len(origins) > _MAX_AUDIO_ORIGIN_TRACKED:
+        origins.pop(next(iter(origins)))
+
+
+def _apply_stale_run_guard(
+    payload: dict[str, Any],
+    origins: dict[str, int | None],
+    current_active_run_id: int | None,
+) -> None:
+    """Attach `origin_run_id` and suppress stale mid-task finals after the origin run ends."""
+    raw_uid = payload.get("utterance_id")
+    key = str(raw_uid).strip() if raw_uid is not None else ""
+    if not key:
+        return
+    chunk_truncated = bool(payload.get("chunk_truncated"))
+    origin_run = origins.get(key) if chunk_truncated else origins.pop(key, None)
+    if origin_run is None:
+        return
+    payload["origin_run_id"] = origin_run
+    if not payload.get("is_stop") and current_active_run_id != origin_run:
+        payload["text"] = ""
+        payload["suppressed"] = True
+        payload["stale_after_stop"] = True
+
+
+async def _emit_audio_handover(
+    ws: WebSocket,
+    client_state: _AudioClientState,
+    extra_uids: list[str] | None = None,
+    *,
+    include_submitted: bool = True,
+    defer_flush_ack: bool = False,
+) -> None:
+    """Atomically retire open/submitted `native-...` utterance IDs under `send_lock`."""
+    async with client_state.send_lock:
+        handed_off = set(client_state.open_native_uids)
+        client_state.open_native_uids.clear()
+        if include_submitted:
+            handed_off.update(client_state.submitted_native_uids)
+            client_state.submitted_native_uids.clear()
+        if extra_uids:
+            handed_off.update(uid for uid in extra_uids if uid)
+        if handed_off:
+            await ws.send_json({"type": "audio.handover", "utterance_ids": sorted(handed_off)})
+        if defer_flush_ack:
+            client_state.pending_flush_ack = False
+        elif (
+            client_state.pending_flush_ack
+            and not client_state.open_native_uids
+            and not client_state.submitted_native_uids
+        ):
+            client_state.pending_flush_ack = False
+            await ws.send_json({"type": "audio.flushed"})
+
+
+async def _maybe_send_audio_flushed(ws: WebSocket, client_state: _AudioClientState) -> bool:
+    """Send `audio.flushed` once no native utterance is open/submitted; else arm deferred ack."""
+    async with client_state.send_lock:
+        if client_state.open_native_uids or client_state.submitted_native_uids:
+            client_state.pending_flush_ack = True
+            return False
+        client_state.pending_flush_ack = False
+        await ws.send_json({"type": "audio.flushed"})
+        return True
+
+
+def _build_stale_native_final(ev: Any, utt_id: str, origin_run: int) -> dict[str, Any]:
+    return {
+        "type": "transcript.final",
+        "text": "",
+        "is_stop": False,
+        "suppressed": True,
+        "stale_after_stop": True,
+        "origin_run_id": origin_run,
+        "native_audio": True,
+        "applied_steer": False,
+        "bytes": len(ev.pcm16),
+        "reason": ev.reason or "silence",
+        "chunk_index": ev.chunk_index,
+        "chunk_truncated": bool(ev.truncated),
+        "utterance_id": utt_id,
+        "audio_incomplete": bool(getattr(ev, "damaged", False)),
+    }
+
+
+def _drop_native_origin_keys(origins: dict[str, int | None], prefix: str) -> None:
+    if not prefix:
+        origins.clear()
+        return
+    for key in [k for k in origins if k.startswith(prefix)]:
+        origins.pop(key, None)
+
+
 async def _emit_local_audio_events(
     ws: WebSocket,
-    send_lock: asyncio.Lock,
+    client_state: _AudioClientState,
     ctx: _UiAppContext,
     events: list[Any],
     sample_rate: int,
     *,
     native_utt_prefix: str = "",
+    utt_origin_run: dict[str, int | None] | None = None,
 ) -> list[Any]:
     """Process local VAD events for native audio passthrough; return unsubmitted `utterance_end`s."""
     unsubmitted: list[Any] = []
+    send_lock = client_state.send_lock
     for ev in events:
         utt_id = f"{native_utt_prefix}{ev.utterance_id}"
         if ev.kind in {"speech_start", "barge_in"}:
-            await _send_audio_json(
-                ws,
-                send_lock,
-                {
-                    "type": ev.kind,
-                    "rms": round(ev.rms, 5),
-                    "vad_prob": round(ev.vad_prob, 3),
-                    "snr_ratio": round(ev.snr_ratio, 2),
-                    "utterance_id": utt_id,
-                },
-            )
+            if utt_origin_run is not None:
+                _remember_utt_origin_run(utt_origin_run, utt_id, ctx.hub.active_run_id())
+            async with send_lock:
+                client_state.pending_flush_ack = False
+                client_state.open_native_uids.add(utt_id)
+                await ws.send_json(
+                    {
+                        "type": ev.kind,
+                        "rms": round(ev.rms, 5),
+                        "vad_prob": round(ev.vad_prob, 3),
+                        "snr_ratio": round(ev.snr_ratio, 2),
+                        "utterance_id": utt_id,
+                    }
+                )
             await ctx.hub.barge_in()
-        elif ev.kind == "utterance_end" and ev.pcm16:
-            auto_steer = bool(ctx.store.get().voice_auto_send)
-            submitted = await ctx.hub.submit_native_audio(
-                ev.pcm16,
-                sample_rate=sample_rate,
-                utterance_id=utt_id,
-                auto_steer=auto_steer,
-            )
-            if not submitted:
-                unsubmitted.append(ev)
+        elif ev.kind == "utterance_end":
+            origin_run = utt_origin_run.get(utt_id) if utt_origin_run is not None else None
+            if origin_run is not None and ctx.hub.active_run_id() != origin_run:
+                if not ev.truncated and utt_origin_run is not None:
+                    utt_origin_run.pop(utt_id, None)
+                async with send_lock:
+                    if not ev.truncated:
+                        client_state.open_native_uids.discard(utt_id)
+                        client_state.submitted_native_uids.discard(utt_id)
+                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
+                continue
+            if ev.pcm16:
+                auto_steer = bool(ctx.store.get().voice_auto_send)
+                pre_registered = not ev.truncated
+                if pre_registered:
+                    async with send_lock:
+                        client_state.submitted_native_uids.add(utt_id)
+                try:
+                    submitted = await ctx.hub.submit_native_audio(
+                        ev.pcm16,
+                        sample_rate=sample_rate,
+                        utterance_id=utt_id,
+                        auto_steer=auto_steer,
+                    )
+                except BaseException:
+                    if pre_registered:
+                        async with send_lock:
+                            client_state.submitted_native_uids.discard(utt_id)
+                    raise
+                if submitted:
+                    if not ev.truncated:
+                        if utt_origin_run is not None:
+                            utt_origin_run.pop(utt_id, None)
+                        async with send_lock:
+                            client_state.open_native_uids.discard(utt_id)
+                else:
+                    if pre_registered:
+                        async with send_lock:
+                            client_state.submitted_native_uids.discard(utt_id)
+                    unsubmitted.append(ev)
+            elif not ev.truncated:
+                if utt_origin_run is not None:
+                    utt_origin_run.pop(utt_id, None)
+                async with send_lock:
+                    client_state.open_native_uids.discard(utt_id)
     return unsubmitted
+
+
+def _parse_audio_ctrl_json(raw_text: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 async def _run_native_audio_loop(
@@ -2319,6 +2703,7 @@ async def _run_native_audio_loop(
     ctx: _UiAppContext,
     *,
     native_utt_prefix: str = "",
+    client_state: _AudioClientState | None = None,
 ) -> None:
     """Resilient local VAD loop when upstream `/ws/audio` was unavailable at connect time.
 
@@ -2329,47 +2714,135 @@ async def _run_native_audio_loop(
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
     gate = AudioGatePipeline(settings=audio_cfg)
+    last_state_ctrl: dict[str, Any] | None = None
+    state = (
+        client_state
+        if client_state is not None
+        else (ctx.hub.get_audio_client_state(ws) or _AudioClientState(send_lock=send_lock))
+    )
+    utt_origin_run: dict[str, int | None] = {}
+    native_active_run_id: int | None = ctx.hub.active_run_id()
     await _send_audio_json(
-        ws, send_lock, {"type": "audio.ready", "sample_rate": sample_rate, "native_audio": True}
+        ws,
+        state.send_lock,
+        {"type": "audio.ready", "sample_rate": sample_rate, "native_audio": True},
     )
     while True:
         pkt = await ws.receive()
         if pkt.get("type") == "websocket.disconnect":
             return
+        cur_run_id = ctx.hub.active_run_id()
+        if native_active_run_id is not None and cur_run_id != native_active_run_id:
+            await _emit_audio_handover(ws, state)
+            utt_origin_run.clear()
+            gate.reset()
+        native_active_run_id = cur_run_id
+
         events: list[Any] = []
+        flush_ack = False
         if pkt.get("text") is not None:
-            try:
-                ctrl = json.loads(pkt["text"])
-            except ValueError:
-                ctrl = {}
-            if isinstance(ctrl, dict):
+            ctrl = _parse_audio_ctrl_json(pkt["text"])
+            if ctrl is not None:
+                if ctrl.get("type") == "state":
+                    last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
+                elif ctrl.get("type") == "reset":
+                    async with state.send_lock:
+                        state.open_native_uids.clear()
+                        state.submitted_native_uids.clear()
+                        state.pending_flush_ack = False
+                    utt_origin_run.clear()
+                flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
                 events = _apply_local_audio_control(gate, ctrl)
         elif pkt.get("bytes") is not None:
             events = gate.push_pcm16(pkt["bytes"])
         if not events:
+            if flush_ack:
+                await _maybe_send_audio_flushed(ws, state)
             continue
         unsubmitted = await _emit_local_audio_events(
-            ws, send_lock, ctx, events, sample_rate, native_utt_prefix=native_utt_prefix
+            ws,
+            state,
+            ctx,
+            events,
+            sample_rate,
+            native_utt_prefix=native_utt_prefix,
+            utt_origin_run=utt_origin_run,
         )
         if not unsubmitted:
+            if flush_ack:
+                await _maybe_send_audio_flushed(ws, state)
             continue
 
-        # Attempt one on-demand upstream `/ws/audio` reconnect so idle utterances still work.
+        # Filter out any utterance whose origin run ended during `submit_native_audio` before reconnecting.
+        pre_live_run_id = ctx.hub.active_run_id()
+        pending_reconnect: list[Any] = []
+        for ev in unsubmitted:
+            utt_id = f"{native_utt_prefix}{ev.utterance_id}"
+            origin_run = utt_origin_run.get(utt_id)
+            if origin_run is not None and pre_live_run_id != origin_run:
+                if not ev.truncated:
+                    utt_origin_run.pop(utt_id, None)
+                async with state.send_lock:
+                    if not ev.truncated:
+                        state.open_native_uids.discard(utt_id)
+                        state.submitted_native_uids.discard(utt_id)
+                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
+            else:
+                pending_reconnect.append(ev)
+        if not pending_reconnect:
+            if flush_ack:
+                await _maybe_send_audio_flushed(ws, state)
+            continue
+
+        # Attempt one on-demand upstream `/ws/audio` reconnect so genuine idle utterances work.
         reconnected = False
         try:
             fresh_cfg = ctx.store.get()
             ws_conn = _build_upstream_audio_conn(fresh_cfg)
             async with ws_conn as upstream:
                 reconnected = True
-                for ev in unsubmitted:
+                fresh_unsubmitted: list[Any] = []
+                live_run_id = ctx.hub.active_run_id()
+                for ev in pending_reconnect:
+                    utt_id = f"{native_utt_prefix}{ev.utterance_id}"
+                    origin_run = (
+                        utt_origin_run.get(utt_id)
+                        if ev.truncated
+                        else utt_origin_run.pop(utt_id, None)
+                    )
+                    if origin_run is not None and live_run_id != origin_run:
+                        async with state.send_lock:
+                            state.open_native_uids.discard(utt_id)
+                            state.submitted_native_uids.discard(utt_id)
+                            await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
+                    else:
+                        fresh_unsubmitted.append(ev)
+                await _emit_audio_handover(
+                    ws,
+                    state,
+                    [f"{native_utt_prefix}{ev.utterance_id}" for ev in fresh_unsubmitted],
+                    defer_flush_ack=bool(fresh_unsubmitted and flush_ack),
+                )
+                if last_state_ctrl is not None:
+                    await upstream.send(json.dumps(last_state_ctrl))
+                for idx, ev in enumerate(fresh_unsubmitted):
                     await upstream.send(ev.pcm16)
-                    await upstream.send(json.dumps({"type": "flush"}))
+                    send_ack = flush_ack and idx == len(fresh_unsubmitted) - 1
+                    await upstream.send(
+                        json.dumps(
+                            {"type": "flush", "ack": True} if send_ack else {"type": "flush"}
+                        )
+                    )
+                if not fresh_unsubmitted and flush_ack:
+                    await _maybe_send_audio_flushed(ws, state)
                 await _relay_audio_streams(
                     ws,
                     upstream,
                     ctx=ctx,
-                    send_lock=send_lock,
+                    send_lock=state.send_lock,
                     native_utt_prefix=native_utt_prefix,
+                    initial_state_ctrl=last_state_ctrl,
+                    client_state=state,
                 )
                 return
         except (WebSocketDisconnect, asyncio.CancelledError):
@@ -2378,26 +2851,39 @@ async def _run_native_audio_loop(
             if reconnected:
                 return
 
-        for ev in unsubmitted:
-            await _send_audio_json(
-                ws,
-                send_lock,
-                {
-                    "type": "transcript.final",
-                    "text": "",
-                    "is_stop": False,
-                    "suppressed": False,
-                    "native_audio": True,
-                    "applied_steer": False,
-                    "error": "idle_asr_unavailable",
-                    "bytes": len(ev.pcm16),
-                    "reason": ev.reason or "silence",
-                    "chunk_index": ev.chunk_index,
-                    "chunk_truncated": bool(ev.truncated),
-                    "utterance_id": f"{native_utt_prefix}{ev.utterance_id}",
-                    "audio_incomplete": bool(getattr(ev, "damaged", False)),
-                },
+        live_run_id = ctx.hub.active_run_id()
+        for ev in pending_reconnect:
+            utt_id = f"{native_utt_prefix}{ev.utterance_id}"
+            origin_run = (
+                utt_origin_run.get(utt_id) if ev.truncated else utt_origin_run.pop(utt_id, None)
             )
+            if origin_run is not None and live_run_id != origin_run:
+                async with state.send_lock:
+                    state.open_native_uids.discard(utt_id)
+                    state.submitted_native_uids.discard(utt_id)
+                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
+                continue
+            async with state.send_lock:
+                state.open_native_uids.discard(utt_id)
+                await ws.send_json(
+                    {
+                        "type": "transcript.final",
+                        "text": "",
+                        "is_stop": False,
+                        "suppressed": False,
+                        "native_audio": True,
+                        "applied_steer": False,
+                        "error": "idle_asr_unavailable",
+                        "bytes": len(ev.pcm16),
+                        "reason": ev.reason or "silence",
+                        "chunk_index": ev.chunk_index,
+                        "chunk_truncated": bool(ev.truncated),
+                        "utterance_id": utt_id,
+                        "audio_incomplete": bool(getattr(ev, "damaged", False)),
+                    }
+                )
+        if flush_ack:
+            await _maybe_send_audio_flushed(ws, state)
 
 
 async def _relay_audio_streams(
@@ -2407,66 +2893,242 @@ async def _relay_audio_streams(
     ctx: _UiAppContext,
     send_lock: asyncio.Lock,
     native_utt_prefix: str = "",
+    initial_state_ctrl: dict[str, Any] | None = None,
+    client_state: _AudioClientState | None = None,
 ) -> None:
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
     local_gate: AudioGatePipeline | None = None
+    upstream_gate: AudioGatePipeline | None = None
     in_native_mode = False
+    native_active_run_id: int | None = None
+    last_state_ctrl: dict[str, Any] | None = (
+        _merge_audio_state_ctrl(None, initial_state_ctrl)
+        if initial_state_ctrl is not None
+        else None
+    )
+    upstream_state_synced = True
+    state = (
+        client_state
+        if client_state is not None
+        else (ctx.hub.get_audio_client_state(ws) or _AudioClientState(send_lock=send_lock))
+    )
+    upstream_open_uids: set[str] = set()
+    utt_origin_run: dict[str, int | None] = {}
+    upstream_gate_speech_run: int | None = None
+
+    def _feed_upstream_gate_pcm(pcm: bytes) -> None:
+        nonlocal upstream_gate, upstream_gate_speech_run
+        if upstream_gate is None:
+            upstream_gate = AudioGatePipeline(settings=audio_cfg)
+            if last_state_ctrl is not None:
+                _apply_local_audio_control(upstream_gate, last_state_ctrl)
+        for ev in upstream_gate.push_pcm16(pcm):
+            if ev.kind in {"speech_start", "barge_in"}:
+                upstream_gate_speech_run = ctx.hub.active_run_id()
+
+    def _feed_upstream_gate_ctrl(ctrl: dict[str, Any]) -> None:
+        nonlocal upstream_gate_speech_run
+        if ctrl.get("type") == "reset":
+            upstream_open_uids.clear()
+            upstream_gate_speech_run = None
+        if upstream_gate is not None:
+            _apply_local_audio_control(upstream_gate, ctrl)
 
     async def _client_to_upstream() -> None:
-        nonlocal local_gate, in_native_mode
+        nonlocal local_gate, in_native_mode, native_active_run_id
+        nonlocal last_state_ctrl, upstream_state_synced, upstream_gate_speech_run
         while True:
             pkt = await ws.receive()
             if pkt.get("type") == "websocket.disconnect":
                 return
-            if ctx.hub.native_audio_active():
+
+            want_native = ctx.hub.native_audio_active()
+            if (
+                want_native
+                and not in_native_mode
+                and upstream_gate is not None
+                and upstream_gate.has_active_speech
+            ):
+                # Keep an in-flight upstream utterance intact before switching into native mode.
+                want_native = False
+
+            if want_native:
+                carry_pcm = b""
                 if not in_native_mode:
                     in_native_mode = True
+                    native_active_run_id = ctx.hub.active_run_id()
                     if local_gate is None:
                         local_gate = AudioGatePipeline(settings=audio_cfg)
                     else:
                         local_gate.reset()
-                    with contextlib.suppress(Exception):
-                        await upstream.send(json.dumps({"type": "reset"}))
+                    if last_state_ctrl is not None:
+                        _apply_local_audio_control(local_gate, last_state_ctrl)
+                    if not upstream_open_uids:
+                        with contextlib.suppress(Exception):
+                            await upstream.send(json.dumps({"type": "reset"}))
+                        if upstream_gate is not None:
+                            carry_pcm = upstream_gate.drain_pre_onset_pcm()
+                            upstream_gate.reset()
+                            upstream_gate_speech_run = None
+                else:
+                    cur_run_id = ctx.hub.active_run_id()
+                    if native_active_run_id is not None and cur_run_id != native_active_run_id:
+                        await _emit_audio_handover(ws, state)
+                        _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
+                        if local_gate is not None:
+                            local_gate.reset()
+                        native_active_run_id = cur_run_id
+                    elif native_active_run_id is None:
+                        native_active_run_id = cur_run_id
                 assert local_gate is not None
                 events: list[Any] = []
+                flush_ack = False
                 if pkt.get("text") is not None:
-                    try:
-                        ctrl = json.loads(pkt["text"])
-                    except ValueError:
-                        ctrl = {}
-                    if isinstance(ctrl, dict):
-                        events = _apply_local_audio_control(local_gate, ctrl)
+                    ctrl = _parse_audio_ctrl_json(pkt["text"])
+                    if ctrl is not None:
+                        ctype = ctrl.get("type")
+                        flush_ack = ctype == "flush" and ctrl.get("ack") is True
+                        if ctype == "state":
+                            last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
+                            upstream_state_synced = False
+                            events = _apply_local_audio_control(local_gate, ctrl)
+                            if carry_pcm:
+                                events.extend(local_gate.push_pcm16(carry_pcm))
+                        elif ctype == "reset":
+                            async with state.send_lock:
+                                state.open_native_uids.clear()
+                                state.submitted_native_uids.clear()
+                                state.pending_flush_ack = False
+                            _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
+                            events = _apply_local_audio_control(local_gate, ctrl)
+                        else:
+                            if carry_pcm:
+                                events.extend(local_gate.push_pcm16(carry_pcm))
+                            events.extend(_apply_local_audio_control(local_gate, ctrl))
+                    elif carry_pcm:
+                        events = local_gate.push_pcm16(carry_pcm)
                 elif pkt.get("bytes") is not None:
-                    events = local_gate.push_pcm16(pkt["bytes"])
-                if events:
-                    unsubmitted = await _emit_local_audio_events(
-                        ws,
-                        send_lock,
-                        ctx,
-                        events,
-                        sample_rate,
-                        native_utt_prefix=native_utt_prefix,
+                    pcm_in = carry_pcm + pkt["bytes"] if carry_pcm else pkt["bytes"]
+                    events = local_gate.push_pcm16(pcm_in)
+                if not events:
+                    if flush_ack:
+                        await _maybe_send_audio_flushed(ws, state)
+                    continue
+                unsubmitted = await _emit_local_audio_events(
+                    ws,
+                    state,
+                    ctx,
+                    events,
+                    sample_rate,
+                    native_utt_prefix=native_utt_prefix,
+                    utt_origin_run=utt_origin_run,
+                )
+                if not unsubmitted:
+                    if flush_ack:
+                        await _maybe_send_audio_flushed(ws, state)
+                    continue
+                live_run_id = ctx.hub.active_run_id()
+                fresh_unsubmitted: list[Any] = []
+                for ev in unsubmitted:
+                    utt_id = f"{native_utt_prefix}{ev.utterance_id}"
+                    origin_run = (
+                        utt_origin_run.get(utt_id)
+                        if ev.truncated
+                        else utt_origin_run.pop(utt_id, None)
                     )
-                    for ev in unsubmitted:
-                        await upstream.send(ev.pcm16)
-                        await upstream.send(json.dumps({"type": "flush"}))
+                    if origin_run is not None and live_run_id != origin_run:
+                        async with state.send_lock:
+                            state.open_native_uids.discard(utt_id)
+                            state.submitted_native_uids.discard(utt_id)
+                            await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
+                    else:
+                        fresh_unsubmitted.append(ev)
+                if not fresh_unsubmitted:
+                    if flush_ack:
+                        await _maybe_send_audio_flushed(ws, state)
+                    continue
+                await _emit_audio_handover(
+                    ws,
+                    state,
+                    [f"{native_utt_prefix}{ev.utterance_id}" for ev in fresh_unsubmitted],
+                    defer_flush_ack=flush_ack,
+                )
+                upstream_gate_speech_run = live_run_id
+                if last_state_ctrl is not None and not upstream_state_synced:
+                    await upstream.send(json.dumps(last_state_ctrl))
+                    _feed_upstream_gate_ctrl(last_state_ctrl)
+                    upstream_state_synced = True
+                for idx, ev in enumerate(fresh_unsubmitted):
+                    await upstream.send(ev.pcm16)
+                    send_ack = flush_ack and idx == len(fresh_unsubmitted) - 1
+                    await upstream.send(
+                        json.dumps(
+                            {"type": "flush", "ack": True} if send_ack else {"type": "flush"}
+                        )
+                    )
+                if upstream_gate is not None:
+                    upstream_gate.reset()
                 continue
+
+            arriving_ctrl: dict[str, Any] | None = None
+            arriving_state = False
+            if pkt.get("text") is not None:
+                arriving_ctrl = _parse_audio_ctrl_json(pkt["text"])
+                if arriving_ctrl is not None and arriving_ctrl.get("type") == "state":
+                    arriving_state = True
+                    last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, arriving_ctrl)
 
             if in_native_mode:
                 in_native_mode = False
+                stopped_native_run = (
+                    native_active_run_id is not None
+                    and ctx.hub.active_run_id() != native_active_run_id
+                )
+                native_active_run_id = None
+                arriving_flush_ack = (
+                    arriving_ctrl is not None
+                    and arriving_ctrl.get("type") == "flush"
+                    and arriving_ctrl.get("ack") is True
+                )
+                await _emit_audio_handover(ws, state, defer_flush_ack=arriving_flush_ack)
+                _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
+                if last_state_ctrl is not None and (arriving_state or not upstream_state_synced):
+                    await upstream.send(json.dumps(last_state_ctrl))
+                    _feed_upstream_gate_ctrl(last_state_ctrl)
+                    upstream_state_synced = True
                 if local_gate is not None:
-                    leftover = local_gate.flush()
-                    for ev in leftover:
-                        if ev.kind == "utterance_end" and ev.pcm16:
-                            await upstream.send(ev.pcm16)
+                    if stopped_native_run:
+                        local_gate.reset()
+                    else:
+                        pre_onset = local_gate.drain_pre_onset_pcm()
+                        handover_chunks = (
+                            [pre_onset]
+                            if pre_onset
+                            else [
+                                ev.pcm16
+                                for ev in local_gate.flush()
+                                if ev.kind == "utterance_end" and ev.pcm16
+                            ]
+                        )
+                        for chunk in handover_chunks:
+                            await upstream.send(chunk)
+                            _feed_upstream_gate_pcm(chunk)
+                if arriving_state:
+                    continue
 
             if pkt.get("bytes") is not None:
                 await upstream.send(pkt["bytes"])
+                _feed_upstream_gate_pcm(pkt["bytes"])
             elif pkt.get("text") is not None:
                 await upstream.send(pkt["text"])
+                if arriving_ctrl is not None:
+                    _feed_upstream_gate_ctrl(arriving_ctrl)
+                if arriving_state:
+                    upstream_state_synced = True
 
     async def _upstream_to_client() -> None:
+        nonlocal upstream_gate_speech_run
         async for raw_msg in upstream:
             if isinstance(raw_msg, bytes):
                 continue
@@ -2474,8 +3136,47 @@ async def _relay_audio_streams(
                 parsed = json.loads(raw_msg)
             except ValueError:
                 continue
-            if isinstance(parsed, dict):
-                await _send_audio_json(ws, send_lock, parsed)
+            if not isinstance(parsed, dict):
+                continue
+            mtype = parsed.get("type")
+            raw_uid = parsed.get("utterance_id")
+            uid_key = str(raw_uid).strip() if raw_uid is not None else ""
+            if mtype in {"speech_start", "barge_in", "transcript.partial"}:
+                if uid_key:
+                    upstream_open_uids.add(uid_key)
+                cur_run = ctx.hub.active_run_id()
+                origin = cur_run if cur_run is not None else upstream_gate_speech_run
+                _remember_utt_origin_run(utt_origin_run, raw_uid, origin)
+                if mtype == "transcript.partial" and is_asr_hallucination(
+                    str(parsed.get("text") or ""),
+                    prompt_hints=audio_cfg.asr_suppress_prompts,
+                ):
+                    continue
+            elif mtype == "transcript.final":
+                if uid_key and not parsed.get("chunk_truncated"):
+                    upstream_open_uids.discard(uid_key)
+                    if not upstream_open_uids and (
+                        upstream_gate is None or not upstream_gate.has_active_speech
+                    ):
+                        upstream_gate_speech_run = None
+                if not parsed.get("suppressed") and is_asr_hallucination(
+                    str(parsed.get("text") or ""),
+                    prompt_hints=audio_cfg.asr_suppress_prompts,
+                ):
+                    parsed["text"] = ""
+                    parsed["suppressed"] = True
+                    parsed["is_stop"] = False
+                _apply_stale_run_guard(parsed, utt_origin_run, ctx.hub.active_run_id())
+            elif mtype == "transcript.error":
+                if uid_key:
+                    upstream_open_uids.discard(uid_key)
+                    utt_origin_run.pop(uid_key, None)
+                if not upstream_open_uids:
+                    upstream_gate_speech_run = None
+            elif mtype == "audio.flushed":
+                upstream_open_uids.clear()
+                upstream_gate_speech_run = None
+            await _send_audio_json(ws, send_lock, parsed)
 
     t_up = asyncio.create_task(_client_to_upstream())
     t_down = asyncio.create_task(_upstream_to_client())
@@ -2504,13 +3205,25 @@ async def _run_local_asr_loop(
         return
 
     gate = AudioGatePipeline(settings=audio_cfg)
+    utt_origin_run: dict[str, int | None] = {}
 
     async def _send_locked(payload: dict[str, Any]) -> None:
-        if payload.get("type") == "transcript.error":
+        mtype = payload.get("type")
+        if mtype == "transcript.error":
+            raw_uid = payload.get("utterance_id")
+            if raw_uid is not None:
+                utt_origin_run.pop(str(raw_uid).strip(), None)
             await ctx.hub.hold_barge_in(reason="error")
+        elif mtype == "transcript.final":
+            _apply_stale_run_guard(payload, utt_origin_run, ctx.hub.active_run_id())
         await _send_audio_json(ws, send_lock, payload)
 
-    runner = AudioStreamSession(send_json=_send_locked, asr=local_asr, sample_rate=sample_rate)
+    runner = AudioStreamSession(
+        send_json=_send_locked,
+        asr=local_asr,
+        sample_rate=sample_rate,
+        prompt_hints=audio_cfg.asr_suppress_prompts,
+    )
     await _send_audio_json(
         ws,
         send_lock,
@@ -2537,11 +3250,16 @@ async def _run_local_asr_loop(
                 if isinstance(ctrl, dict):
                     if ctrl.get("type") == "reset":
                         runner.on_reset()
+                        utt_origin_run.clear()
                     flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
                     events = _apply_local_audio_control(gate, ctrl)
             elif pkt.get("bytes") is not None:
                 events = gate.push_pcm16(pkt["bytes"])
             for ev in events:
+                if ev.kind in {"speech_start", "barge_in", "utterance_partial", "utterance_end"}:
+                    _remember_utt_origin_run(
+                        utt_origin_run, ev.utterance_id, ctx.hub.active_run_id()
+                    )
                 await runner.emit(ev, active=gate.active)
             if flush_ack:
                 await runner.emit_flushed()
@@ -2566,7 +3284,7 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
 
     send_lock = asyncio.Lock()
     native_utt_prefix = f"native-{secrets.token_hex(4)}-"
-    ctx.hub.register_audio_client(ws, send_lock)
+    client_state = ctx.hub.register_audio_client(ws, send_lock)
     try:
         if ui_cfg.voice_channel == "local":
             await _run_local_asr_loop(ws, send_lock, ctx)
@@ -2591,6 +3309,7 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                     ctx=ctx,
                     send_lock=send_lock,
                     native_utt_prefix=native_utt_prefix,
+                    client_state=client_state,
                 )
                 return
         except (WebSocketDisconnect, asyncio.CancelledError):
@@ -2607,7 +3326,13 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                         },
                     )
                 return
-        await _run_native_audio_loop(ws, send_lock, ctx, native_utt_prefix=native_utt_prefix)
+        await _run_native_audio_loop(
+            ws,
+            send_lock,
+            ctx,
+            native_utt_prefix=native_utt_prefix,
+            client_state=client_state,
+        )
     except WebSocketDisconnect:
         return
     except asyncio.CancelledError:

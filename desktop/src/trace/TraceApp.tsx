@@ -7,6 +7,7 @@ import {
 } from "../shared/client";
 import { humanizeNoticeText } from "../shared/copy";
 import type { HudStatus, TraceEvent } from "../shared/types";
+import { formatRunsAsAtomicLog, formatStepAtomicOutput } from "./traceHelpers";
 
 interface StepView {
   key: string;
@@ -16,6 +17,7 @@ interface StepView {
   model: string;
   modelLatencyMs?: number | null;
   action?: Record<string, unknown>;
+  atomicAction?: string;
   windowApp?: string;
   windowTitle?: string;
   status: "pending" | "ok" | "blocked" | "denied" | "error";
@@ -87,6 +89,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
         model: ev.model || "",
         modelLatencyMs: ev.model_latency_ms,
         action: ev.action,
+        atomicAction: ev.atomic_action,
         windowApp: ev.window_app,
         windowTitle: ev.window_title,
         status: "pending",
@@ -110,12 +113,14 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
           actionId,
           model: ev.model || "",
           action: ev.action,
+          atomicAction: ev.atomic_action,
           status: "pending",
           tsMs: ev.ts_ms,
         };
         run.steps.push(target);
       }
       if (ev.action && !target.action) target.action = ev.action;
+      if (ev.atomic_action && !target.atomicAction) target.atomicAction = ev.atomic_action;
       target.detail = ev.detail;
       target.execLatencyMs = ev.exec_latency_ms;
       if (ev.ok) {
@@ -179,6 +184,7 @@ export function TraceApp() {
   const [connected, setConnected] = useState(false);
   const [status, setStatus] = useState<HudStatus | null>(null);
   const [pinned, setPinned] = useState(true);
+  const [passthrough, setPassthrough] = useState(false);
   const [copied, setCopied] = useState(false);
   const httpRef = useRef("");
   const tokenRef = useRef("");
@@ -303,10 +309,14 @@ export function TraceApp() {
     }
 
     void init();
+    const offPassthrough = window.myskyDesktop?.onTracePassthrough?.((next) => {
+      if (!disposed) setPassthrough(Boolean(next));
+    });
     return () => {
       disposed = true;
       syncGen += 1;
       bufferedDuringSync = null;
+      offPassthrough?.();
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -334,7 +344,7 @@ export function TraceApp() {
   }, []);
 
   const handleCopyAll = useCallback(async () => {
-    const payload = JSON.stringify(events, null, 2);
+    const payload = formatRunsAsAtomicLog(runs);
     try {
       let ok = false;
       if (window.myskyDesktop?.copyText) {
@@ -357,7 +367,7 @@ export function TraceApp() {
     } catch {
       // ignore
     }
-  }, [events]);
+  }, [runs]);
 
   const handleTogglePin = useCallback(async () => {
     const next = !pinned;
@@ -378,10 +388,11 @@ export function TraceApp() {
   const freshThreshold = initialMaxEventIdRef.current;
 
   return (
-    <div className="trace-shell">
+    <div className={`trace-shell ${passthrough ? "passthrough" : ""}`}>
       <header className="trace-header">
         <span className={`trace-dot ${isRunning ? "running" : connected ? "ok" : ""}`} />
         <span className="trace-title">模型返回日志</span>
+        {passthrough && <span className="trace-passthrough-badge">穿透防误点</span>}
         <div className="trace-actions">
           <button
             type="button"
@@ -397,7 +408,7 @@ export function TraceApp() {
             onClick={() => void handleCopyAll()}
             disabled={events.length === 0}
           >
-            {copied ? "✓ 已复制" : "复制 JSON"}
+            {copied ? "✓ 已复制" : "复制日志"}
           </button>
           <button
             type="button"
@@ -438,7 +449,7 @@ export function TraceApp() {
                 <strong>等待任务执行</strong>
                 <div>在右下角胶囊输入或说出一条指令后，这里会实时展示：</div>
                 <div>
-                  每一步模型返回的完整 JSON 动作、模型耗时、前景窗口，以及本地实际执行回执或拦截原因。
+                  每一步模型返回的原始原子动作、模型耗时、前景窗口，以及本地实际执行回执或拦截原因。
                 </div>
               </div>
             ) : (
@@ -484,7 +495,7 @@ export function TraceApp() {
                         </div>
                       ) : (
                         run.steps.map((st) => {
-                          const rawAction = st.action || (st.raw ? { raw: st.raw } : null);
+                          const atomicOutput = formatStepAtomicOutput(st);
                           const kindStr =
                             typeof st.action?.action === "string"
                               ? st.action.action
@@ -527,11 +538,7 @@ export function TraceApp() {
                                     : ""}
                                 </div>
                               )}
-                              {rawAction && (
-                                <pre className="step-json">
-                                  {JSON.stringify(rawAction, null, 2)}
-                                </pre>
-                              )}
+                              {atomicOutput && <pre className="step-json">{atomicOutput}</pre>}
                               {st.detail && (
                                 <div
                                   className={`step-receipt ${

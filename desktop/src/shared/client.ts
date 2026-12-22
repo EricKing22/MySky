@@ -123,6 +123,8 @@ export interface AudioFinalPayload {
   audioIncomplete?: boolean;
   nativeAudio?: boolean;
   appliedSteer?: boolean;
+  originRunId?: number;
+  staleAfterStop?: boolean;
   error?: string;
 }
 
@@ -138,6 +140,7 @@ export interface AudioStreamCallbacks {
   onSpeechStart: (isBargeIn: boolean, utteranceId?: string) => void;
   onPartial: (text: string, utteranceId?: string, audioIncomplete?: boolean) => void;
   onFinal: (payload: AudioFinalPayload) => void;
+  onHandover?: (utteranceIds: string[]) => void;
   onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
   onBackpressureDrop?: () => void;
   onBackpressureRecovered?: () => void;
@@ -240,6 +243,21 @@ export class AudioStreamHandle {
             this.resolveDrainWaiters();
           }
         }
+      } else if (mtype === "audio.handover") {
+        const rawIds = Array.isArray(msg.utterance_ids) ? msg.utterance_ids : [];
+        const handedOff: string[] = [];
+        for (const item of rawIds) {
+          if (typeof item === "string" || typeof item === "number") {
+            const id = String(item).trim();
+            if (!id) continue;
+            handedOff.push(id);
+            this.openUtteranceIds.delete(id);
+            this.openUtteranceIds.delete(`native:${id}`);
+          }
+        }
+        if (handedOff.length > 0) {
+          this.cb.onHandover?.(handedOff);
+        }
       } else if (mtype === "speech_start") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
         this.cb.onSpeechStart(false, utteranceId);
@@ -261,38 +279,51 @@ export class AudioStreamHandle {
           !chunkTruncated &&
           !this.supportsFlushAck &&
           this.openUtteranceIds.size === 0;
-        this.cb.onFinal({
-          text: String(finalMsg.text || "").trim(),
-          isStop: Boolean(finalMsg.is_stop),
-          suppressed: typeof finalMsg.suppressed === "boolean" ? finalMsg.suppressed : undefined,
-          bytes: typeof finalMsg.bytes === "number" ? finalMsg.bytes : undefined,
-          chunkTruncated,
-          chunkReason: typeof finalMsg.reason === "string" ? finalMsg.reason : undefined,
-          chunkIndex: typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
-          utteranceId,
-          audioIncomplete: Boolean(finalMsg.audio_incomplete),
-          nativeAudio:
-            typeof finalMsg.native_audio === "boolean" ? finalMsg.native_audio : undefined,
-          appliedSteer:
-            typeof finalMsg.applied_steer === "boolean" ? finalMsg.applied_steer : undefined,
-          error:
-            typeof finalMsg.error === "string" && finalMsg.error.trim()
-              ? finalMsg.error.trim()
-              : undefined,
-        });
-        if (shouldCloseAfterFinal && this.drainTimer !== null) {
-          this.closeImmediate();
+        try {
+          this.cb.onFinal({
+            text: String(finalMsg.text || "").trim(),
+            isStop: Boolean(finalMsg.is_stop),
+            suppressed:
+              typeof finalMsg.suppressed === "boolean" ? finalMsg.suppressed : undefined,
+            bytes: typeof finalMsg.bytes === "number" ? finalMsg.bytes : undefined,
+            chunkTruncated,
+            chunkReason: typeof finalMsg.reason === "string" ? finalMsg.reason : undefined,
+            chunkIndex:
+              typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
+            utteranceId,
+            audioIncomplete: Boolean(finalMsg.audio_incomplete),
+            nativeAudio:
+              typeof finalMsg.native_audio === "boolean" ? finalMsg.native_audio : undefined,
+            appliedSteer:
+              typeof finalMsg.applied_steer === "boolean" ? finalMsg.applied_steer : undefined,
+            originRunId:
+              typeof finalMsg.origin_run_id === "number" && Number.isInteger(finalMsg.origin_run_id)
+                ? finalMsg.origin_run_id
+                : undefined,
+            staleAfterStop: Boolean(finalMsg.stale_after_stop),
+            error:
+              typeof finalMsg.error === "string" && finalMsg.error.trim()
+                ? finalMsg.error.trim()
+                : undefined,
+          });
+        } finally {
+          if (shouldCloseAfterFinal && this.drainTimer !== null) {
+            this.closeImmediate();
+          }
         }
       } else if (mtype === "audio.error" || mtype === "transcript.error") {
         if (mtype === "transcript.error" && utteranceId) {
           this.openUtteranceIds.delete(utteranceId);
         }
-        this.cb.onUnavailable(
-          String(msg.detail || "语音识别通道异常"),
-          mtype === "transcript.error" ? "transcript.error" : "audio.error",
-        );
-        if (this.drainTimer !== null) {
-          this.closeImmediate();
+        try {
+          this.cb.onUnavailable(
+            String(msg.detail || "语音识别通道异常"),
+            mtype === "transcript.error" ? "transcript.error" : "audio.error",
+          );
+        } finally {
+          if (this.drainTimer !== null) {
+            this.closeImmediate();
+          }
         }
       }
     };

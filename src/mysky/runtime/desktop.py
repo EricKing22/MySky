@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -29,15 +30,22 @@ from PIL import Image
 
 from ..audio import probe_local_asr_status
 from ..protocol import (
+    DEFAULT_AX_MAX_DEPTH,
     ActionKind,
     DesktopAction,
     ExecutionReceipt,
+    FrameRecord,
     NormCoord,
     clamp_scroll,
     normalize_key_name,
     parse_canonical_hotkey,
 )
 from .base import DesktopRuntime, DispatchAborted, WindowInfo
+from .macos_ax import (
+    extract_macos_ax_tree,
+    macos_ax_is_trusted,
+    parse_macos_window_identity,
+)
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -604,7 +612,8 @@ def doctor_checks() -> dict[str, Any]:
         warnings.append(
             "mss is not installed; screen capture requires `pip install 'mysky[desktop]'`"
         )
-    voice_channel = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
+    raw_voice_ch = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
+    voice_channel = raw_voice_ch if raw_voice_ch in {"local", "gateway", "off"} else "local"
     if voice_channel == "local" and not local_asr_ready:
         warnings.append(f"local ASR not ready (MYSKY_VOICE_CHANNEL=local): {local_asr_detail}")
     if system == "linux":
@@ -621,6 +630,7 @@ def doctor_checks() -> dict[str, Any]:
         checks["quartz_installed"] = _has_module("Quartz")
         checks["appkit_installed"] = _has_module("AppKit")
         checks["open_cli"] = bool(shutil.which("open"))
+        checks["ax_trusted"] = macos_ax_is_trusted()
         checks["screencapture_cli"] = bool(_screencapture_path())
         checks["macos_capture_backend"] = _macos_capture_backend_choice()
         if not checks["quartz_installed"]:
@@ -632,6 +642,11 @@ def doctor_checks() -> dict[str, Any]:
             warnings.append(
                 "AppKit (pyobjc-framework-Cocoa) missing; macOS foreground window verification "
                 "requires `pip install 'mysky[desktop]'`"
+            )
+        if not checks["ax_trusted"]:
+            warnings.append(
+                "macOS Accessibility permission (AXIsProcessTrusted) not granted; UI accessibility "
+                "tree extraction will gracefully degrade to screenshot-only mode"
             )
         if checks["macos_capture_backend"] == "screencapture" and not checks["screencapture_cli"]:
             warnings.append(
@@ -963,6 +978,46 @@ class LocalDesktopRuntime(DesktopRuntime):
         if time.monotonic() - t0 > _MACOS_MSS_SLOW_FALLBACK_S and _screencapture_path():
             self._macos_prefer_screencapture = True
         return img
+
+    def capture_ax_tree(
+        self,
+        frame: FrameRecord,
+        *,
+        max_nodes: int = 120,
+        max_depth: int = DEFAULT_AX_MAX_DEPTH,
+        timeout_ms: int = 80,
+        max_chars: int = 3200,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Extract a bounded macOS AX tree aligned to the active monitor's `CGDisplayBounds`."""
+        if self.system != "darwin" or not frame.window_stable or not frame.window_readable:
+            return ""
+        if self._is_frame_protected(
+            frame,
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+        ):
+            return ""
+        ident = parse_macos_window_identity(frame.window_id)
+        if ident is None or not macos_ax_is_trusted():
+            return ""
+        pid, expected_window_id = ident
+        try:
+            bounds = self._effective_screen_bounds()
+        except Exception:
+            return ""
+        return extract_macos_ax_tree(
+            pid=pid,
+            screen_bounds=bounds,
+            expected_window_id=expected_window_id,
+            expected_window_title=frame.window_title,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+            timeout_ms=timeout_ms,
+            max_chars=max_chars,
+            is_protected_title=is_protected_title,
+        )
 
     @staticmethod
     def _visible_layer0_windows(windows: Any) -> list[dict[str, Any]]:

@@ -15,6 +15,7 @@ from .pipeline import (
     DenoiserHook,
     HighPassFilter,
     VadHook,
+    is_asr_hallucination,
     is_stop_phrase,
     should_suppress_transcript,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "MockASRBackend",
     "SenseVoiceLocalASRBackend",
     "VadHook",
+    "is_asr_hallucination",
     "is_stop_phrase",
     "probe_local_asr_status",
     "resolve_local_sensevoice_files",
