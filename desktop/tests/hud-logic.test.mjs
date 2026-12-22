@@ -3354,3 +3354,264 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   handlers["hud:overlay-event"](ev, clickEv);
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", clickEv]]);
 });
+
+test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-pins HUD/overlay/trace", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const handlers = {};
+  const windows = [];
+  const appOps = [];
+  let lastMenuItems = [];
+  let boot;
+
+  const electron = {
+    app: {
+      dock: {
+        hide() {
+          appOps.push(["dock.hide"]);
+        },
+      },
+      setPath() {},
+      focus(opts) {
+        appOps.push(["app.focus", opts]);
+      },
+      hide() {
+        appOps.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        workArea: { x: 0, y: 25, width: 1440, height: 855 },
+      }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true, unregisterAll() {} },
+    Menu: {
+      buildFromTemplate(items) {
+        lastMenuItems = items;
+        return { popup() {} };
+      },
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        this.opts = opts;
+        this.ops = [];
+        this._winEvents = {};
+        this._wcEvents = {};
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {},
+          setWindowOpenHandler() {},
+          on: (k, fn) => {
+            this._wcEvents[k] = fn;
+          },
+          once: (k, fn) => {
+            this._wcEvents[k] = fn;
+          },
+        };
+        windows.push(this);
+      }
+      isDestroyed() {
+        return false;
+      }
+      isVisible() {
+        return true;
+      }
+      isMinimized() {
+        return false;
+      }
+      setVisibleOnAllWorkspaces(visible, opts) {
+        this.ops.push(["setVisibleOnAllWorkspaces", visible, opts]);
+      }
+      setAlwaysOnTop(flag, level, rel) {
+        this.ops.push(["setAlwaysOnTop", flag, level, rel]);
+      }
+      setIgnoreMouseEvents() {}
+      setContentProtection() {}
+      setFocusable() {}
+      show() {
+        this.ops.push(["show"]);
+      }
+      showInactive() {
+        this.ops.push(["showInactive"]);
+      }
+      hide() {}
+      focus() {}
+      blur() {}
+      loadURL(u) {
+        this.loadedUrl = u;
+        this.webContents.mainFrame.url = u;
+      }
+      once(k, fn) {
+        this._winEvents[k] = fn;
+      }
+      on(k, fn) {
+        this._winEvents[k] = fn;
+      }
+    },
+  };
+
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  // 1) macOS hides Dock icon to run as an accessory agent app before creating panels.
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["dock.hide"]]);
+  const hudWin = windows[0];
+  assert.equal(hudWin.opts.type, "panel");
+  assert.ok(
+    hudWin.ops.some(
+      (op) =>
+        op[0] === "setVisibleOnAllWorkspaces" &&
+        op[1] === true &&
+        op[2]?.visibleOnFullScreen === true &&
+        op[2]?.skipTransformProcessType === true,
+    ),
+  );
+  assert.ok(
+    hudWin.ops.some((op) => op[0] === "setAlwaysOnTop" && op[1] === true && op[2] === "screen-saver" && op[3] === 1),
+  );
+
+  // 2) Overlay window uses NSPanel at screen-saver level 0 (above full-screen apps, below HUD level 1).
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  handlers["hud:overlay-event"](ev, { type: "pointer.action", action: "click", label: "点击", x: 500, y: 500 });
+  const overlayWin = windows[1];
+  assert.equal(overlayWin.opts.type, "panel");
+  assert.ok(
+    overlayWin.ops.some(
+      (op) =>
+        op[0] === "setVisibleOnAllWorkspaces" &&
+        op[1] === true &&
+        op[2]?.visibleOnFullScreen === true &&
+        op[2]?.skipTransformProcessType === true,
+    ),
+  );
+  assert.ok(
+    overlayWin.ops.some(
+      (op) => op[0] === "setAlwaysOnTop" && op[1] === true && op[2] === "screen-saver" && op[3] === 0,
+    ),
+  );
+  overlayWin._winEvents["ready-to-show"]?.();
+
+  // 3) Releasing HUD focus after app.hide() re-applies full-screen Space pinning on HUD and overlay.
+  hudWin.ops.length = 0;
+  overlayWin.ops.length = 0;
+  handlers["hud:focus"](ev, { epoch: 1 });
+  handlers["hud:release-focus"](ev, { epoch: 2 });
+  assert.ok(
+    hudWin.ops.some(
+      (op) =>
+        op[0] === "setVisibleOnAllWorkspaces" &&
+        op[1] === true &&
+        op[2]?.visibleOnFullScreen === true &&
+        op[2]?.skipTransformProcessType === true,
+    ),
+  );
+  assert.ok(
+    overlayWin.ops.some(
+      (op) =>
+        op[0] === "setVisibleOnAllWorkspaces" &&
+        op[1] === true &&
+        op[2]?.visibleOnFullScreen === true &&
+        op[2]?.skipTransformProcessType === true,
+    ),
+  );
+
+  // 4) Unpinning via HUD menu clears full-screen Space pinning; re-pinning restores it.
+  hudWin.ops.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const unpinItem = lastMenuItems.find((it) => it.label === "✓ 置顶悬浮");
+  assert.ok(unpinItem);
+  unpinItem.click();
+  assert.ok(
+    hudWin.ops.some(
+      (op) =>
+        op[0] === "setVisibleOnAllWorkspaces" &&
+        op[1] === false &&
+        op[2]?.visibleOnFullScreen === false &&
+        op[2]?.skipTransformProcessType === true,
+    ),
+  );
+  assert.ok(hudWin.ops.some((op) => op[0] === "setAlwaysOnTop" && op[1] === false && op[2] === "normal"));
+
+  // 5) Opening Preferences steals macOS app focus so Settings surfaces even with Dock hidden.
+  appOps.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const prefItem = lastMenuItems.find((it) => it.label === "偏好设置…");
+  assert.ok(prefItem);
+  prefItem.click();
+  const settingsWin = windows[2];
+  assert.equal(settingsWin.opts.type, undefined);
+  settingsWin._winEvents["ready-to-show"]?.();
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["app.focus", { steal: true }]]);
+});

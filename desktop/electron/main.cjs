@@ -454,11 +454,35 @@ function placeHudAnchored(width, height) {
   }
 }
 
+function applyFloatingSpacePinning(win, opts) {
+  if (!win || win.isDestroyed()) return;
+  const pinned = opts ? opts.pinned !== false : true;
+  const level = (opts && opts.level) || "screen-saver";
+  const relativeLevel = opts && typeof opts.relativeLevel === "number" ? opts.relativeLevel : 0;
+  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
+    // Keep floating NSPanel windows visible across every Space including native macOS
+    // Full-Screen App Spaces, without triggering Electron's process-type bounce.
+    win.setVisibleOnAllWorkspaces(pinned, {
+      visibleOnFullScreen: pinned,
+      skipTransformProcessType: true,
+    });
+  }
+  if (typeof win.setAlwaysOnTop === "function") {
+    if (pinned) {
+      win.setAlwaysOnTop(true, level, relativeLevel);
+    } else {
+      win.setAlwaysOnTop(false, "normal");
+    }
+  }
+}
+
 function applyPinState(nextPinned) {
   shell.pinned = Boolean(nextPinned);
-  if (shell.hud && !shell.hud.isDestroyed()) {
-    shell.hud.setAlwaysOnTop(shell.pinned, shell.pinned ? "screen-saver" : "normal");
-  }
+  applyFloatingSpacePinning(shell.hud, {
+    pinned: shell.pinned,
+    level: "screen-saver",
+    relativeLevel: 1,
+  });
 }
 
 function createHudWindow() {
@@ -481,6 +505,7 @@ function createHudWindow() {
   const initialH = protoHasClickThrough ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
 
   const win = new BrowserWindow({
+    ...(process.platform === "darwin" ? { type: "panel" } : {}),
     width: initialW,
     height: initialH,
     x: clampNumber(shell.anchorRight - initialW, area.x + 8, area.x + area.width - initialW - 8),
@@ -507,20 +532,26 @@ function createHudWindow() {
     },
   });
 
-  if (process.platform === "darwin") {
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  }
   if (typeof win.setContentProtection === "function") {
     // Exclude the floating HUD overlay (and its running spinner) from OS screen captures
     // (macOS NSWindow.sharingType = .none; Windows WDA_EXCLUDEFROMCAPTURE) so screen
     // capture / frame_digest / VLM grounding observe only the underlying desktop.
     win.setContentProtection(true);
   }
-  win.setAlwaysOnTop(true, "screen-saver");
+  applyFloatingSpacePinning(win, {
+    pinned: shell.pinned,
+    level: "screen-saver",
+    relativeLevel: 1,
+  });
   lockWindowNavigation(win);
 
   win.once("ready-to-show", () => {
     if (!win.isDestroyed()) {
+      applyFloatingSpacePinning(win, {
+        pinned: shell.pinned,
+        level: "screen-saver",
+        relativeLevel: 1,
+      });
       win.showInactive();
       if (shell.hudFixedCanvas) {
         applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
@@ -548,6 +579,9 @@ function createHudWindow() {
 function openPreferencesWindow() {
   if (shell.settings && !shell.settings.isDestroyed()) {
     if (shell.settings.isMinimized()) shell.settings.restore();
+    if (process.platform === "darwin" && typeof app.focus === "function") {
+      app.focus({ steal: true });
+    }
     shell.settings.show();
     shell.settings.focus();
     shell.settings.webContents.send("settings:refresh");
@@ -577,6 +611,9 @@ function openPreferencesWindow() {
   lockWindowNavigation(win);
   win.once("ready-to-show", () => {
     if (!win.isDestroyed()) {
+      if (process.platform === "darwin" && typeof app.focus === "function") {
+        app.focus({ steal: true });
+      }
       win.show();
       win.focus();
     }
@@ -597,13 +634,20 @@ function openPreferencesWindow() {
 
 function applyTracePinState(nextPinned) {
   shell.tracePinned = Boolean(nextPinned);
-  if (shell.trace && !shell.trace.isDestroyed() && typeof shell.trace.setAlwaysOnTop === "function") {
-    shell.trace.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
-  }
+  applyFloatingSpacePinning(shell.trace, {
+    pinned: shell.tracePinned,
+    level: "screen-saver",
+    relativeLevel: 0,
+  });
 }
 
 function showTraceWindow(win) {
   if (!win || win.isDestroyed()) return;
+  applyFloatingSpacePinning(win, {
+    pinned: shell.tracePinned,
+    level: "screen-saver",
+    relativeLevel: 0,
+  });
   if (
     process.platform === "darwin" &&
     shell.tracePinned &&
@@ -629,6 +673,7 @@ function openTraceWindow() {
   const width = Math.min(480, Math.max(400, area.width - 80));
   const height = Math.min(600, Math.max(400, area.height - 96));
   const win = new BrowserWindow({
+    ...(process.platform === "darwin" ? { type: "panel" } : {}),
     width,
     height,
     minWidth: 400,
@@ -640,6 +685,7 @@ function openTraceWindow() {
     backgroundColor: "#00000000",
     hasShadow: true,
     resizable: true,
+    fullscreenable: false,
     alwaysOnTop: shell.tracePinned,
     show: false,
     webPreferences: {
@@ -651,15 +697,14 @@ function openTraceWindow() {
     },
   });
 
-  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  }
   if (typeof win.setContentProtection === "function") {
     win.setContentProtection(true);
   }
-  if (typeof win.setAlwaysOnTop === "function") {
-    win.setAlwaysOnTop(shell.tracePinned, shell.tracePinned ? "floating" : "normal");
-  }
+  applyFloatingSpacePinning(win, {
+    pinned: shell.tracePinned,
+    level: "screen-saver",
+    relativeLevel: 0,
+  });
   lockWindowNavigation(win);
   win.once("ready-to-show", () => {
     showTraceWindow(win);
@@ -711,6 +756,7 @@ function ensureOverlayWindow() {
 
   const rect = overlayDisplayRect();
   const win = new BrowserWindow({
+    ...(process.platform === "darwin" ? { type: "panel" } : {}),
     x: rect.x,
     y: rect.y,
     width: rect.width,
@@ -740,16 +786,15 @@ function ensureOverlayWindow() {
   if (typeof win.setIgnoreMouseEvents === "function") {
     win.setIgnoreMouseEvents(true);
   }
-  if (process.platform === "darwin" && typeof win.setVisibleOnAllWorkspaces === "function") {
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  }
   if (typeof win.setContentProtection === "function") {
     // Exclude AI pointer & subtitle overlay from OS screen capture so model frames stay clean.
     win.setContentProtection(true);
   }
-  if (typeof win.setAlwaysOnTop === "function") {
-    win.setAlwaysOnTop(true, "screen-saver");
-  }
+  applyFloatingSpacePinning(win, {
+    pinned: true,
+    level: "screen-saver",
+    relativeLevel: 0,
+  });
   lockWindowNavigation(win);
 
   shell.overlay = win;
@@ -758,6 +803,11 @@ function ensureOverlayWindow() {
 
   win.once("ready-to-show", () => {
     if (shell.overlay !== win || win.isDestroyed() || !shell.overlayEnabled) return;
+    applyFloatingSpacePinning(win, {
+      pinned: true,
+      level: "screen-saver",
+      relativeLevel: 0,
+    });
     if (typeof win.showInactive === "function") {
       win.showInactive();
     } else if (typeof win.show === "function") {
@@ -821,6 +871,11 @@ function forwardOverlayEvent(payload) {
   }
   if (!shell.overlayVisible && !passiveClear && typeof win.showInactive === "function") {
     syncOverlayBounds();
+    applyFloatingSpacePinning(win, {
+      pinned: true,
+      level: "screen-saver",
+      relativeLevel: 0,
+    });
     win.showInactive();
     shell.overlayVisible = true;
   }
@@ -845,6 +900,11 @@ function applyOverlayEnabled(nextEnabled) {
     return;
   }
   syncOverlayBounds();
+  applyFloatingSpacePinning(shell.overlay, {
+    pinned: true,
+    level: "screen-saver",
+    relativeLevel: 0,
+  });
   if (typeof shell.overlay.showInactive === "function") {
     shell.overlay.showInactive();
     shell.overlayVisible = true;
@@ -958,6 +1018,11 @@ function releaseHudFocus(opts) {
         if (typeof shell.hud.showInactive === "function") {
           shell.hud.showInactive();
         }
+        applyFloatingSpacePinning(shell.hud, {
+          pinned: shell.pinned,
+          level: "screen-saver",
+          relativeLevel: 1,
+        });
         if (shell.hudFixedCanvas) {
           applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
         }
@@ -969,6 +1034,11 @@ function releaseHudFocus(opts) {
           typeof shell.trace.showInactive === "function"
         ) {
           shell.trace.showInactive();
+          applyFloatingSpacePinning(shell.trace, {
+            pinned: shell.tracePinned,
+            level: "screen-saver",
+            relativeLevel: 0,
+          });
         }
         if (
           shell.overlayEnabled &&
@@ -978,6 +1048,11 @@ function releaseHudFocus(opts) {
           typeof shell.overlay.showInactive === "function"
         ) {
           shell.overlay.showInactive();
+          applyFloatingSpacePinning(shell.overlay, {
+            pinned: true,
+            level: "screen-saver",
+            relativeLevel: 0,
+          });
         }
       } else if (willFocusSettings) {
         shell.settings.focus();
@@ -1277,6 +1352,11 @@ app.on("window-all-closed", () => {
 
 app.whenReady()
   .then(async () => {
+    if (process.platform === "darwin" && app.dock && typeof app.dock.hide === "function") {
+      // Run as an accessory agent app on macOS so NSPanel floating windows (HUD, overlay, trace)
+      // remain visible over native Full-Screen App Spaces without triggering Space switches.
+      app.dock.hide();
+    }
     await bootstrapDaemon();
     configurePermissions();
     registerIpcEndpoints();
