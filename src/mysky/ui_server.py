@@ -832,7 +832,7 @@ def _sanitize_trace_atomic_action(raw_atomic: Any, *, verbose: bool) -> str | No
     if verbose:
         return text
     out_lines: list[str] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         stripped = line.strip()
         if not stripped:
             continue

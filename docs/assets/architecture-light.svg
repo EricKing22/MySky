@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 356" width="1200" height="356" fill="none">
+  <defs>
+    <linearGradient id="ag-al" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="354" rx="16" fill="#fbfcfd" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="36" y="38" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1" fill="#0284c7">SYSTEM ARCHITECTURE · MYSKY.V1</text>
+  <text x="36" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0f172a">One local closed loop over a single persistent WebSocket.</text>
+
+  <!-- Node 01: Local Input -->
+  <rect x="36" y="88" width="336" height="176" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.3"/>
+  <rect x="54" y="106" width="132" height="22" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="120" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#0284c7">01 · LOCAL INPUT</text>
+  <text x="54" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Live Screen &amp; On-Device Voice</text>
+  <text x="54" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Changed-frame capture (Quartz / X11)</text>
+  <text x="54" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">On-device SenseVoice INT8 local ASR</text>
+  <text x="54" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">5-layer anti-noise &amp; barge-in gate</text>
+  <text x="54" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748b">audio/pipeline.py · client/controller.py</text>
+
+  <!-- Connector 1 -> 2 (Bidirectional WS) -->
+  <line x1="374" y1="158" x2="424" y2="158" stroke="#0284c7" stroke-width="2.2"/>
+  <polygon points="421,152 431,158 421,164" fill="#0284c7"/>
+  <text x="380" y="146" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#0284c7">Screen</text>
+
+  <line x1="374" y1="194" x2="424" y2="194" stroke="#059669" stroke-width="2.2"/>
+  <polygon points="421,188 431,194 421,200" fill="#059669"/>
+  <text x="382" y="212" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#059669">Voice</text>
+
+  <!-- Node 02: Local 9B Model -->
+  <rect x="432" y="88" width="336" height="176" rx="14" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <rect x="450" y="106" width="124" height="22" rx="6" fill="#10b981"/>
+  <text x="512" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#ffffff">02 · 9B MODEL</text>
+  <text x="450" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Persistent Full-Duplex Server</text>
+  <text x="450" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Self-hosted MySky-9B via vLLM-Omni WS</text>
+  <text x="450" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Warm KV cache + native &lt;|silent|&gt; gating</text>
+  <text x="450" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">In-flight response.cancel &amp; revision fence</text>
+  <text x="450" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#047857">duplex/realtime_adapter.py · skydive_dsl.py</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="770" y1="158" x2="820" y2="158" stroke="#059669" stroke-width="2.2"/>
+  <polygon points="817,152 827,158 817,164" fill="#059669"/>
+  <text x="774" y="146" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#059669">Action</text>
+
+  <line x1="826" y1="194" x2="776" y2="194" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <polygon points="779,188 769,194 779,200" fill="#64748b"/>
+  <text x="774" y="212" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748b">Sync</text>
+
+  <!-- Node 03: Guarded Action -->
+  <rect x="828" y="88" width="336" height="176" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.3"/>
+  <rect x="846" y="106" width="156" height="22" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="924" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#059669">03 · GUARDED ACTION</text>
+  <text x="846" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Local SafetyGuard &amp; Dispatch</text>
+  <text x="846" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Auto-pause on Settings &amp; password apps</text>
+  <text x="846" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Destructive confirm (Y / N) + 4 loop guards</text>
+  <text x="846" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Cmd+Shift+Esc kill switch before OS control</text>
+  <text x="846" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748b">safety.py · runtime/desktop.py</text>
+
+  <!-- Bottom Return Rail -->
+  <path d="M 996 264 L 996 308 L 204 308 L 204 272" stroke="url(#ag-al)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <polygon points="198,274 204,264 210,274" fill="#0284c7"/>
+
+  <rect x="378" y="294" width="444" height="28" rx="14" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/>
+  <circle cx="398" cy="308" r="4" fill="#10b981"/>
+  <text x="606" y="312" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#475569">Fresh local screen feedback · 0 B public cloud upload</text>
+</svg>

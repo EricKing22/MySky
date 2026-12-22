@@ -1555,7 +1555,7 @@ def test_gateway_capabilities_advertise_native_av_and_action_format() -> None:
             assert welcome["asr_configured"] is True
             assert welcome["external_asr_configured"] is True
 
-    # 4) Default AppSettings() uses single-brain duplex (aura_silent, skydive_17, 1.5 FPS).
+    # 4) Default AppSettings() uses full-duplex (aura_silent, skydive_17, 1.5 FPS).
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
     assert default_cfg.duplex.profile == "aura_silent"
@@ -2943,7 +2943,7 @@ async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
 
 @pytest.mark.asyncio
 async def test_gateway_e2e_r3_p0_1_scroll_and_open_app_pointer_coord_invalidation() -> None:
-    """Astra P1-1: targeted scroll updates pointer coord; targetless scroll & open_app clear it."""
+    """Targeted scroll updates pointer coord; targetless scroll & open_app clear it."""
     scripted_deltas: list[str] = [
         "<|respond|>move 500,500",
         "<|respond|>move 500,250\nscroll -4",

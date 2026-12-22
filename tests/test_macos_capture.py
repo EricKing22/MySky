@@ -642,7 +642,7 @@ def test_doctor_checks_reports_macos_capture_backend_and_screencapture_cli(
 async def test_macos_lsappinfo_type_text_rechecks_every_char_zero_leak_on_protected_switch_and_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Astra P1-3: lsappinfo typing rechecks every char with 0 leaked chars on protected switch."""
+    """lsappinfo typing rechecks every char with 0 leaked chars on protected switch."""
     import asyncio
 
     from mysky.client.controller import MySkyController, _DispatchOutcome, _RunToken
@@ -1039,7 +1039,7 @@ async def test_macos_chrome_omnibox_dropdown_typing_and_zero_leak_boundaries(
 async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Astra P1 + Neon P2: AppleScript fallback enforces bundle_id & fails closed when missing."""
+    """AppleScript fallback enforces bundle_id & fails closed when missing."""
     import asyncio
     import contextlib
     import socket
@@ -1053,7 +1053,7 @@ async def test_macos_applescript_fallback_bundle_id_lsappinfo_and_fail_closed(
     from mysky.providers.mock import ScriptedPlanner
     from mysky.safety import SafetyGuard
 
-    # 4) Neon P2: legacy 1Password 7 bundle_id is blocked.
+    # 4) Legacy 1Password 7 bundle_id is blocked.
     guard = SafetyGuard(SafetySettings(mode="autonomous"))
     assert guard.is_protected_bundle_id("com.agilebits.onepassword7") is True
     assert guard.is_protected_bundle_id("com.agilebits.onepassword7.helper") is True

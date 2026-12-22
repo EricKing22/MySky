@@ -4431,7 +4431,7 @@ test("superseding voice final defers until newer utterance resolves, flush_ack d
     hDrainH.closeImmediate();
     await drainDoneH;
 
-    // Case I (Astra P2 #2): throwing onFinal (legacy non-flush_ack) and throwing onUnavailable
+    // Case I: throwing onFinal (legacy non-flush_ack) and throwing onUnavailable
     // (transcript.error / audio.error) still close immediately and settle whenDrained() without timeout.
     const hThrowFinal = new AudioStreamHandle(
       "http://127.0.0.1:8000",
@@ -4872,7 +4872,7 @@ test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi
   assert.doesNotMatch(traceSrc, /复制 JSON/);
   assert.doesNotMatch(traceSrc, /JSON\.stringify\(rawAction/);
 
-  // 3. Astra P1 B: multi-chunk reassembly keeps lastIndex intact across suppressed truncated chunks.
+  // 3. Multi-chunk reassembly keeps lastIndex intact across suppressed truncated chunks.
   const m0 = mergeUtteranceChunk(null, { utteranceId: "u1", chunkIndex: 0, text: "" });
   assert.equal(m0.ok, true);
   assert.deepEqual(m0.parts, []);

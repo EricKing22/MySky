@@ -10,10 +10,6 @@ pip install -e ".[dev]"
 # Install standard pre-commit hooks (YAML/TOML/private-key/ruff/mypy/hygiene)
 make setup-hooks
 
-# Note for older clones that previously set `core.hooksPath=.githooks`:
-# unset ONLY that legacy repo-local setting (`git config --unset core.hooksPath`)
-# before running `make setup-hooks`; preserve any custom hooksPath configuration.
-
 # Run the complete local verification suite
 make check
 ```

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 416" width="1200" height="416" fill="none">
+  <defs>
+    <linearGradient id="mg-md" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="414" rx="16" fill="#0b111a" stroke="#1f2d42" stroke-width="1.5"/>
+
+  <!-- Section header -->
+  <text x="36" y="38" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1" fill="#34d399">MODEL ADAPTATION PIPELINE</text>
+  <text x="36" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Preserve 9B visual grounding. Post-train native full-duplex and atomic actions.</text>
+
+  <!-- Top Row: 3 Connected Stage Cards -->
+  <!-- Stage 01 -->
+  <rect x="36" y="86" width="352" height="114" rx="12" fill="#111b2a" stroke="#1f2d42" stroke-width="1.2"/>
+  <rect x="54" y="102" width="36" height="22" rx="6" fill="#0e1623" stroke="#2d3f5a" stroke-width="1"/>
+  <text x="64" y="117" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#38bdf8">01</text>
+  <text x="102" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f8fafc">Preserve 9B Vision Backbone</text>
+  <text x="54" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Keep dense UI grounding, OCR, and layout</text>
+  <text x="54" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">comprehension intact at a local 9B scale.</text>
+  <text x="54" y="188" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8">No from-scratch GUI degradation</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="392" y1="143" x2="416" y2="143" stroke="#34d399" stroke-width="2"/>
+  <polygon points="414,137 424,143 414,149" fill="#34d399"/>
+
+  <!-- Stage 02 -->
+  <rect x="424" y="86" width="352" height="114" rx="12" fill="#111b2a" stroke="#1f2d42" stroke-width="1.2"/>
+  <rect x="442" y="102" width="36" height="22" rx="6" fill="#09261e" stroke="#10b981" stroke-width="1"/>
+  <text x="452" y="117" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#6ee7b7">02</text>
+  <text x="490" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f8fafc">Post-Train Native Full-Duplex</text>
+  <text x="442" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Learn &lt;|silent|&gt; vs &lt;|respond|&gt; timing and</text>
+  <text x="442" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">mid-task preemption over warm KV cache.</text>
+  <text x="442" y="188" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#34d399">28K+ trajectories · 1,600+ long-horizon</text>
+
+  <!-- Arrow 2->3 -->
+  <line x1="780" y1="143" x2="804" y2="143" stroke="#34d399" stroke-width="2"/>
+  <polygon points="802,137 812,143 802,149" fill="#34d399"/>
+
+  <!-- Stage 03 -->
+  <rect x="812" y="86" width="352" height="114" rx="12" fill="#09261e" stroke="#10b981" stroke-width="1.4"/>
+  <rect x="830" y="102" width="36" height="22" rx="6" fill="#10b981"/>
+  <text x="840" y="117" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#ffffff">03</text>
+  <text x="878" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f8fafc">Align 1-Line Atomic Actions</text>
+  <text x="830" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Emit compact skydive_17 commands directly</text>
+  <text x="830" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">without verbose JSON tool-call overhead.</text>
+  <text x="830" y="188" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#6ee7b7">~350 ms / step · 8 Apple Silicon runs</text>
+
+  <!-- Bottom Row: Token Output Comparison -->
+  <!-- Left: Verbose JSON -->
+  <rect x="36" y="220" width="548" height="168" rx="12" fill="#101824" stroke="#7f1d1d" stroke-width="1.2"/>
+  <text x="56" y="246" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#f87171">TYPICAL CLOUD WRAPPER · VERBOSE JSON</text>
+  <rect x="426" y="230" width="140" height="22" rx="6" fill="#2b1215" stroke="#7f1d1d" stroke-width="1"/>
+  <text x="496" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#f87171">~81 tokens / step</text>
+
+  <rect x="54" y="260" width="512" height="112" rx="8" fill="#0a1019" stroke="#1f2d42" stroke-width="1"/>
+  <text x="70" y="282" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#94a3b8">{"thought": "Move cursor to search bar and click",</text>
+  <text x="70" y="302" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#94a3b8"> "tool_calls": [{"type": "function", "function": {</text>
+  <text x="70" y="322" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#94a3b8">   "name": "mouse_click",</text>
+  <text x="70" y="342" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#94a3b8">   "arguments": {"x": 482, "y": 310, "button": "left"}</text>
+  <text x="70" y="362" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#94a3b8"> }]}</text>
+
+  <!-- Right: MySky Compact Atomic Actions -->
+  <rect x="616" y="220" width="548" height="168" rx="12" fill="#09261e" stroke="#10b981" stroke-width="1.4"/>
+  <text x="636" y="246" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#6ee7b7">MYSKY-9B · DIRECT ATOMIC ACTIONS (skydive_17)</text>
+  <rect x="1002" y="230" width="144" height="22" rx="6" fill="#10b981"/>
+  <text x="1074" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#ffffff">27 tokens / 6 ops</text>
+
+  <rect x="634" y="260" width="512" height="112" rx="8" fill="#072019" stroke="#10b981" stroke-width="1"/>
+  <text x="652" y="284" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#34d399">move</text>
+  <text x="700" y="284" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#f8fafc">482,310</text>
+  <text x="896" y="284" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8"># normalized [0..1000]</text>
+
+  <text x="652" y="308" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#34d399">click</text>
+  <text x="720" y="308" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#38bdf8">text</text>
+  <text x="762" y="308" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#f8fafc">Jay Chou</text>
+  <text x="896" y="308" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8"># direct atomic input</text>
+
+  <text x="652" y="332" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#34d399">scroll</text>
+  <text x="710" y="332" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#f8fafc">-3</text>
+  <text x="762" y="332" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#38bdf8">hotkey</text>
+  <text x="820" y="332" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#f8fafc">cmd+l</text>
+  <text x="896" y="332" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8"># OS-normalized keys</text>
+
+  <text x="652" y="356" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#34d399">stop</text>
+  <text x="896" y="356" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8"># clean terminal settle</text>
+</svg>

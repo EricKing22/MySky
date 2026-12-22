@@ -1,100 +1,107 @@
 <div align="center">
 
-<h1>MySky</h1>
+<a href="https://ericking22.github.io/MySky/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-light.svg" alt="MySky: An adapted 9B local full-duplex desktop model. Not a cloud API wrapper. Not trained from scratch." width="100%">
+  </picture>
+</a>
 
-<h3>An adapted 9B local full-duplex desktop model.<br>Not a cloud API wrapper. Not trained from scratch.</h3>
+<br>
 
 <p>
-  <a href="https://ericking22.github.io/MySky/">
-    <img src="https://img.shields.io/badge/Project_Page-MySky-059669?style=for-the-badge" alt="Project Page">
-  </a>
-  <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f">
-    <img src="https://img.shields.io/badge/Hugging_Face-MySky_Collection-FFD21E?style=for-the-badge&logo=huggingface&logoColor=111827" alt="Hugging Face MySky Collection">
-  </a>
-  <a href="#model-adaptation">
-    <img src="https://img.shields.io/badge/arXiv-Coming_Soon-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv Coming Soon">
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-111827?style=for-the-badge" alt="MIT License">
-  </a>
+  <a href="https://ericking22.github.io/MySky/"><img src="https://img.shields.io/badge/Project%20Page-MySky-059669?style=flat-square" alt="Project Page"></a>
+  <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f"><img src="https://img.shields.io/badge/Hugging%20Face-MySky%20Collection-FFD21E?style=flat-square&logo=huggingface&logoColor=111827" alt="Hugging Face MySky Collection"></a>
+  <a href="https://huggingface.co/syding9/MySky-9B-v1"><img src="https://img.shields.io/badge/Model-MySky--9B--v1-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v1"></a>
+  <a href="#models"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="Technical Report Coming Soon"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS and Linux">
 </p>
 
 <p>
-  <strong>English</strong> | <a href="README_CN.md">简体中文</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README_CN.md">简体中文</a>
+</p>
+
+<p>
+  <sub>
+    <a href="#models">Models</a> &nbsp;·&nbsp;
+    <a href="#why-mysky">Why MySky</a> &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+    <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+    <a href="#controls--safety">Controls &amp; Safety</a>
+  </sub>
 </p>
 
 </div>
 
----
+<br>
 
-**MySky** adapts an open-source 9B vision backbone into a locally deployable full-duplex desktop agent over one persistent WebSocket.
+**MySky** adapts an open-source 9B vision backbone into a locally deployable full-duplex desktop agent over one persistent WebSocket. Speak while it works, redirect mid-action, and keep every pixel on your own machine.
 
-- **9B Local Full-Duplex VLM**: Self-hosted via `vLLM-Omni`, keeping desktop screenshots on your own machine (`0 B` public cloud upload).
-- **~350 ms / Step**: Measured across 9 continuous steps and 8 Apple Silicon macOS runs, driven by compact 1-line atomic actions instead of verbose JSON.
-- **28K+ Quality-Gated Trajectories**: Post-trained (including 1,600+ 6-46 step tasks) for native `<|silent|>` / `<|respond|>` timing without destroying base GUI perception.
-- **Always-Local SafetyGuard**: Protected apps auto-pause, destructive steps require `Y / N`, and `Cmd+Shift+Esc` stops execution at any millisecond.
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="25%"><strong>9B Local VLM</strong><br><sub>Self-hosted via vLLM-Omni</sub></td>
+    <td align="center" width="25%"><strong>~350 ms / Step</strong><br><sub>9-step Apple Silicon runs</sub></td>
+    <td align="center" width="25%"><strong>28K+ Trajectories</strong><br><sub>1,600+ long-horizon tasks</sub></td>
+    <td align="center" width="25%"><strong>0 B Cloud Upload</strong><br><sub>Always-local SafetyGuard</sub></td>
+  </tr>
+</table>
+</div>
 
----
+## News
 
-## Model Adaptation
+- **`[2026-12]`** Released merged full weights for **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
+- **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device SenseVoice ASR, and local `SafetyGuard` under MIT.
+- **`[Upcoming]`** **`MySky-9B-v2`** (long-horizon multi-step upgrade) and the Technical Report are coming soon.
 
-Most open desktop agents wrap stateless cloud APIs with polling loops and external VAD hacks (22 of top 25 desktop repos we audited). Training a full-duplex model from scratch degrades complex GUI perception and resists local deployment.
+## Models
 
-MySky takes a third path:
+| Model | Status | Highlights | Weights |
+| :--- | :---: | :--- | :---: |
+| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | Available | Locally deployable 9B full-duplex model (`skydive_17`), stable for everyday desktop tasks | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
+| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | Coming&nbsp;Soon | Stronger long-horizon multi-step execution and complex desktop reliability | [Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) |
 
-1. **Preserve the 9B Vision Backbone**: Keep OCR, dense UI grounding, and multi-app comprehension intact at a locally deployable 9B scale.
-2. **Post-Train Native Full-Duplex**: Learn `<|silent|>` vs `<|respond|>` gating and mid-action preemption over a persistent WebSocket KV cache.
-3. **Align to 1-Line Atomic Actions**: Replace 80+ token JSON tool calls with compact `skydive_17` lines (`src/mysky/skydive_dsl.py`):
+## Why MySky
 
-```text
-move 482,310
-click
-text Jay Chou
-scroll -3
-hotkey cmd+l
-stop
-```
+Most open desktop agents wrap stateless cloud APIs with polling loops and external VAD hacks (22 of the top 25 desktop repos we audited). Training from scratch degrades GUI grounding and blocks local deployment. MySky adapts a 9B vision backbone directly for native full-duplex streaming and 1-line atomic actions.
 
----
-
-## Comparison
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/method-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/method-light.svg">
+    <img src="docs/assets/method-light.svg" alt="MySky 3-stage 9B model adaptation pipeline and verbose JSON vs 1-line atomic action comparison" width="100%">
+  </picture>
+</p>
 
 | Dimension | Cloud API Wrappers | From-Scratch Models | MySky (Adapted 9B) |
 | :--- | :--- | :--- | :--- |
 | **Streaming** | Stateless HTTP polling | Heavy custom stack | **Local 9B + persistent WebSocket** |
 | **Vision Backbone** | Turn-locked cloud VLM | GUI grounding degrades | **Intact 9B backbone + post-trained gating** |
-| **Action Format** | Verbose JSON tool calls | Coarse desktop control | **1-line atomic actions (~350 ms/step)** |
-| **Interruption** | External VAD & polling hacks | Weak recovery mid-task | **Local voice + instant `response.cancel`** |
-| **Privacy & Safety** | Cloud uploads, prompt-only safety | No OS-level guardrails | **0 B upload + local `SafetyGuard`** |
+| **Action Format** | Verbose JSON (~81 tok/step) | Coarse desktop control | **1-line atomic actions (~350 ms/step)** |
+| **Interruption** | External VAD & polling hacks | Weak mid-task recovery | **On-device voice + instant `response.cancel`** |
+| **Privacy & Safety** | Cloud uploads, prompt rules | No OS-level guardrails | **0 B upload + local `SafetyGuard`** |
 
----
+## Architecture
 
-## System Architecture
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img src="docs/assets/architecture-light.svg" alt="MySky single persistent WebSocket closed-loop local architecture" width="100%">
+  </picture>
+</p>
 
-One local closed loop over a single persistent WebSocket (`mysky.v1`):
+- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device SenseVoice INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
+- **02 · Local 9B Model**: Persistent WebSocket (`src/mysky/duplex/realtime_adapter.py`) to self-hosted `vLLM-Omni` with warm KV cache, native `<|silent|>` / `<|respond|>`, and `response.cancel` preemption.
+- **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution.
 
-```text
-  01 INPUT (Local)             02 9B MODEL (WebSocket)           03 ACTION (Guarded)
-+------------------+  Screen  +------------------------+ Action +--------------------+
-| Live Screen      | -------> | Native Full-Duplex     | -----> | Local SafetyGuard  |
-| Local Voice      | -------> | 1-Line Atomic Actions  | <----- | Desktop Control    |
-+------------------+  Voice/  +------------------------+ Pause/ +--------------------+
-         ^             Stop                              Sync             |
-         |                                                                |
-         +---------- Screen updates stream straight back locally ---------+
-```
-
-- **Input**: Pure-vision screen capture (changed frames only) + default on-device SenseVoice INT8 (`voice_channel=local`) with 5-layer noise gating (`src/mysky/audio/pipeline.py`).
-- **Model**: Persistent WebSocket (`src/mysky/duplex/realtime_adapter.py`) to local `vLLM-Omni` with warm KV cache, native `<|silent|>` / `<|respond|>`, and `response.cancel`.
-- **Action**: Deterministic `SafetyGuard` (`src/mysky/safety.py`) runs locally before macOS Quartz, Linux X11, or virtual sandbox execution.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/FULL_DUPLEX.md](docs/FULL_DUPLEX.md) for protocol and module references.
-
----
+Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Protocol](docs/FULL_DUPLEX.md)
 
 ## Quick Start
 
-Requires Python 3.10+ and Node.js 20+ (macOS primary; Linux X11 and headless sandbox supported).
+Requires **Python 3.10+** and **Node.js 20+** (macOS Apple Silicon primary; Linux X11 and virtual sandbox supported).
 
 ### 1. Install
 
@@ -105,38 +112,43 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### 2. Try the Zero-Dependency Virtual Sandbox
+### 2. Connect Your Local `MySky-9B-v1` Server
+
+Point the gateway at your local `vLLM-Omni` realtime server (all endpoints are injected via `MYSKY_*` environment variables):
 
 ```bash
-mysky demo
-mysky duplex-bench --profile aura_silent --action-format skydive_17
-mysky doctor
-```
-
-Launch the gateway and desktop client safely in virtual mode (`MYSKY_VIRTUAL=1` never touches your real mouse):
-
-```bash
-# Terminal 1
-mysky gateway --host 127.0.0.1 --port 8000 --provider mock
-
-# Terminal 2
-cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
-```
-
-### 3. Connect Your Local 9B Full-Duplex Server (or OpenAI-Compatible VLM)
-
-All endpoints and credentials are configured via `MYSKY_*` environment variables.
-
-```bash
-# Local 9B vLLM-Omni (default provider=duplex)
+# Terminal 1: start local gateway (default provider=duplex)
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v1"
 mysky gateway --host 127.0.0.1 --port 8000
+
+# Terminal 2: launch desktop client (keep MYSKY_VIRTUAL=1 first for safe sandbox dry-run)
+cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
+> Remove `MYSKY_VIRTUAL=1` only when you are ready to drive your real desktop. On macOS, grant **Screen Recording**, **Accessibility**, and **Microphone** permissions and run `mysky doctor`.
+
+<details>
+<summary><strong>Zero-Dependency Virtual Sandbox (no model server required)</strong></summary>
+
 ```bash
-# Optional: any OpenAI-compatible vision API
+# Offline scripted demo, duplex benchmark, and permission check
+mysky demo
+mysky duplex-bench --profile aura_silent --action-format skydive_17
+mysky doctor
+
+# Launch mock gateway + virtual desktop HUD
+mysky gateway --host 127.0.0.1 --port 8000 --provider mock
+cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
+```
+
+</details>
+
+<details>
+<summary><strong>Optional: Any OpenAI-Compatible Vision API</strong></summary>
+
+```bash
 export MYSKY_MODEL_PROVIDER=openai_compat
 export MYSKY_MODEL_BASE_URL="https://api.your-provider.com/v1"
 export MYSKY_MODEL_NAME="your-vision-model"
@@ -144,35 +156,24 @@ export MYSKY_MODEL_API_KEY=""  # set your provider API key
 mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 ```
 
-> Remove `MYSKY_VIRTUAL=1` only when you intend to control your real desktop. On macOS, grant **Screen Recording**, **Accessibility**, and **Microphone** permissions.
-
----
+</details>
 
 ## Controls & Safety
 
 | Trigger / Setting | Default | Local Behavior |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc`) | Always on | Global emergency stop |
+| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc`) | Always on | Global emergency kill switch |
 | `Cmd+Shift+M` (`Ctrl+Shift+M`) | Always on | Mute or unmute microphone |
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |
-| `"stop"` / `「停一下」` | Always on | Spoken stop or mid-task redirect |
+| `"stop"` / `「停一下」` | Always on | Spoken stop or immediate mid-task redirect |
 | Protected Windows | Settings, Keychain, 1Password, Bitwarden | Auto-pauses by bundle ID and window title |
-| `MYSKY_TAKEOVER_PX` | `0` (off) | Optional mouse-movement pause threshold |
+| `MYSKY_TAKEOVER_PX` | `0` (off) | Optional pointer-movement pause threshold |
 
----
-
-## Development
+## Development & License
 
 ```bash
-make setup-hooks
-make check
+make setup-hooks && make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for engineering standards.
-
----
-
-## License
-
-Released under the [MIT License](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for extension points and engineering standards. Released under the [MIT License](LICENSE).

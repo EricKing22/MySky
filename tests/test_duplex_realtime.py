@@ -812,7 +812,7 @@ async def test_exp2_p1_2_gateway_realtime_suppresses_hallucinations() -> None:
                 assert close_calls == []
                 assert ws_connections == 1
 
-                # Positive controls: all 10 Astra foreign commands + H&M + ครับ + ええ + CN/KR steer cleanly.
+                # Positive controls: all 10 multilingual commands + H&M + ครับ + ええ + CN/KR steer cleanly.
                 for utt_id, expected_text, _delta, expected_action in positive_steer_cases:
                     await ws.send(
                         json.dumps(

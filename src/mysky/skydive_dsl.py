@@ -1483,7 +1483,7 @@ def build_skydive_user_prompt(
     has_progress: bool = False,
     suppress_unchanged_warning: bool = False,
 ) -> str:
-    """Build a compact zero-JSON user prompt for Skydive-17 single-brain execution."""
+    """Build a compact zero-JSON user prompt for Skydive-17 direct execution."""
     steering = steering_text.strip()
     is_passive_only = passive_frame and not steering
     lines = [

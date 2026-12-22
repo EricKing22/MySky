@@ -24,6 +24,7 @@ _LOCAL_IDENTITY_EMAIL_RE = re.compile(
     r"@(?:[a-z0-9-]+\.)*(?:local|localhost|localdomain|internal|lan)$",
     re.IGNORECASE,
 )
+_EXCLUDED_PAGES_REMOTE_REF_RE = re.compile(r"^refs/remotes/[^/]+/gh-pages$")
 
 FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -290,7 +291,14 @@ def scan_git_history(root: pathlib.Path) -> list[str]:
         for line in refs_proc.stdout.splitlines()
         if len(parts := line.split(maxsplit=1)) == 2
     }
-    rev_args = ["--all"]
+    # Exclude exact static-site deployment refs rather than globbing `refs/remotes/*/gh-pages`,
+    # because Git's `--exclude` wildcard matches `/` and would skip refs like `origin/feat/gh-pages`.
+    excluded_refs = sorted(
+        ref
+        for ref in ref_names
+        if ref == "refs/heads/gh-pages" or _EXCLUDED_PAGES_REMOTE_REF_RE.fullmatch(ref)
+    )
+    rev_args = [*(f"--exclude={ref}" for ref in excluded_refs), "--all"]
     if "HEAD" in ref_names:
         rev_args.append("HEAD")
 

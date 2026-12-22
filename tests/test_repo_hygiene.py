@@ -239,3 +239,99 @@ def test_git_history_scanner_catches_local_committer_identity_without_echoing_ho
     joined = "\n".join(hygiene.scan_git_history(repo))
     assert "[local_commit_identity]" in joined
     assert bad_host not in joined
+
+
+def test_git_history_scanner_excludes_gh_pages_branch(tmp_path: pathlib.Path) -> None:
+    hygiene = _load_hygiene_module()
+    repo = tmp_path / "pages_repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (repo / "README.md").write_text("# MySky\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-m", "clean main")
+
+    # An orphan gh-pages deployment branch carrying demo media must not break main history hygiene.
+    git("checkout", "--orphan", "gh-pages")
+    git("rm", "-rf", ".")
+    (repo / "demo.mp4").write_bytes(b"fake-mp4-bytes")
+    git("add", "demo.mp4")
+    git("commit", "-m", "publish static pages")
+    git("checkout", "main")
+
+    assert hygiene.scan_git_history(repo) == []
+
+
+def test_git_history_scanner_still_scans_remote_only_nested_gh_pages_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    hygiene = _load_hygiene_module()
+    upstream = tmp_path / "upstream_repo"
+    clone = tmp_path / "fresh_clone"
+    upstream.mkdir()
+
+    def git(cwd: pathlib.Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+
+    git(upstream, "init", "-b", "main")
+    git(upstream, "config", "user.name", "Test")
+    git(upstream, "config", "user.email", "test@example.invalid")
+    (upstream / "README.md").write_text("# MySky\n", encoding="utf-8")
+    git(upstream, "add", "README.md")
+    git(upstream, "commit", "-m", "clean main")
+
+    # 1. Legitimate orphan gh-pages deployment branch.
+    git(upstream, "checkout", "--orphan", "gh-pages")
+    git(upstream, "rm", "-rf", ".")
+    (upstream / "site-demo.mp4").write_bytes(b"fake-mp4-bytes")
+    git(upstream, "add", "site-demo.mp4")
+    git(upstream, "commit", "-m", "publish static pages")
+
+    # 2. Regular feature branch branched from main whose name ends in `/gh-pages`.
+    git(upstream, "checkout", "main")
+    git(upstream, "checkout", "-b", "feat/gh-pages")
+    fake_path = "/" + "home" + "/alice/secret"
+    (upstream / "leaked.mp4").write_bytes(b"fake-feature-mp4")
+    (upstream / "note.txt").write_text(f"path={fake_path}\n", encoding="utf-8")
+    git(upstream, "add", "leaked.mp4", "note.txt")
+    git(upstream, "commit", "-m", "add temporary artifacts on nested branch")
+    (upstream / "leaked.mp4").unlink()
+    (upstream / "note.txt").unlink()
+    git(upstream, "add", "-A")
+    git(upstream, "commit", "-m", "remove artifacts from tip")
+    git(upstream, "checkout", "main")
+
+    # Fresh clone checks out only `main`; `feat/gh-pages` exists solely as a remote-tracking ref.
+    subprocess.run(
+        ["git", "clone", "-q", str(upstream), str(clone)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    findings = "\n".join(hygiene.scan_git_history(clone))
+    assert "[forbidden_binary_or_media_ext]" in findings
+    assert "[machine_user_home_path]" in findings
+
+    # Removing the remote-tracking feature branch leaves only `origin/gh-pages`, which is excluded.
+    git(clone, "update-ref", "-d", "refs/remotes/origin/feat/gh-pages")
+    assert hygiene.scan_git_history(clone) == []
+
+    # Explicitly checking out `gh-pages` makes `HEAD` scan it instead of silently bypassing.
+    git(clone, "checkout", "-q", "-b", "gh-pages", "refs/remotes/origin/gh-pages")
+    checked_out_findings = "\n".join(hygiene.scan_git_history(clone))
+    assert "[forbidden_binary_or_media_ext]" in checked_out_findings

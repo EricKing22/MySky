@@ -1089,7 +1089,7 @@ def test_secure_text_field_editable_input_children_and_subrole_error_fail_closed
         value_text=secret_labeled_pw,
         frame=(300.0, 320.0, 400.0, 40.0),
     )
-    # P1-2 (Astra): AXSubrole IPC error on AXTextField MUST fail closed as secure_field (zero metadata read).
+    # AXSubrole IPC error on AXTextField MUST fail closed as secure_field (zero metadata read).
     subrole_failed_input = _FakeNode(
         role="AXTextField",
         subrole_error=True,
@@ -1098,7 +1098,7 @@ def test_secure_text_field_editable_input_children_and_subrole_error_fail_closed
         value_text="ShouldNotReadVal",
         frame=(300.0, 380.0, 400.0, 40.0),
     )
-    # P1-2 (Neon D1): Editable AXTextField & AXTextArea MUST NOT fetch/recurse/hoist child AXStaticText.
+    # Editable AXTextField & AXTextArea MUST NOT fetch/recurse/hoist child AXStaticText.
     unlabeled_otp_field = _FakeNode(
         role="AXTextField",
         title="",
@@ -1659,7 +1659,7 @@ def test_budgets_depth_nodes_timeout_chars_visible_children_and_full_line_trunca
     )
     assert p_stall.live_handles == {}
 
-    # 4. Character cap & full-line truncation even when the dropped line exceeds 120 chars (Astra P2 #2).
+    # 4. Character cap & full-line truncation even when the dropped line exceeds 120 chars.
     line1 = '[e1] button "Short" @(100,100) [80,80,120,120]'
     long_line2 = f'[e2] button "{"X" * 180}" @(200,200) [100,180,300,220]'
     truncated_lines = truncate_ax_tree(f"{line1}\n{long_line2}", max_chars=len(line1) + 150)

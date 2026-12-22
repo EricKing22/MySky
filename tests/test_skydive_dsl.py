@@ -806,7 +806,7 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
     )
     assert "emit `stop` immediately" not in delta_steered
 
-    # Single-brain JSON full user turn instructs {"action":"done"} when visibly complete.
+    # Direct JSON full user turn instructs {"action":"done"} when visibly complete.
     json_planner = RealtimeDuplexPlanner(
         DuplexSettings(profile="aura_silent", action_format="json")
     )
@@ -1138,7 +1138,7 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
     u_warn = build_skydive_user_prompt(
         goal="chrome打开小红书",
         step=2,
-        window_title="monoid",
+        window_title="WorkspaceApp",
         platform_os="darwin",
         history=(misfire,),
         has_progress=False,
@@ -1192,7 +1192,7 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
                 latency_ms=1.0,
             )
 
-    rt = VirtualDesktopRuntime(window_title="monoid")
+    rt = VirtualDesktopRuntime(window_title="WorkspaceApp")
     cfg = AppSettings(safety=SafetySettings(mode="autonomous", max_steps=12))
     app = create_gateway_app(cfg, planner=_MisfirePlanner())
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
@@ -1218,7 +1218,7 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
     # 5. Slow-launch recovery: if a mutating action initially shows unchanged screen on step 2,
     #    then screen updates on step 3, gateway clears screen_changed=False and controller marks progress.
     seen_slow: list[tuple[dict[str, Any], ...]] = []
-    rt_slow = VirtualDesktopRuntime(window_title="monoid")
+    rt_slow = VirtualDesktopRuntime(window_title="WorkspaceApp")
 
     class _SlowLaunchPlanner(VisionPlanner):
         def __init__(self) -> None:

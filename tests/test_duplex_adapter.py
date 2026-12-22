@@ -103,7 +103,7 @@ def test_duplex_settings_reject_invalid_profile_and_confirm_main_defaults(
     monkeypatch.delenv("MYSKY_DUPLEX_PROFILE", raising=False)
     monkeypatch.delenv("MYSKY_DUPLEX_ACTION_FORMAT", raising=False)
 
-    # Default main configuration uses single-brain duplex AURA + Skydive-17.
+    # Default main configuration uses full-duplex AURA + Skydive-17.
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
     assert default_cfg.duplex.profile == "aura_silent"
@@ -311,7 +311,7 @@ async def test_minicpm_tdm_silent_gate_and_single_action() -> None:
         assert silent_res.action.kind is ActionKind.NOOP
         assert silent_res.action.reason == "duplex_silent_gate"
 
-        # Actionable turn decodes direct single-brain Skydive-17 coordinates.
+        # Actionable turn decodes direct Skydive-17 coordinates.
         action_res = await planner.plan(
             TurnContext(session_id="s-tdm", revision=1, step=1, goal="Run task", frame=frame)
         )
@@ -343,7 +343,7 @@ async def test_offline_duplex_bench_profiles_and_formats() -> None:
 
 
 def test_gateway_healthz_reports_duplex_metadata() -> None:
-    # Default single-brain duplex gateway reports profile and format without mode/grounding fields.
+    # Default duplex gateway reports profile and format without mode/grounding fields.
     cfg_default = AppSettings(
         duplex=DuplexSettings(profile="aura_silent", model="duplex-omni"),
     )
@@ -2733,7 +2733,7 @@ def test_duplex_action_format_native_audio_and_video_fps_config_and_cli(
 
 
 @pytest.mark.asyncio
-async def test_skydive17_single_brain_default_prompt_float_coords_and_bare_click_retry() -> None:
+async def test_skydive17_direct_default_prompt_float_coords_and_bare_click_retry() -> None:
     seen_updates: list[dict[str, Any]] = []
     commit_count = 0
 
@@ -3437,8 +3437,8 @@ async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while
 
 
 @pytest.mark.asyncio
-async def test_neon_b3_and_p2_empty_video_frame_rejected_and_stop_phrase_short_circuits() -> None:
-    """Neon B3 & P2: never send empty video_frames=[''], and stop-phrase ASR skips Stage-1 retry."""
+async def test_empty_video_frame_rejected_and_stop_phrase_short_circuits() -> None:
+    """Never send empty video_frames=[''], and stop-phrase ASR skips Stage-1 retry."""
     from mysky.protocol import FrameRecord
 
     seen_client_msgs: list[dict[str, Any]] = []

@@ -1137,7 +1137,7 @@ def test_legacy_confirm_destructive_ignored_and_supervised_confirm_enforced(
 
 
 @pytest.mark.asyncio
-async def test_ui_single_brain_duplex_probe_no_mode_exposure_and_e2e_run(
+async def test_ui_direct_duplex_probe_no_mode_exposure_and_e2e_run(
     tmp_path: pathlib.Path,
 ) -> None:
     import websockets as ws_lib
@@ -1171,7 +1171,7 @@ async def test_ui_single_brain_duplex_probe_no_mode_exposure_and_e2e_run(
     assert rec.work_mode == "step"
     assert not hasattr(rec, "duplex_mode")
 
-    # 2. Live gateway probe + E2E single-brain AURA Skydive-17 run via UiControlHub.
+    # 2. Live gateway probe + E2E full-duplex AURA Skydive-17 run via UiControlHub.
     async def _aura_handler(ws: Any) -> None:
         user_text = ""
         async for raw in ws:
@@ -1227,7 +1227,7 @@ async def test_ui_single_brain_duplex_probe_no_mode_exposure_and_e2e_run(
                 state_dir=tmp_path / "e2e_ui",
             )
 
-            # Verify /api/gateway/probe returns clean single-brain metadata without mode fields.
+            # Verify /api/gateway/probe returns clean duplex metadata without mode fields.
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
             ) as probe_client:
@@ -1620,7 +1620,7 @@ async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallba
         assert st_after["video_stream_fps"] == 4.0
 
     # 2. Live /ws/hud-audio routes active tasks natively and seamlessly falls back to upstream
-    #    /ws/audio on the SAME socket once the task ends (Neon B4).
+    #    /ws/audio on the SAME socket once the task ends.
     wait_started = asyncio.Event()
     audio_chunks_seen: list[dict[str, Any]] = []
     audio_commits_seen: list[dict[str, Any]] = []
@@ -1891,7 +1891,7 @@ async def test_ui_stop_goal_broadcasts_info_notice_not_done(tmp_path: pathlib.Pa
 async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Astra P1-C + Neon B4: voice_auto_send=False sends auto_steer=False; missing upstream /ws/audio reports explicit error."""
+    """voice_auto_send=False sends auto_steer=False; missing upstream /ws/audio reports explicit error."""
     import websockets as ws_lib
 
     from mysky.config import GatewaySettings, SafetySettings
@@ -5084,6 +5084,23 @@ def test_rev5_atomic_action_trace_wire_and_privacy_redaction() -> None:
     )
     assert ask_safe["atomic_action"] == "confirm 5000 500,500"
     assert "ASKR_PRIVATE" not in json.dumps(ask_safe, ensure_ascii=False)
+
+    # Unicode line separator (\u2028) inside a text payload must stay part of the text line,
+    # never splitting out a spurious second command in default non-verbose trace mode.
+    uni_safe = _sanitize_trace_event(
+        {
+            "kind": "step.proposal",
+            "run_id": 1,
+            "step": 4,
+            "action": DesktopAction(
+                kind=ActionKind.TYPE_TEXT, text="Queue\u2028wait 314159"
+            ).to_dict(),
+            "atomic_action": "text Queue\u2028wait 314159",
+        },
+        verbose=False,
+    )
+    assert uni_safe["atomic_action"] == "text <17 chars>"
+    assert "314159" not in json.dumps(uni_safe, ensure_ascii=False)
 
     verb_ev = _sanitize_trace_event(raw_ev, verbose=True)
     assert "text SecretPass1234" in verb_ev["atomic_action"]

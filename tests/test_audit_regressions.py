@@ -6189,7 +6189,7 @@ async def test_controller_wait_passive_frame_streaming_silent_preempt_and_protec
 async def test_controller_mid_dispatch_recheck_and_is_cancelled_preempt_zero_click(
     mode: str,
 ) -> None:
-    """Astra P1-C: barge_in/steer after mousemove and before click/type aborts cleanly as PREEMPTED."""
+    """barge_in/steer after mousemove and before click/type aborts cleanly as PREEMPTED."""
     from mysky.runtime.base import DispatchAborted
 
     barge_acked = asyncio.Event()
@@ -6352,7 +6352,7 @@ async def test_controller_mid_dispatch_recheck_and_is_cancelled_preempt_zero_cli
 async def test_controller_duplex_wait_timeout_drops_late_older_proposal_after_next_frame_ack() -> (
     None
 ):
-    """Neon B2: late passive action.proposal(seq=2) arriving after frame.ack(seq=3) is discarded."""
+    """Late passive action.proposal(seq=2) arriving after frame.ack(seq=3) is discarded."""
     wait_issued = asyncio.Event()
     passive_pushed = asyncio.Event()
     late_sent = [False]
@@ -7321,7 +7321,7 @@ async def test_step2_general_focus_transition_settle_and_annotate_loop_breaker()
 
 @pytest.mark.asyncio
 async def test_native_audio_late_barge_in_ack_drain_and_draft_error_pause() -> None:
-    """Neon B5 + Astra P1-C: drain late goal.barge_in.ack after native_steered; keep pause on draft/error."""
+    """Drain late goal.barge_in.ack after native_steered; keep pause on draft/error."""
     cfg = AppSettings(
         gateway=GatewaySettings(max_fps=15.0),
         safety=SafetySettings(mode="autonomous", max_steps=6),
@@ -7555,7 +7555,7 @@ async def test_native_audio_late_barge_in_ack_drain_and_draft_error_pause() -> N
     assert any(t.get("text") == "草稿文本" for t in transcripts2)
     assert any(t.get("error") == "audio_chunk_rejected" for t in transcripts2)
 
-    # 3. Astra Rev 2 P1-1: draft final holds barge-in pause past _BARGE_IN_AUTO_RESUME_S with
+    # 3. Draft final holds barge-in pause past _BARGE_IN_AUTO_RESUME_S with
     #    ZERO goal.resume and ZERO clicks until explicit steer_goal or cancel.
     wait3 = asyncio.Event()
     resumes_seen: list[dict[str, Any]] = []
@@ -8145,8 +8145,8 @@ async def test_r2_p1_1_concurrent_ws_reader_during_blocked_capture_and_stop(
 
 
 @pytest.mark.asyncio
-async def test_r2_p1_1_astra_first_frame_barge_in_default_grace_and_protected_guard() -> None:
-    """Astra P1: default 1.5s grace succeeds on steer/stop/draft during 350ms capture; protected stays blocked."""
+async def test_first_frame_barge_in_default_grace_and_protected_guard() -> None:
+    """Default 1.5s grace succeeds on steer/stop/draft during 350ms capture; protected stays blocked."""
     import mysky.gateway.server as gateway_server
     from mysky.config import DuplexSettings
     from mysky.protocol import FrameRecord
@@ -8156,7 +8156,7 @@ async def test_r2_p1_1_astra_first_frame_barge_in_default_grace_and_protected_gu
     loop = asyncio.get_running_loop()
 
     class _FirstFrameAudioPlanner(VisionPlanner):
-        model_name = "astra-first-frame-mock"
+        model_name = "first-frame-mock"
 
         def __init__(self, *, scenario: str) -> None:
             self.scenario = scenario
@@ -8370,8 +8370,8 @@ async def test_r2_p1_1_astra_first_frame_barge_in_default_grace_and_protected_gu
 
 
 @pytest.mark.asyncio
-async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
-    """Neon P1-1: reset barge-in ephemeral flags on suppressed resume, text steer, and resume()."""
+async def test_ephemeral_barge_in_state_reset_across_bypass_paths() -> None:
+    """Reset barge-in ephemeral flags on suppressed resume, text steer, and resume()."""
     cfg = AppSettings(
         gateway=GatewaySettings(max_fps=15.0),
         safety=SafetySettings(mode="autonomous", max_steps=8),
@@ -8404,7 +8404,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
             json.dumps(
                 {
                     "type": "welcome",
-                    "session_id": "neon-supp-sess",
+                    "session_id": "bargein-supp-sess",
                     "duplex_streaming": True,
                     "live_steering": True,
                     "native_audio_stream": True,
@@ -8422,7 +8422,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                     json.dumps(
                         {
                             "type": "goal.ack",
-                            "session_id": "neon-supp-sess",
+                            "session_id": "bargein-supp-sess",
                             "revision": msg["revision"],
                         }
                     )
@@ -8433,7 +8433,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                     json.dumps(
                         {
                             "type": "goal.barge_in.ack",
-                            "session_id": "neon-supp-sess",
+                            "session_id": "bargein-supp-sess",
                             "revision": msg["revision"],
                         }
                     )
@@ -8485,7 +8485,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                     json.dumps(
                         {
                             "type": "action.proposal",
-                            "session_id": "neon-supp-sess",
+                            "session_id": "bargein-supp-sess",
                             "revision": msg["revision"],
                             "frame_seq": seq,
                             "action_id": f"sp-{commits}",
@@ -8532,7 +8532,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                 json.dumps(
                     {
                         "type": "welcome",
-                        "session_id": f"neon-{first_kind}-{recovery}",
+                        "session_id": f"bargein-{first_kind}-{recovery}",
                         "duplex_streaming": True,
                         "live_steering": True,
                         "native_audio_stream": True,
@@ -8549,7 +8549,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                         json.dumps(
                             {
                                 "type": "goal.ack",
-                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "session_id": f"bargein-{first_kind}-{recovery}",
                                 "revision": msg["revision"],
                             }
                         )
@@ -8560,7 +8560,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                         json.dumps(
                             {
                                 "type": "goal.barge_in.ack",
-                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "session_id": f"bargein-{first_kind}-{recovery}",
                                 "revision": msg["revision"],
                             }
                         )
@@ -8570,7 +8570,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                         json.dumps(
                             {
                                 "type": "goal.steered",
-                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "session_id": f"bargein-{first_kind}-{recovery}",
                                 "revision": msg["revision"],
                             }
                         )
@@ -8582,7 +8582,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                         json.dumps(
                             {
                                 "type": "goal.resumed",
-                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "session_id": f"bargein-{first_kind}-{recovery}",
                                 "revision": msg["revision"],
                             }
                         )
@@ -8626,7 +8626,7 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
                         json.dumps(
                             {
                                 "type": "action.proposal",
-                                "session_id": f"neon-{first_kind}-{recovery}",
+                                "session_id": f"bargein-{first_kind}-{recovery}",
                                 "revision": msg["revision"],
                                 "frame_seq": seq,
                                 "action_id": "bp-1",
@@ -8685,14 +8685,14 @@ async def test_r2_p1_1_neon_ephemeral_state_reset_across_bypass_paths() -> None:
 
 
 @pytest.mark.asyncio
-async def test_r2_p1_2_unmocked_oversized_audio_chunk_error_drain_on_resume_and_steer() -> None:
-    """Neon P1-2: 1.2 MB oversized PCM16 triggers audio_chunk_rejected; resume & steer stay clean."""
+async def test_unmocked_oversized_audio_chunk_error_drain_on_resume_and_steer() -> None:
+    """1.2 MB oversized PCM16 triggers audio_chunk_rejected; resume & steer stay clean."""
     from mysky.config import DuplexSettings
 
     before_tasks = set(asyncio.all_tasks())
 
     class _RecoveryPlanner(VisionPlanner):
-        model_name = "neon-p1-2-mock"
+        model_name = "oversized-audio-mock"
 
         def __init__(self) -> None:
             self.wait_started = asyncio.Event()
@@ -9174,10 +9174,8 @@ async def test_r3_p2_1_controller_e2e_ab_oscillating_scroll_triggers_loop_guard_
 
 
 @pytest.mark.asyncio
-async def test_astra_p1_2_x11_same_coord_pointer_and_drag_skip_mousemove_keep_recheck_and_mouseup() -> (
-    None
-):
-    """Astra P1-2: X11 pointer/drag skip redundant mousemove --sync, keep recheck & drag mouseup."""
+async def test_x11_same_coord_pointer_and_drag_skip_mousemove_keep_recheck_and_mouseup() -> None:
+    """X11 pointer/drag skip redundant mousemove --sync, keep recheck & drag mouseup."""
     from types import SimpleNamespace
 
     from mysky.runtime import desktop as desktop_mod

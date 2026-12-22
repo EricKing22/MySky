@@ -1,102 +1,109 @@
 <div align="center">
 
-<h1>MySky</h1>
+<a href="https://ericking22.github.io/MySky/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-light.svg" alt="MySky：基于 9B 视觉底座改造的本地全双工桌面模型，不套云端 API，不从头硬训。" width="100%">
+  </picture>
+</a>
 
-<h3>把开源 9B 视觉基模改造成本地真全双工<br>不套云端 API，也不从头硬训。</h3>
+<br>
 
 <p>
-  <a href="https://ericking22.github.io/MySky/">
-    <img src="https://img.shields.io/badge/Project_Page-MySky-059669?style=for-the-badge" alt="Project Page">
-  </a>
-  <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f">
-    <img src="https://img.shields.io/badge/Hugging_Face-MySky_Collection-FFD21E?style=for-the-badge&logo=huggingface&logoColor=111827" alt="Hugging Face MySky Collection">
-  </a>
-  <a href="#模型改造">
-    <img src="https://img.shields.io/badge/arXiv-Coming_Soon-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv Coming Soon">
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-111827?style=for-the-badge" alt="MIT License">
-  </a>
+  <a href="https://ericking22.github.io/MySky/"><img src="https://img.shields.io/badge/Project%20Page-MySky-059669?style=flat-square" alt="项目主页"></a>
+  <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f"><img src="https://img.shields.io/badge/Hugging%20Face-MySky%20Collection-FFD21E?style=flat-square&logo=huggingface&logoColor=111827" alt="Hugging Face MySky 合集"></a>
+  <a href="https://huggingface.co/syding9/MySky-9B-v1"><img src="https://img.shields.io/badge/Model-MySky--9B--v1-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v1"></a>
+  <a href="#开源模型"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="技术报告即将发布"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT 协议"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS 与 Linux">
 </p>
 
 <p>
-  <a href="README.md">English</a> | <strong>简体中文</strong>
+  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
+</p>
+
+<p>
+  <sub>
+    <a href="#开源模型">开源模型</a> &nbsp;·&nbsp;
+    <a href="#为什么是-mysky">为什么是 MySky</a> &nbsp;·&nbsp;
+    <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
+    <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+    <a href="#快捷键与安全">快捷键与安全</a>
+  </sub>
 </p>
 
 </div>
 
----
+<br>
 
-**MySky** 基于开源 9B 视觉基模做专项后训练，通过一条本地持久化 WebSocket 实现原生全双工桌面操控。
+**MySky** 将开源 9B 视觉底座改造为可本地部署的全双工桌面操控模型，通过单条持久化 WebSocket 实时看屏、听音并动手操作。执行中途随时开口打断改向，屏幕画面与个人文件全程不出本机。
 
-- **本地 9B 全双工视觉模型**：支持 `vLLM-Omni` 本地部署，桌面画面始终不出本机（`0 B` 公网上传）。
-- **单步约 ~350 ms**：Apple Silicon 真机 8 轮实测（连续 9 步稳定），以单行原子指令替代冗长 JSON。
-- **28K+ 质检交互轨迹**：6 道自动质检（含 1,600+ 条 6-46 步长程任务），完整保留强视觉底座并学会原生 `<|silent|>` / `<|respond|>` 门控。
-- **始终在本地的安全护栏**：密码与系统设置自动停手，高危操作弹 `Y / N` 确认，`Cmd+Shift+Esc` 毫秒级急停。
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="25%"><strong>9B 本地部署</strong><br><sub>vLLM-Omni 私有推理</sub></td>
+    <td align="center" width="25%"><strong>约 350 ms / 步</strong><br><sub>Apple Silicon 连续 9 步实测</sub></td>
+    <td align="center" width="25%"><strong>2.8 万+ 轨迹微调</strong><br><sub>含 1,600+ 条长程任务</sub></td>
+    <td align="center" width="25%"><strong>0 B 上传公网</strong><br><sub>本地 SafetyGuard 护栏</sub></td>
+  </tr>
+</table>
+</div>
 
----
+## 最新动态
 
-## 模型改造
+- **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
+- **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 SenseVoice 语音识别与本地 `SafetyGuard` 安全层。
+- **`[即将发布]`** **`MySky-9B-v2`**（更强长程多步能力）与技术报告正在推进，敬请期待。
 
-我们在调研的前 25 个开源桌面仓中发现 22 个（88%）都在套无状态云端 API 轮询；而抛开成熟底座从头硬训，又极易把复杂界面理解能力训丢。
+## 开源模型
 
-MySky 走的是第三条路：
+| 模型 | 状态 | 定位与特点 | 权重地址 |
+| :--- | :---: | :--- | :---: |
+| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | 已上线 | 本地可部署 9B 全双工模型（`skydive_17` 原子动作），稳定覆盖日常桌面任务 | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
+| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | Coming&nbsp;Soon | 强化长程多步自主执行与复杂桌面稳定性 | [MySky&nbsp;合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) |
 
-1. **保留 9B 视觉底座**：不改视觉主干结构，保留文字识别与复杂界面定位能力，9B 体量直接本地运行。
-2. **后训练原生全双工**：依托持久化 WebSocket 与前缀 KV cache，让模型自主决定 `<|silent|>` 观望或 `<|respond|>` 动手，并即时响应打断。
-3. **对齐单行原子动作**：跳过动辄 80+ token 的嵌套 JSON 工具调用，直接输出紧凑的 `skydive_17` 行式指令（`src/mysky/skydive_dsl.py`）：
+## 为什么是 MySky
 
-```text
-move 482,310
-click
-text 周杰伦
-scroll -3
-hotkey cmd+l
-stop
-```
+目前绝大多数开源桌面助手都在套无状态云端 API，靠轮询与外部音量阈值硬凑打断（我们调研的 Top 25 桌面仓中占 22 个）；而从头硬训又极易丢掉原本看懂界面的视觉能力。MySky 选择在 9B 强视觉底座上直接后训练原生全双工与单行原子动作。
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/method-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/method-light.svg">
+    <img src="docs/assets/method-light.svg" alt="MySky 三阶段 9B 基模改造流程与冗长 JSON 对比单行原子动作" width="100%">
+  </picture>
+</p>
 
-## 核心对比
-
-| 维度 | 云端 API 套壳 | 从头训模型 | MySky（9B 改造） |
+| 对比维度 | 云端 API 套壳 | 从头训练全双工 | MySky（9B 基模改造） |
 | :--- | :--- | :--- | :--- |
-| **流式传输** | 无状态 HTTP 轮询 | 定制体量重，难本地跑 | **本地 9B + 持久化 WebSocket** |
-| **视觉底座** | 回合锁死，无法真打断 | 复杂界面理解易退化 | **完整保留 9B 底座 + 后训练门控** |
-| **动作输出** | 冗长 JSON，解码慢 | 桌面控制粒度粗 | **单行原子指令（单步 ~350 ms）** |
-| **实时打断** | 外挂 VAD 与轮询硬凑 | 执行中途恢复弱 | **本机语音 + 毫秒级 `response.cancel`** |
-| **隐私安全** | 截图上传公网，靠提示词约束 | 缺少系统级护栏 | **0 B 公网上传 + 本地 `SafetyGuard`** |
-
----
+| **传输协议** | 无状态 HTTP 轮询 | 重型自研推理栈 | **本地 9B + 持久化 WebSocket** |
+| **视觉能力** | 回合制云端模型 | 界面理解容易退化 | **完整保留 9B 底座 + 后训练门控** |
+| **动作格式** | 冗长 JSON（约 81 tok/步） | 粗糙桌面控制 | **单行原子动作（约 350 ms/步）** |
+| **中途打断** | 外部 VAD 与轮询拼接 | 中途恢复较弱 | **本机语音 + 秒级 `response.cancel`** |
+| **隐私与安全** | 截屏上传公网、提示词约束 | 缺乏系统级护栏 | **0 B 公网上传 + 本地 `SafetyGuard`** |
 
 ## 系统架构
 
-看屏、听音、推理与安全拦截全部运行在本机，由一条持久化 WebSocket（`mysky.v1`）实时打通：
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img src="docs/assets/architecture-light.svg" alt="MySky 单条持久化 WebSocket 本地闭环系统架构图" width="100%">
+  </picture>
+</p>
 
-```text
-  01 看屏听音（本机）          02 9B 模型（长连接）              03 安全执行（本机）
-+------------------+  画面    +------------------------+ 动作   +--------------------+
-| 实时看屏          | -------> | 原生全双工决策          | -----> | 本地安全护栏        |
-| 本机听音          | -------> | 单行原子动作直出        | <----- | 桌面键鼠执行        |
-+------------------+ 语音/急刹 +------------------------+ 拦截/  +--------------------+
-         ^                                               同步             |
-         |                                                                |
-         +--------------- 每步新画面沿同一条本地长连接实时回传 --------------+
-```
+- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 SenseVoice INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
+- **02 · 本地 9B 模型**：单条持久化 WebSocket（`src/mysky/duplex/realtime_adapter.py`）直连本地 `vLLM-Omni`，保持热 KV 缓存、原生 `<|silent|>` / `<|respond|>` 门控与在途 `response.cancel` 抢占。
+- **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认。
 
-- **看屏与听音**：纯视觉增量抓屏 + 默认本机离线 SenseVoice INT8（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
-- **本地 9B 模型**：持久化 WebSocket 直连本地 `vLLM-Omni`（`src/mysky/duplex/realtime_adapter.py`），复用前缀缓存并支持毫秒级 `response.cancel`。
-- **本地安全执行**：确定性 `SafetyGuard`（`src/mysky/safety.py`）在 macOS Quartz、Linux X11 或虚拟沙盒执行前硬拦截。
+深入阅读：[架构说明](docs/ARCHITECTURE.md) · [全双工协议详解](docs/FULL_DUPLEX.md)
 
-完整模块与协议说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/FULL_DUPLEX.md](docs/FULL_DUPLEX.md)。
+## 快速开始
 
----
+环境要求：**Python 3.10+** 与 **Node.js 20+**（优先支持 macOS Apple Silicon，同时支持 Linux X11 与虚拟沙盒）。
 
-## 快速上手
-
-需 Python 3.10+ 与 Node.js 20+（主支持 macOS；兼容 Linux X11 与无头虚拟沙盒）。
-
-### 1. 安装
+### 1. 安装依赖
 
 ```bash
 git clone https://github.com/EricKing22/MySky.git
@@ -105,48 +112,51 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### 2. 零依赖虚拟沙盒试跑（不碰真机鼠标）
+### 2. 对接本地 `MySky-9B-v1` 全双工服务
+
+所有地址与凭据均通过 `MYSKY_*` 环境变量注入，零硬编码：
 
 ```bash
-mysky demo
-mysky duplex-bench --profile aura_silent --action-format skydive_17
-mysky doctor
-```
-
-安全启动本地网关与桌面端虚拟沙盒：
-
-```bash
-# 终端 1
-mysky gateway --host 127.0.0.1 --port 8000 --provider mock
-
-# 终端 2
-cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
-```
-
-### 3. 对接本地 9B 全双工服务（或 OpenAI 兼容视觉接口）
-
-所有地址与密钥均通过 `MYSKY_*` 环境变量配置，零硬编码。
-
-```bash
-# 本地 9B vLLM-Omni（默认 provider=duplex）
+# 终端 1：启动本地网关（默认 provider=duplex）
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v1"
 mysky gateway --host 127.0.0.1 --port 8000
+
+# 终端 2：启动桌面客户端（先保留 MYSKY_VIRTUAL=1 在安全虚拟沙盒中试跑）
+cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
+> 确认需要操控真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 macOS 上请授予「屏幕录制」「辅助功能」「麦克风」权限并运行 `mysky doctor` 校验。
+
+<details>
+<summary><strong>零外部依赖虚拟沙盒（无需模型即可试跑）</strong></summary>
+
 ```bash
-# 可选：对接任意 OpenAI 兼容视觉接口
+# 离线演示、全双工协议自检与权限诊断
+mysky demo
+mysky duplex-bench --profile aura_silent --action-format skydive_17
+mysky doctor
+
+# 启动 Mock 网关与虚拟沙盒桌面端
+mysky gateway --host 127.0.0.1 --port 8000 --provider mock
+cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
+```
+
+</details>
+
+<details>
+<summary><strong>可选：对接任意 OpenAI 兼容视觉接口</strong></summary>
+
+```bash
 export MYSKY_MODEL_PROVIDER=openai_compat
 export MYSKY_MODEL_BASE_URL="https://api.your-provider.com/v1"
 export MYSKY_MODEL_NAME="your-vision-model"
-export MYSKY_MODEL_API_KEY=""  # 填写服务商 API Key
+export MYSKY_MODEL_API_KEY=""  # 填入你的视觉接口密钥
 mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 ```
 
-> 确认需要操作真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 macOS 上需授予「屏幕录制」「辅助功能」「麦克风」权限。
-
----
+</details>
 
 ## 快捷键与安全
 
@@ -160,19 +170,10 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | 受保护窗口 | 系统设置、钥匙串、1Password、Bitwarden | 按 Bundle ID 与窗口标题自动停手 |
 | `MYSKY_TAKEOVER_PX` | `0`（默认关闭） | 可选鼠标移动接管阈值，默认关防误触 |
 
----
-
-## 开发与校验
+## 开发与开源协议
 
 ```bash
-make setup-hooks
-make check
+make setup-hooks && make check
 ```
 
-工程与提交流程规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
----
-
-## 开源协议
-
-基于 [MIT License](LICENSE) 开源。
+扩展开发与工程规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。本项目基于 [MIT License](LICENSE) 开源。

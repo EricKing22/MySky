@@ -237,7 +237,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
       - `minicpm_tdm`: Standard Realtime `conversation.item.create` + audio/video slices reusing
         the established session without repeating `session.update`.
 
-    Supports direct single-brain action planning (`skydive_17` default or `json` format),
+    Supports direct end-to-end action planning (`skydive_17` default or `json` format),
     native passive `<|silent|>` gating, live user steering, and in-flight `response.cancel`
     interruption.
     """
