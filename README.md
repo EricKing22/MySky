@@ -4,7 +4,7 @@
 
 ## Design Principles
 
-- **Decoupled Client–Gateway Architecture**: Lightweight desktop client handles screen observation, safety enforcement, and physical input dispatch; a stateless or session-aware Python gateway connects to any OpenAI-compatible vision-action model backend.
+- **Decoupled Client–Gateway Architecture**: Lightweight desktop client handles pure-vision screen observation, safety enforcement, and physical input dispatch; a session-aware Python gateway defaults to the single-brain full-duplex Realtime Omni backend (`provider=duplex`, `profile=aura_silent`, `action_format=skydive_17`) while also supporting explicit `openai_compat` HTTP VLM and offline `mock` providers (`MYSKY_MODEL_PROVIDER=duplex|openai_compat|mock`).
 - **Client-Side Safety & Human Takeover**: Protected window masking/blocking, read-only Guide mode, destructive-action confirmation, repeated-click loop protection, and physical pointer takeover always run locally on the client.
 - **5-Layer Streaming Audio Gate**: 80 Hz high-pass filtering, optional programmatic `DenoiserHook` injection, sample-rate-aware VAD threshold gating, adaptive near-field RMS/SNR gating (tighter while active to reject background noise and keyboard taps), and fixed-frame onset pre-roll + instant stop-word barge-in detection.
 - **Zero Hardcoded Infrastructure**: Every endpoint, port, model identifier, and optional weight path is configured via `MYSKY_*` environment variables or CLI flags.
@@ -25,7 +25,11 @@ mysky demo
 make setup-hooks
 make check
 
-# Start the gateway (default port 8000; configure backend via .env or CLI flags)
+# Run the offline full-duplex Realtime Omni benchmark (Skydive-17 default & JSON)
+mysky duplex-bench --profile aura_silent --action-format skydive_17
+mysky duplex-bench --profile aura_silent --action-format json
+
+# Start the gateway (defaults to MYSKY_MODEL_PROVIDER=duplex; override with --provider mock|openai_compat)
 cp .env.example .env
 mysky gateway --host 127.0.0.1 --port 8000 --provider mock
 
@@ -40,9 +44,10 @@ mysky ui --host 127.0.0.1 --port 8765 --virtual
 mysky doctor
 ```
 
-## Branches
+## Providers & Runtime Modes
 
-- `main`: Stable, verified generic core (desktop runtime, safety guard, 5-layer audio gate, WebSocket gateway, OpenAI-compatible VLM planner, virtual desktop E2E tests).
-- `exp/full-duplex-omni`: Experimental per-turn Realtime Omni WebSocket adapter (`aura_silent` & `minicpm_tdm` profiles, strict `response.status` enforcement, cognitive silent gating, continuous utterance ASR caching, and `single` / `dual` grounding modes).
+- **`duplex` (default on `main`)**: Pure-vision single-brain full-duplex Realtime Omni WebSocket adapter (`profile=aura_silent`, `action_format=skydive_17` by default, with `minicpm_tdm` and `json` also supported), featuring persistent per-session KV caching, native audio/video streaming, live voice barge-in & steering, cognitive silent gating, and strict `response.status` enforcement.
+- **`openai_compat` (`MYSKY_MODEL_PROVIDER=openai_compat`)**: Generic OpenAI-compatible `/chat/completions` HTTP vision-action planner emitting `mysky.v1` JSON actions.
+- **`mock` (`MYSKY_MODEL_PROVIDER=mock`)**: Deterministic scripted planner for offline demos and automated tests.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the core module map, [docs/FULL_DUPLEX.md](docs/FULL_DUPLEX.md) for the full-duplex experimental adapter scope, and [CONTRIBUTING.md](CONTRIBUTING.md) for extension points, linting, and pre-commit hook setup.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, [docs/FULL_DUPLEX.md](docs/FULL_DUPLEX.md) for the full-duplex Realtime Omni protocol and configuration reference, and [CONTRIBUTING.md](CONTRIBUTING.md) for extension points, linting, and pre-commit hook setup.

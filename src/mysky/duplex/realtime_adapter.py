@@ -12,12 +12,12 @@ import struct
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any
 
 import websockets
 
 from ..audio import is_stop_phrase, should_suppress_transcript
-from ..config import DuplexMode, DuplexSettings
+from ..config import DuplexSettings
 from ..protocol import (
     ActionKind,
     DesktopAction,
@@ -123,17 +123,6 @@ _SKYDIVE_STEER_SILENT_RETRY_NOTE = (
     "steering instruction now using valid Skydive-17 command line(s) only, with no JSON."
 )
 
-DUPLEX_DUAL_PROMPT = (
-    "You are MySky's full-duplex visual/audio watcher. "
-    "Only output <|silent|> during passive monitoring (step 0 / no active goal) or when "
-    "recent receipts confirm every part of the user's goal is already complete. "
-    "Whenever an explicit user goal still requires action, do NOT output <|silent|>: "
-    "output a concise one-line actionable desktop instruction describing the next step "
-    "(verify Foreground window before shortcuts — visible != focused; use open_app with a "
-    "canonical app name or https://... URL, or click the visible target window, to launch or "
-    "bring an unfocused app to the foreground first)."
-)
-
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
 
 
@@ -151,7 +140,6 @@ class _TurnReceiveState:
 class _PersistentDuplexSession:
     ws: Any
     revision: int
-    mode: DuplexMode
     turns_used: int = 0
     last_goal: str = ""
     closed: bool = False
@@ -224,34 +212,20 @@ class RealtimeDuplexPlanner(VisionPlanner):
       - `minicpm_tdm`: Standard Realtime `conversation.item.create` + audio/video slices reusing
         the established session without repeating `session.update`.
 
-    Supports dynamic per-turn switching between `single` (direct JSON actions) and `dual`
-    (delegating `0..1000` coordinate grounding to `grounding_planner`), native passive
-    `<|silent|>` gating, live user steering, and in-flight `response.cancel` interruption.
+    Supports direct single-brain action planning (`skydive_17` default or `json` format),
+    native passive `<|silent|>` gating, live user steering, and in-flight `response.cancel`
+    interruption.
     """
 
-    def __init__(
-        self,
-        settings: DuplexSettings,
-        *,
-        grounding_planner: VisionPlanner | None = None,
-    ) -> None:
+    def __init__(self, settings: DuplexSettings) -> None:
         self.settings = settings
         self.model_name = settings.model
-        self.grounding_planner = grounding_planner
         self.utterance_cache = UtteranceCache()
         self._sessions: dict[str, _PersistentDuplexSession] = {}
         self._pending_video_rings: OrderedDict[str, tuple[deque[tuple[str, str]], str]] = (
             OrderedDict()
         )
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
-
-    def supported_duplex_modes(self) -> tuple[str, ...]:
-        if self.grounding_planner is not None:
-            return ("single", "dual")
-        return ("single",)
-
-    def default_duplex_mode(self) -> str:
-        return self.settings.mode
 
     def supports_persistent_stream(self) -> bool:
         return bool(self.settings.persistent_session)
@@ -263,8 +237,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
             and bool(self.settings.native_audio_input)
         )
 
-    def _uses_skydive_17(self, mode: DuplexMode) -> bool:
-        return mode == "single" and self.settings.action_format == "skydive_17"
+    def _uses_skydive_17(self) -> bool:
+        return self.settings.action_format == "skydive_17"
 
     async def push_video_frame(self, session_id: str, frame: FrameRecord) -> bool:
         sid = (session_id or "").strip()
@@ -388,40 +362,23 @@ class RealtimeDuplexPlanner(VisionPlanner):
         pending = list(self._bg_close_tasks)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if self.grounding_planner is not None:
-            await self.grounding_planner.close()
-
-    def _resolve_turn_mode(self, ctx: TurnContext) -> DuplexMode:
-        raw = (ctx.duplex_mode or "").strip().lower()
-        effective = raw or self.settings.mode
-        if effective not in {"single", "dual"}:
-            raise PlannerError(
-                f"Unsupported duplex_mode {ctx.duplex_mode!r}; expected 'single' or 'dual'"
-            )
-        if effective == "dual" and self.grounding_planner is None:
-            raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
-        return cast(DuplexMode, effective)
 
     def _is_persistent_eligible(self, ctx: TurnContext) -> bool:
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
 
-    def _system_prompt_for_mode(self, mode: DuplexMode) -> str:
-        if mode == "dual":
-            return DUPLEX_DUAL_PROMPT
-        if self._uses_skydive_17(mode):
+    def _system_prompt(self) -> str:
+        if self._uses_skydive_17():
             return SKYDIVE_17_SYSTEM_PROMPT
         return SYSTEM_PROMPT
 
     def _build_session_update(
         self,
         *,
-        mode: DuplexMode | None = None,
         user_text: str = "",
         force_respond: bool | None = None,
         incremental: bool = False,
     ) -> dict[str, Any]:
-        effective_mode = mode or self.settings.mode
         effective_force_respond = (
             self.settings.force_respond if force_respond is None else bool(force_respond)
         )
@@ -438,7 +395,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                         },
                     },
                 }
-            instructions = self._system_prompt_for_mode(effective_mode)
+            instructions = self._system_prompt()
             session: dict[str, Any] = {
                 "modalities": list(_SILENT_MODALITIES),
                 "instructions": instructions,
@@ -453,7 +410,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             }
             return {"type": "session.update", "session": session}
 
-        instructions = self._system_prompt_for_mode(effective_mode)
+        instructions = self._system_prompt()
         session = {
             "model": self.settings.model,
             "modalities": list(_SILENT_MODALITIES),
@@ -470,11 +427,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
             return cached, False
         return ctx.goal, bool(ctx.audio_pcm16)
 
-    def _format_user_turn(
-        self, ctx: TurnContext, effective_goal: str, *, mode: DuplexMode | None = None
-    ) -> str:
-        effective_mode = mode or self.settings.mode
-        if self._uses_skydive_17(effective_mode):
+    def _format_user_turn(self, ctx: TurnContext, effective_goal: str) -> str:
+        if self._uses_skydive_17():
             return build_skydive_user_prompt(
                 goal=effective_goal,
                 step=ctx.step,
@@ -531,18 +485,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     "shortcuts (visible != focused); use open_app (canonical macOS app name or "
                     "https://... URL) or click the visible target window to launch/focus it first."
                 )
-            elif effective_mode == "single":
+            else:
                 lines.append(
                     "Verify Recent receipts against the full Goal: if the goal is already visibly "
                     'complete on screen, emit {"action":"done"} immediately instead of repeating '
                     "wait; otherwise execute the next step now."
-                )
-            else:
-                lines.append(
-                    "Verify Recent receipts against the full Goal: if any requested step (such "
-                    "as typing text, pressing Enter, scrolling, or clicking a result) is still "
-                    "pending, output the next concise action instruction; if the goal is already "
-                    "visibly complete on screen, output <|silent|>."
                 )
         return "\n".join(lines)
 
@@ -553,13 +500,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
         *,
         last_goal: str = "",
         has_speech: bool,
-        mode: DuplexMode | None = None,
     ) -> str:
         # `last_goal` is retained in signature for caller compatibility; always anchor `Goal:`.
         steering = ctx.steering_text.strip()
         if ctx.passive_frame and not steering and not has_speech:
             return ""
-        effective_mode = mode or self.settings.mode
         lines: list[str] = []
         cleaned_goal = effective_goal.strip()
         if cleaned_goal:
@@ -578,7 +523,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if ctx.history:
-            if self._uses_skydive_17(effective_mode):
+            if self._uses_skydive_17():
                 lines.append(
                     "Recent command: "
                     f"{format_history_entry_skydive(ctx.history[-1], platform_os=ctx.platform_os)}"
@@ -589,7 +534,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             ctx.history
         )
         if not steering and unchanged_last:
-            if self._uses_skydive_17(effective_mode):
+            if self._uses_skydive_17():
                 lines.append(UNCHANGED_ACTION_WARNING)
             else:
                 lines.append(
@@ -598,12 +543,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     "window or use open_app) instead of repeating wait."
                 )
         elif not steering and (ctx.history or ctx.step >= 2):
-            if self._uses_skydive_17(effective_mode):
+            if self._uses_skydive_17():
                 lines.append(
                     "If the goal is already visibly complete on screen, emit `stop` immediately "
                     "(do NOT repeat `sleep`/`wait`)."
                 )
-            elif effective_mode == "single":
+            else:
                 lines.append(
                     "If the goal is already visibly complete on screen, emit "
                     '{"action":"done"} immediately instead of repeating wait.'
@@ -704,7 +649,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             await _close_ws(ws)
 
     async def _get_or_create_session(
-        self, session_id: str, revision: int, mode: DuplexMode
+        self, session_id: str, revision: int
     ) -> _PersistentDuplexSession:
         existing = self._sessions.get(session_id)
         max_turns = max(1, self.settings.max_session_turns)
@@ -712,11 +657,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
             existing is not None
             and not existing.closed
             and existing.revision == revision
-            and existing.mode == mode
             and existing.turns_used < max_turns
         ):
             return existing
-        sess = _PersistentDuplexSession(ws=None, revision=revision, mode=mode)
+        sess = _PersistentDuplexSession(ws=None, revision=revision)
         pending = self._pending_video_rings.pop(session_id, None)
         if existing is None and pending is not None:
             pending_ring, pending_digest = pending
@@ -859,7 +803,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         ws: Any,
         ctx: TurnContext,
         *,
-        mode: DuplexMode,
         effective_goal: str,
         upload_audio: bool,
         force_respond: bool | None,
@@ -876,11 +819,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
             else bool(upload_audio and ctx.audio_pcm16)
         )
         user_text = (
-            self._format_delta_turn(
-                ctx, effective_goal, last_goal=last_goal, has_speech=has_speech, mode=mode
-            )
+            self._format_delta_turn(ctx, effective_goal, last_goal=last_goal, has_speech=has_speech)
             if incremental
-            else self._format_user_turn(ctx, effective_goal, mode=mode)
+            else self._format_user_turn(ctx, effective_goal)
         )
         has_steering = bool(ctx.steering_text.strip())
         if ctx.passive_frame and not has_steering and not has_speech:
@@ -898,7 +839,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             await _send_json(
                 ws,
                 self._build_session_update(
-                    mode=mode,
                     user_text=user_text,
                     force_respond=effective_force_respond,
                     incremental=incremental and is_aura,
@@ -922,7 +862,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self,
         ctx: TurnContext,
         *,
-        mode: DuplexMode,
         effective_goal: str,
         upload_audio: bool,
         force_respond: bool | None,
@@ -934,7 +873,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             return await self._execute_ws_turn(
                 ws,
                 ctx,
-                mode=mode,
                 effective_goal=effective_goal,
                 upload_audio=upload_audio,
                 force_respond=force_respond,
@@ -957,7 +895,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self,
         ctx: TurnContext,
         *,
-        mode: DuplexMode,
         effective_goal: str,
         upload_audio: bool,
         force_respond: bool | None,
@@ -966,15 +903,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
         rebuilt = False
         max_turns = max(1, self.settings.max_session_turns)
         while True:
-            sess = await self._get_or_create_session(ctx.session_id, ctx.revision, mode)
+            sess = await self._get_or_create_session(ctx.session_id, ctx.revision)
             async with sess.lock:
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     continue
-                if (
-                    sess.revision != ctx.revision
-                    or sess.mode != mode
-                    or sess.turns_used >= max_turns
-                ):
+                if sess.revision != ctx.revision or sess.turns_used >= max_turns:
                     await self._evict_and_close(ctx.session_id, sess)
                     continue
                 ws = await self._ensure_session_ws(ctx.session_id, sess)
@@ -984,7 +917,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raw_text, asr_text = await self._execute_ws_turn(
                         ws,
                         ctx,
-                        mode=mode,
                         effective_goal=effective_goal,
                         upload_audio=upload_audio,
                         force_respond=force_respond,
@@ -1025,7 +957,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 return raw_text, asr_text
 
     async def _run_realtime_turn(
-        self, ctx: TurnContext, *, mode: DuplexMode, force_respond: bool | None = None
+        self, ctx: TurnContext, *, force_respond: bool | None = None
     ) -> tuple[str, str]:
         """Execute one Realtime WS turn and return `(raw_text, asr_text)`."""
         effective_goal, upload_audio = self._resolve_turn_text(ctx)
@@ -1033,7 +965,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if self._is_persistent_eligible(ctx):
             return await self._run_persistent_turn(
                 ctx,
-                mode=mode,
                 effective_goal=effective_goal,
                 upload_audio=upload_audio,
                 force_respond=force_respond,
@@ -1041,7 +972,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         return await self._run_ephemeral_turn(
             ctx,
-            mode=mode,
             effective_goal=effective_goal,
             upload_audio=upload_audio,
             force_respond=force_respond,
@@ -1201,49 +1131,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
             raw_text=raw_text,
         )
 
-    async def _plan_dual_grounding(
-        self,
-        ctx: TurnContext,
-        *,
-        cleaned_text: str,
-        effective_goal: str,
-        t0: float,
-    ) -> PlannerResult:
-        if self.grounding_planner is None:
-            raise PlannerError("Duplex mode='dual' requires a configured grounding_planner")
-        steering = ctx.steering_text.strip()
-        enriched_goal = cleaned_text or steering or effective_goal
-        extra = ctx.extra_instructions
-        if effective_goal and effective_goal != enriched_goal:
-            note = f"Original user goal: {effective_goal}"
-            extra = f"{extra}\n{note}".strip() if extra else note
-        if steering and steering not in enriched_goal:
-            steer_note = f"[Live user steering]: {steering}"
-            extra = f"{extra}\n{steer_note}".strip() if extra else steer_note
-        grounded_ctx = replace(
-            ctx,
-            goal=enriched_goal,
-            extra_instructions=extra,
-            duplex_mode="",
-            steering_text=ctx.steering_text,
-        )
-        grounded = await self.grounding_planner.plan(grounded_ctx)
-        return self._make_result(
-            grounded.action,
-            t0=t0,
-            raw_text=grounded.raw_text,
-            model=f"{self.settings.model}+{grounded.model}",
-        )
-
     def _parse_single_action(
         self,
         cleaned_text: str,
         *,
-        mode: DuplexMode,
         platform_os: str,
         initial_pos: NormCoord | None = None,
     ) -> DesktopAction:
-        if self._uses_skydive_17(mode):
+        if self._uses_skydive_17():
             return parse_skydive_to_desktop_action(
                 cleaned_text,
                 platform_os=platform_os,
@@ -1251,8 +1146,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
             )
         return parse_action_payload(cleaned_text)
 
-    def _parse_retry_note(self, exc: ProtocolError, *, mode: DuplexMode) -> str:
-        if self._uses_skydive_17(mode):
+    def _parse_retry_note(self, exc: ProtocolError) -> str:
+        if self._uses_skydive_17():
             return (
                 f"Previous output failed Skydive-17 validation ({exc}). "
                 "Output ONLY valid Skydive-17 command line(s) with integer coordinates in "
@@ -1271,7 +1166,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         ws: Any,
         ctx: TurnContext,
         *,
-        mode: DuplexMode,
         audio_bytes: bytes,
         sample_rate_hz: int,
         incremental: bool,
@@ -1287,7 +1181,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         await _send_json(
             ws,
             self._build_session_update(
-                mode=mode,
                 user_text="",
                 force_respond=True,
                 incremental=incremental,
@@ -1319,7 +1212,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self,
         ctx: TurnContext,
         *,
-        mode: DuplexMode,
         audio_bytes: bytes,
         sample_rate_hz: int,
         deadline: float,
@@ -1327,15 +1219,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
         rebuilt = False
         max_turns = max(1, self.settings.max_session_turns)
         while True:
-            sess = await self._get_or_create_session(ctx.session_id, ctx.revision, mode)
+            sess = await self._get_or_create_session(ctx.session_id, ctx.revision)
             async with sess.lock:
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     continue
-                if (
-                    sess.revision != ctx.revision
-                    or sess.mode != mode
-                    or sess.turns_used >= max_turns
-                ):
+                if sess.revision != ctx.revision or sess.turns_used >= max_turns:
                     await self._evict_and_close(ctx.session_id, sess)
                     continue
                 ws = await self._ensure_session_ws(ctx.session_id, sess)
@@ -1345,7 +1233,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     raw_text, asr_text = await self._execute_audio_stream_ws_turn(
                         ws,
                         ctx,
-                        mode=mode,
                         audio_bytes=audio_bytes,
                         sample_rate_hz=sample_rate_hz,
                         incremental=reusing,
@@ -1405,7 +1292,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             return "", None
 
         t0 = time.perf_counter()
-        effective_mode = self._resolve_turn_mode(ctx)
         aligned_len = len(pcm16) - (len(pcm16) % 2)
         audio_bytes = pcm16[:aligned_len]
         deadline = time.monotonic() + self.settings.turn_timeout_s
@@ -1413,7 +1299,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         await self.cancel_inflight(sid)
         raw_text, asr_text = await self._run_persistent_audio_turn(
             ctx,
-            mode=effective_mode,
             audio_bytes=audio_bytes,
             sample_rate_hz=sample_rate_hz,
             deadline=deadline,
@@ -1444,33 +1329,23 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 ),
             )
 
-        if effective_mode == "dual":
-            _mark_goal_sent()
-            grounded = await self._plan_dual_grounding(
-                ctx, cleaned_text=cleaned_text, effective_goal=transcript, t0=t0
-            )
-            return transcript, grounded
-
         try:
             action = self._parse_single_action(
                 cleaned_text,
-                mode=effective_mode,
                 platform_os=ctx.platform_os,
                 initial_pos=ctx.last_pointer_coord,
             )
             _mark_goal_sent()
             return transcript, self._make_result(action, t0=t0, raw_text=raw_text)
         except ProtocolError as exc:
-            retry_note = self._parse_retry_note(exc, mode=effective_mode)
+            retry_note = self._parse_retry_note(exc)
             retry_ctx = _build_retry_ctx(
                 ctx,
                 retry_note=retry_note,
                 effective_goal=transcript,
                 drop_audio=True,
             )
-            retry_raw, _ = await self._run_realtime_turn(
-                retry_ctx, mode=effective_mode, force_respond=True
-            )
+            retry_raw, _ = await self._run_realtime_turn(retry_ctx, force_respond=True)
             retry_cleaned = strip_duplex_control_tags(retry_raw)
             if is_silent_output(retry_cleaned):
                 return (
@@ -1484,7 +1359,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             try:
                 retry_action = self._parse_single_action(
                     retry_cleaned,
-                    mode=effective_mode,
                     platform_os=ctx.platform_os,
                     initial_pos=ctx.last_pointer_coord,
                 )
@@ -1496,49 +1370,41 @@ class RealtimeDuplexPlanner(VisionPlanner):
         self,
         ctx: TurnContext,
         *,
-        effective_mode: DuplexMode,
         effective_goal: str,
         steering: str,
         is_passive_only: bool,
         has_progress: bool,
         has_asr: bool,
         silent_retried: bool,
-    ) -> tuple[str | None, TurnContext | None]:
-        """Return `(dual_fallback_text, retry_ctx)` for a silent turn; `(None, None)` means NOOP."""
+    ) -> TurnContext | None:
+        """Return a retry `TurnContext` when an explicit active turn silenced unexpectedly, else None."""
         if is_passive_only:
-            return None, None
+            return None
         explicit_active_goal = bool(steering) or (ctx.step >= 1 and bool(effective_goal))
         if not explicit_active_goal:
-            return None, None
-        if effective_mode == "dual":
-            return steering or effective_goal, None
+            return None
         if (not has_progress or bool(steering)) and not silent_retried:
             if steering:
                 retry_note = (
                     _SKYDIVE_STEER_SILENT_RETRY_NOTE
-                    if self._uses_skydive_17(effective_mode)
+                    if self._uses_skydive_17()
                     else _STEER_SILENT_RETRY_NOTE
                 )
             else:
                 retry_note = (
-                    _SKYDIVE_SILENT_RETRY_NOTE
-                    if self._uses_skydive_17(effective_mode)
-                    else _SILENT_RETRY_NOTE
+                    _SKYDIVE_SILENT_RETRY_NOTE if self._uses_skydive_17() else _SILENT_RETRY_NOTE
                 )
-            return None, _build_retry_ctx(
+            return _build_retry_ctx(
                 ctx,
                 retry_note=retry_note,
                 effective_goal=effective_goal,
                 drop_audio=has_asr,
             )
-        return None, None
+        return None
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
-        effective_mode = self._resolve_turn_mode(ctx)
-        max_parse_retries = (
-            0 if effective_mode == "dual" else max(0, self.settings.max_parse_retries)
-        )
+        max_parse_retries = max(0, self.settings.max_parse_retries)
         steering = ctx.steering_text.strip()
         is_passive_only = bool(ctx.passive_frame and not steering)
         has_progress = _has_succeeded_mutating_history(ctx.history)
@@ -1553,7 +1419,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
         while True:
             raw_text, asr_text = await self._run_realtime_turn(
-                turn_ctx, mode=effective_mode, force_respond=force_respond_override
+                turn_ctx, force_respond=force_respond_override
             )
             latest_asr, cached_asr, effective_goal = self._record_asr_and_goal(
                 ctx, asr_text, latest_asr
@@ -1562,9 +1428,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
             cleaned_text = strip_duplex_control_tags(raw_text)
             if is_silent_output(cleaned_text):
-                dual_text, retry_ctx = self._resolve_silent_turn(
+                retry_ctx = self._resolve_silent_turn(
                     ctx,
-                    effective_mode=effective_mode,
                     effective_goal=effective_goal,
                     steering=steering,
                     is_passive_only=is_passive_only,
@@ -1578,23 +1443,15 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     force_respond_override = True
                     turn_ctx = retry_ctx
                     continue
-                if dual_text is None:
-                    return self._make_result(
-                        DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
-                        t0=t0,
-                        raw_text=raw_text,
-                    )
-                cleaned_text = dual_text
-
-            if effective_mode == "dual":
-                return await self._plan_dual_grounding(
-                    ctx, cleaned_text=cleaned_text, effective_goal=effective_goal, t0=t0
+                return self._make_result(
+                    DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                    t0=t0,
+                    raw_text=raw_text,
                 )
 
             try:
                 action = self._parse_single_action(
                     cleaned_text,
-                    mode=effective_mode,
                     platform_os=ctx.platform_os,
                     initial_pos=ctx.last_pointer_coord,
                 )
@@ -1604,7 +1461,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 if parse_attempts >= max_parse_retries:
                     break
                 parse_attempts += 1
-                retry_note = self._parse_retry_note(exc, mode=effective_mode)
+                retry_note = self._parse_retry_note(exc)
                 turn_ctx = _build_retry_ctx(
                     ctx,
                     retry_note=retry_note,
@@ -1612,7 +1469,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     drop_audio=has_asr,
                 )
 
-        if self._uses_skydive_17(effective_mode):
+        if self._uses_skydive_17():
             raise PlannerError(
                 f"Duplex model emitted invalid Skydive-17 action: {last_exc}"
             ) from last_exc

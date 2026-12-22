@@ -1,5 +1,4 @@
 export type WorkMode = "continuous" | "step";
-export type DuplexMode = "single" | "dual";
 export type VoiceChannel = "gateway" | "off";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
@@ -19,7 +18,6 @@ export interface HudStatus {
   runtime: "desktop" | "virtual";
   gateway_url: string;
   work_mode: WorkMode;
-  duplex_mode?: DuplexMode;
   barge_in?: boolean;
   confirmation: ConfirmRequest | null;
   run_id?: number;
@@ -32,7 +30,6 @@ export interface HudStatus {
 
 export interface UiSettings {
   work_mode: WorkMode;
-  duplex_mode: DuplexMode;
   voice_channel: VoiceChannel;
   voice_auto_send: boolean;
   voice_tts: boolean;
@@ -51,7 +48,6 @@ export interface UiSettingsPatch {
   expected_revision: number;
   expected_gateway_url?: string;
   work_mode?: WorkMode;
-  duplex_mode?: DuplexMode;
   voice_channel?: VoiceChannel;
   voice_auto_send?: boolean;
   voice_tts?: boolean;
@@ -74,14 +70,11 @@ export interface GatewayProbeResult {
   model?: string;
   asr_configured?: boolean;
   duplex_profile?: string;
-  duplex_mode?: string;
-  duplex_modes?: string[];
   duplex_streaming?: boolean;
   live_steering?: boolean;
   readonly action_format?: ActionFormat;
   readonly native_audio_stream?: boolean;
   readonly video_stream_fps?: number;
-  grounding_model?: string;
   error?: string;
 }
 
@@ -126,7 +119,6 @@ export interface HudLayout {
 export interface HudMenuState {
   recording: boolean;
   active: boolean;
-  duplexMode?: DuplexMode;
 }
 
 export interface MySkyDesktopBridge {
@@ -139,7 +131,6 @@ export interface MySkyDesktopBridge {
   closeSettings: () => void;
   minimizeSettings: () => void;
   onToggleRecording: (cb: () => void) => () => void;
-  onSetDuplexMode: (cb: (mode: DuplexMode) => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
 }

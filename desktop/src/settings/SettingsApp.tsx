@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { buildUiAuthHeaders, resolveBrowserDaemonConfig } from "../shared/client";
 import { humanizeProbeError } from "../shared/copy";
 import type {
-  DuplexMode,
   GatewayProbeResult,
   SafetyMode,
   UiSettings,
@@ -15,7 +14,6 @@ type Notice = { ok: boolean; text: string };
 
 interface SettingsDraft {
   work_mode: WorkMode;
-  duplex_mode: DuplexMode;
   voice_channel: VoiceChannel;
   voice_auto_send: boolean;
   voice_tts: boolean;
@@ -64,7 +62,6 @@ export function normalizeGatewayOrigin(rawUrl: string): string {
 function toDraft(s: UiSettings): SettingsDraft {
   return {
     work_mode: s.work_mode,
-    duplex_mode: s.duplex_mode || "single",
     voice_channel: s.voice_channel,
     voice_auto_send: s.voice_auto_send,
     voice_tts: s.voice_tts,
@@ -148,7 +145,6 @@ function buildSparsePatch(
 ): UiSettingsPatch {
   const patch: UiSettingsPatch = { expected_revision: saved.revision };
   if (dirtyKeys.has("work_mode")) patch.work_mode = draft.work_mode;
-  if (dirtyKeys.has("duplex_mode")) patch.duplex_mode = draft.duplex_mode;
   if (dirtyKeys.has("voice_channel")) patch.voice_channel = draft.voice_channel;
   if (dirtyKeys.has("voice_auto_send")) patch.voice_auto_send = draft.voice_auto_send;
   if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
@@ -384,16 +380,9 @@ function SettingsEditor({
         const rawErr = result.error || result.detail || `HTTP ${res.status}`;
         throw new Error(humanizeProbeError(rawErr));
       }
-      const modes = Array.isArray(result.duplex_modes) ? result.duplex_modes : [];
-      const modeTag =
-        modes.length > 0
-          ? modes.includes("dual")
-            ? `（支持单模型 / 双脑${result.grounding_model ? `：${result.grounding_model}` : ""}）`
-            : "（仅单模型）"
-          : "";
       setProbeMsg({
         ok: true,
-        text: `连接正常 · ${result.latency_ms ?? 0} ms${result.model ? ` · ${result.model}` : ""}${modeTag}`,
+        text: `连接正常 · ${result.latency_ms ?? 0} ms${result.model ? ` · ${result.model}` : ""}`,
       });
     } catch (err) {
       setProbeMsg({
@@ -445,7 +434,6 @@ function SettingsEditor({
   };
 
   const isContinuous = draft.work_mode === "continuous";
-  const isSingleAura = draft.duplex_mode !== "dual";
   const voiceEnabled = draft.voice_channel !== "off";
   const isConfigured = Boolean(saved.gateway_url);
   const draftMatchesSavedOrigin =
@@ -485,31 +473,6 @@ function SettingsEditor({
               >
                 <span className="mode-name">单次收音模式</span>
                 <span className="mode-desc">单轮发令并按需开麦，停止后自动关闭麦克风</span>
-              </button>
-            </div>
-          </section>
-
-          {/* 1.5. Full-Duplex Reasoning Mode */}
-          <section className="pref-group">
-            <h2>模型推理模式</h2>
-            <div className="mode-cards" role="radiogroup" aria-label="模型推理模式">
-              <button
-                type="button"
-                className={`mode-card ${isSingleAura ? "active" : ""}`}
-                aria-pressed={isSingleAura}
-                onClick={() => update({ duplex_mode: "single" })}
-              >
-                <span className="mode-name">单模型 AURA</span>
-                <span className="mode-desc">默认 · 由 AURA 全双工模型直接规划并输出桌面操作，延迟更低</span>
-              </button>
-              <button
-                type="button"
-                className={`mode-card ${!isSingleAura ? "active" : ""}`}
-                aria-pressed={!isSingleAura}
-                onClick={() => update({ duplex_mode: "dual" })}
-              >
-                <span className="mode-name">双脑协作模式</span>
-                <span className="mode-desc">AURA 负责实时视听感知与门控，后台视觉模型负责精准定位与执行</span>
               </button>
             </div>
           </section>

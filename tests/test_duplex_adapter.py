@@ -8,7 +8,6 @@ import json
 import time
 from typing import Any
 
-import httpx
 import pytest
 import uvicorn
 import websockets
@@ -17,7 +16,6 @@ from fastapi.testclient import TestClient
 from mysky.client import MySkyController
 from mysky.config import ActionFormat, AppSettings, ModelSettings, SafetySettings
 from mysky.duplex import (
-    DuplexMode,
     DuplexProfile,
     DuplexSettings,
     RealtimeDuplexPlanner,
@@ -96,16 +94,37 @@ def test_silent_token_detection_and_utterance_cache_lifecycle() -> None:
     assert cache.get("s2", 1, "utt-a") == "Other session"
 
 
-def test_duplex_settings_reject_invalid_profile_or_mode(
+def test_duplex_settings_reject_invalid_profile_and_confirm_main_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from mysky.providers import OpenAICompatPlanner
+
+    monkeypatch.delenv("MYSKY_MODEL_PROVIDER", raising=False)
+    monkeypatch.delenv("MYSKY_DUPLEX_PROFILE", raising=False)
+    monkeypatch.delenv("MYSKY_DUPLEX_ACTION_FORMAT", raising=False)
+
+    # Default main configuration uses single-brain duplex AURA + Skydive-17.
+    default_cfg = AppSettings()
+    assert default_cfg.model.provider == "duplex"
+    assert default_cfg.duplex.profile == "aura_silent"
+    assert default_cfg.duplex.action_format == "skydive_17"
+    assert ModelSettings.from_env().provider == "duplex"
+    assert isinstance(create_gateway_app(default_cfg).state.mysky.planner, RealtimeDuplexPlanner)
+
+    # Explicit non-duplex providers remain supported via MYSKY_MODEL_PROVIDER.
+    monkeypatch.setenv("MYSKY_MODEL_PROVIDER", "openai_compat")
+    oai_cfg = AppSettings.from_env()
+    assert oai_cfg.model.provider == "openai_compat"
+    assert isinstance(create_gateway_app(oai_cfg).state.mysky.planner, OpenAICompatPlanner)
+
+    monkeypatch.setenv("MYSKY_MODEL_PROVIDER", "mock")
+    mock_cfg = AppSettings.from_env()
+    assert mock_cfg.model.provider == "mock"
+    assert isinstance(create_gateway_app(mock_cfg).state.mysky.planner, ScriptedPlanner)
+    monkeypatch.delenv("MYSKY_MODEL_PROVIDER")
+
     monkeypatch.setenv("MYSKY_DUPLEX_PROFILE", "bad_profile")
     with pytest.raises(ValueError, match="MYSKY_DUPLEX_PROFILE"):
-        DuplexSettings.from_env()
-    monkeypatch.delenv("MYSKY_DUPLEX_PROFILE")
-
-    monkeypatch.setenv("MYSKY_DUPLEX_MODE", "triple")
-    with pytest.raises(ValueError, match="MYSKY_DUPLEX_MODE"):
         DuplexSettings.from_env()
 
 
@@ -173,7 +192,6 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
             ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
             model="aura-test-model",
             profile="aura_silent",
-            mode="single",
             action_format="json",
             temperature=0.0,
             force_respond=True,
@@ -257,7 +275,7 @@ async def test_aura_silent_profile_protocol_skips_session_created_and_caches_utt
 
 
 @pytest.mark.asyncio
-async def test_minicpm_tdm_silent_gate_and_dual_grounding_mode() -> None:
+async def test_minicpm_tdm_silent_gate_and_single_action() -> None:
     async def handler(ws: Any) -> None:
         item_text = ""
         async for raw in ws:
@@ -268,7 +286,7 @@ async def test_minicpm_tdm_silent_gate_and_dual_grounding_mode() -> None:
             elif mtype == "conversation.item.create":
                 item_text = msg["item"]["content"][0]["text"]
             elif mtype == "response.create":
-                delta = "<|listen|>" if "IDLE_SCREEN" in item_text else "Click CONFIRM now"
+                delta = "<|listen|>" if "IDLE_SCREEN" in item_text else "move 500,500\nclick"
                 await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
                 await ws.send(
                     json.dumps({"type": "response.done", "response": {"status": "completed"}})
@@ -276,49 +294,45 @@ async def test_minicpm_tdm_silent_gate_and_dual_grounding_mode() -> None:
 
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
-        grounder = ScriptedPlanner()
         cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
             model="minicpm-tdm-test",
             profile="minicpm_tdm",
-            mode="dual",
+            action_format="skydive_17",
         )
-        planner = RealtimeDuplexPlanner(cfg, grounding_planner=grounder)
+        planner = RealtimeDuplexPlanner(cfg)
         rt = VirtualDesktopRuntime()
         frame = rt.capture_frame(1)
 
-        # Passive monitoring (step=0) silent gate must short-circuit as NOOP without calling grounder.
+        # Passive monitoring (step=0) silent gate must short-circuit as NOOP.
         silent_res = await planner.plan(
-            TurnContext(session_id="s-dual", revision=1, step=0, goal="IDLE_SCREEN", frame=frame)
+            TurnContext(session_id="s-tdm", revision=1, step=0, goal="IDLE_SCREEN", frame=frame)
         )
         assert silent_res.action.kind is ActionKind.NOOP
         assert silent_res.action.reason == "duplex_silent_gate"
 
-        # Actionable turn delegates precision coordinates to ScriptedPlanner
+        # Actionable turn decodes direct single-brain Skydive-17 coordinates.
         action_res = await planner.plan(
-            TurnContext(session_id="s-dual", revision=1, step=1, goal="Run task", frame=frame)
+            TurnContext(session_id="s-tdm", revision=1, step=1, goal="Run task", frame=frame)
         )
         assert action_res.action.kind is ActionKind.CLICK
         assert action_res.action.target is not None
         assert action_res.action.target.x == 500
         assert action_res.action.target.y == 500
-        assert "+mock-scripted" in action_res.model
+        assert action_res.model == "minicpm-tdm-test"
         await planner.close()
 
 
 @pytest.mark.asyncio
-async def test_offline_duplex_bench_single_and_dual_profiles() -> None:
-    cases: tuple[tuple[DuplexProfile, DuplexMode], ...] = (
-        ("aura_silent", "single"),
-        ("aura_silent", "dual"),
-        ("minicpm_tdm", "single"),
-        ("minicpm_tdm", "dual"),
-    )
+async def test_offline_duplex_bench_profiles_and_formats() -> None:
+    profiles: tuple[DuplexProfile, ...] = ("aura_silent", "minicpm_tdm")
     formats: tuple[ActionFormat, ...] = ("skydive_17", "json")
     for action_format in formats:
-        for profile, mode in cases:
-            report = await run_duplex_bench(profile=profile, mode=mode, action_format=action_format)
+        for profile in profiles:
+            report = await run_duplex_bench(profile=profile, action_format=action_format)
+            assert report["profile"] == profile
             assert report["action_format"] == action_format
+            assert "mode" not in report
             assert report["silent_gate_noop"] is True
             assert report["confirm_clicks"] == 1
             assert report["audio_uploads"] == 1
@@ -329,44 +343,32 @@ async def test_offline_duplex_bench_single_and_dual_profiles() -> None:
 
 
 def test_gateway_healthz_reports_duplex_metadata() -> None:
-    # Default single mode with a configured grounding model supports both single and dual.
-    cfg_both = AppSettings(
-        model=ModelSettings(
-            provider="duplex",
-            base_url="http://127.0.0.1:8000/v1",
-            model="precision-grounder",
-        ),
-        duplex=DuplexSettings(profile="aura_silent", mode="single", model="duplex-omni"),
+    # Default single-brain duplex gateway reports profile and format without mode/grounding fields.
+    cfg_default = AppSettings(
+        duplex=DuplexSettings(profile="aura_silent", model="duplex-omni"),
     )
-    with TestClient(create_gateway_app(cfg_both)) as client:
+    with TestClient(create_gateway_app(cfg_default)) as client:
         data = client.get("/healthz").json()
         assert data["ok"] is True
         assert data["provider"] == "duplex"
+        assert data["model"] == "duplex-omni"
         assert data["duplex_profile"] == "aura_silent"
-        assert data["duplex_mode"] == "single"
-        assert data["duplex_modes"] == ["single", "dual"]
-        assert data["grounding_model"] == "precision-grounder"
-
-    # Single mode without a real grounding model advertises only ["single"].
-    cfg_single_only = AppSettings(
-        model=ModelSettings(provider="duplex"),
-        duplex=DuplexSettings(profile="aura_silent", mode="single", model="duplex-omni"),
-    )
-    with TestClient(create_gateway_app(cfg_single_only)) as client:
-        data = client.get("/healthz").json()
-        assert data["duplex_mode"] == "single"
-        assert data["duplex_modes"] == ["single"]
+        assert data["action_format"] == "skydive_17"
+        assert "duplex_mode" not in data
+        assert "duplex_modes" not in data
         assert "grounding_model" not in data
 
-    # Explicit dual default keeps dual grounding enabled.
-    cfg_dual = AppSettings(
-        model=ModelSettings(provider="duplex"),
-        duplex=DuplexSettings(profile="aura_silent", mode="dual", model="duplex-omni"),
-    )
-    with TestClient(create_gateway_app(cfg_dual)) as client:
+    # Non-duplex providers omit duplex_profile and keep json action_format.
+    cfg_oai = AppSettings(model=ModelSettings(provider="openai_compat", model="vision-vlm"))
+    with TestClient(create_gateway_app(cfg_oai)) as client:
         data = client.get("/healthz").json()
-        assert data["duplex_mode"] == "dual"
-        assert data["duplex_modes"] == ["single", "dual"]
+        assert data["provider"] == "openai_compat"
+        assert data["model"] == "vision-vlm"
+        assert data["action_format"] == "json"
+        assert "duplex_profile" not in data
+        assert "duplex_mode" not in data
+        assert "duplex_modes" not in data
+        assert "grounding_model" not in data
 
 
 @pytest.mark.asyncio
@@ -420,7 +422,6 @@ async def test_non_completed_response_status_blocks_click_with_clean_close(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 model="aura-status-test",
                 profile="aura_silent",
-                mode="single",
             ),
             safety=SafetySettings(mode="autonomous"),
         )
@@ -453,12 +454,13 @@ def test_utterance_cache_purged_on_same_revision_cancel_and_disconnect() -> None
         with client.websocket_connect("/ws/session") as ws:
             welcome = ws.receive_json()
             sid = welcome["session_id"]
-            assert welcome["duplex_mode"] == "single"
-            assert welcome["duplex_modes"] == ["single"]
+            assert "duplex_mode" not in welcome
+            assert "duplex_modes" not in welcome
+            assert "grounding_model" not in welcome
             ws.send_json({"type": "goal.set", "goal": "Open app", "revision": 1})
             ack = ws.receive_json()
             assert ack["type"] == "goal.ack"
-            assert ack["duplex_mode"] == "single"
+            assert "duplex_mode" not in ack
             planner.utterance_cache.put(sid, 1, "utt-1", "synthetic-old")
             assert planner.utterance_cache.get(sid, 1, "utt-1") == "synthetic-old"
 
@@ -777,187 +779,6 @@ async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partia
 
 
 @pytest.mark.asyncio
-async def test_single_gateway_dynamic_switching_between_single_aura_and_dual_brain() -> None:
-    seen_prompts: list[str] = []
-
-    async def _aura_handler(ws: Any) -> None:
-        is_dual = False
-        user_text = ""
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                eb = msg["session"]["extra_body"]
-                if "aura_system_prompt" in eb:
-                    prompt = str(eb["aura_system_prompt"])
-                    seen_prompts.append(prompt)
-                    is_dual = "watcher" in prompt.lower()
-                user_text = str(eb.get("aura_user_text") or "")
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                if is_dual:
-                    delta = "<|respond|>Click CONFIRM button now"
-                elif "Step: 1" in user_text:
-                    delta = '<|respond|>{"action":"click","x":500,"y":500,"label":"CONFIRM"}'
-                else:
-                    delta = '<|respond|>{"action":"done","reason":"Single AURA done"}'
-                await ws.send(
-                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
-
-    async with websockets.serve(_aura_handler, "127.0.0.1", 0) as backend:
-        bport = backend.sockets[0].getsockname()[1]
-        grounder = ScriptedPlanner()
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-            model="AURA_2",
-            profile="aura_silent",
-            mode="single",
-            action_format="json",
-        )
-        planner = RealtimeDuplexPlanner(duplex_cfg, grounding_planner=grounder)
-        gw_cfg = AppSettings(
-            model=ModelSettings(provider="duplex", model="mock-scripted"),
-            duplex=duplex_cfg,
-            safety=SafetySettings(mode="autonomous"),
-        )
-        app = create_gateway_app(gw_cfg, planner=planner)
-
-        # Verify stateless /v1/plan supports both single and dual on the same gateway.
-        rt_http = VirtualDesktopRuntime()
-        frame_http = rt_http.capture_frame(1)
-        http_body = {
-            "goal": "Click CONFIRM",
-            "image_b64": base64.b64encode(frame_http.jpeg_bytes).decode("ascii"),
-            "width": frame_http.width,
-            "height": frame_http.height,
-        }
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
-        ) as client:
-            r_single = await client.post("/v1/plan", json={**http_body, "duplex_mode": "single"})
-            assert r_single.status_code == 200
-            assert r_single.json()["model"] == "AURA_2"
-            assert len(grounder.seen_turns) == 0
-
-            r_dual = await client.post("/v1/plan", json={**http_body, "duplex_mode": "dual"})
-            assert r_dual.status_code == 200
-            assert r_dual.json()["model"] == "AURA_2+mock-scripted"
-            assert len(grounder.seen_turns) == 1
-
-            r_bad = await client.post("/v1/plan", json={**http_body, "duplex_mode": "triple"})
-            assert r_bad.status_code == 400
-
-        # Verify live /ws/session controller switching single -> dual -> single on the same gateway.
-        grounder.seen_turns.clear()
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
-        task = asyncio.create_task(server.serve())
-        while not server.started:
-            await asyncio.sleep(0.01)
-        try:
-            gport = server.servers[0].sockets[0].getsockname()[1]
-            gw_url = f"ws://127.0.0.1:{gport}/ws/session"
-
-            # 1) Default single mode (AURA directly) -> grounder NOT called.
-            rt1 = VirtualDesktopRuntime()
-            ctrl_single = MySkyController(rt1, gw_cfg)
-            s1 = await ctrl_single.run_goal("Click CONFIRM", gateway_url=gw_url)
-            assert s1.completed is True
-            assert s1.reason == "Single AURA done"
-            assert rt1.buttons[0].clicked_count == 1
-            assert len(grounder.seen_turns) == 0
-
-            # 2) Client switches to dual mode -> grounder called for both steps.
-            rt2 = VirtualDesktopRuntime()
-            dual_client_cfg = AppSettings(
-                duplex=DuplexSettings(mode="dual"),
-                safety=SafetySettings(mode="autonomous"),
-            )
-            ctrl_dual = MySkyController(rt2, dual_client_cfg)
-            s2 = await ctrl_dual.run_goal("Click CONFIRM", gateway_url=gw_url)
-            assert s2.completed is True
-            assert s2.reason == "Target confirmed"
-            assert rt2.buttons[0].clicked_count == 1
-            assert len(grounder.seen_turns) == 2
-
-            # 3) Client switches back to single mode -> grounder NOT called again.
-            rt3 = VirtualDesktopRuntime()
-            s3 = await MySkyController(rt3, gw_cfg).run_goal("Click CONFIRM", gateway_url=gw_url)
-            assert s3.completed is True
-            assert s3.reason == "Single AURA done"
-            assert rt3.buttons[0].clicked_count == 1
-            assert len(grounder.seen_turns) == 2
-        finally:
-            server.should_exit = True
-            await task
-
-
-@pytest.mark.asyncio
-async def test_dual_mode_fails_closed_when_gateway_unsupported() -> None:
-    # 1) Single-only duplex gateway rejects dual requests on /v1/plan and /ws/session.
-    single_only_cfg = AppSettings(
-        model=ModelSettings(provider="duplex"),
-        duplex=DuplexSettings(mode="single", model="AURA_2"),
-        safety=SafetySettings(mode="autonomous"),
-    )
-    app_single = create_gateway_app(single_only_cfg)
-    rt_http = VirtualDesktopRuntime()
-    f_http = rt_http.capture_frame(1)
-    with TestClient(app_single) as client:
-        resp = client.post(
-            "/v1/plan",
-            json={
-                "goal": "Click CONFIRM",
-                "image_b64": base64.b64encode(f_http.jpeg_bytes).decode("ascii"),
-                "duplex_mode": "dual",
-            },
-        )
-        assert resp.status_code == 400
-        assert "not available" in resp.json()["detail"]
-
-    # 2) Non-duplex mock gateway works with default single and fails closed on dual.
-    mock_cfg = AppSettings(
-        model=ModelSettings(provider="mock"),
-        safety=SafetySettings(mode="autonomous"),
-    )
-    app_mock = create_gateway_app(mock_cfg)
-    server = uvicorn.Server(uvicorn.Config(app_mock, host="127.0.0.1", port=0, log_level="error"))
-    task = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.01)
-    try:
-        gport = server.servers[0].sockets[0].getsockname()[1]
-        gw_url = f"ws://127.0.0.1:{gport}/ws/session"
-
-        rt_ok = VirtualDesktopRuntime()
-        ok_summary = await MySkyController(
-            rt_ok,
-            AppSettings(
-                duplex=DuplexSettings(mode="single"), safety=SafetySettings(mode="autonomous")
-            ),
-        ).run_goal("Click CONFIRM", gateway_url=gw_url)
-        assert ok_summary.completed is True
-        assert rt_ok.buttons[0].clicked_count == 1
-
-        rt_fail = VirtualDesktopRuntime()
-        fail_summary = await MySkyController(
-            rt_fail,
-            AppSettings(
-                duplex=DuplexSettings(mode="dual"), safety=SafetySettings(mode="autonomous")
-            ),
-        ).run_goal("Click CONFIRM", gateway_url=gw_url)
-        assert fail_summary.completed is False
-        assert "dual_mode_unsupported" in fail_summary.reason
-        assert rt_fail.buttons[0].clicked_count == 0
-    finally:
-        server.should_exit = True
-        await task
-
-
-@pytest.mark.asyncio
 async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_decode() -> None:
     frame = VirtualDesktopRuntime().capture_frame(1)
     click_json = '{"action":"click","x":500,"y":500}'
@@ -1240,19 +1061,8 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
 
 
 @pytest.mark.asyncio
-async def test_demo_ignores_env_dual_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mysky.cli import _run_demo
-
-    monkeypatch.setenv("MYSKY_DUPLEX_MODE", "dual")
-    rc = await _run_demo()
-    assert rc == 0
-
-
-@pytest.mark.asyncio
-async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dual() -> None:
-    """Issue #12: explicit active goals never stall on Step-1 silence or post-click dual silence."""
-    from mysky.protocol import DesktopAction
-
+async def test_issue12_explicit_active_goal_guards_silent_gate() -> None:
+    """Issue #12: explicit active goals never stall on Step-1 silence while passive/empty turns gate."""
     seen_updates: list[dict[str, Any]] = []
 
     async def _silent_on_first_handler(ws: Any) -> None:
@@ -1283,13 +1093,12 @@ async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dua
     async with websockets.serve(_silent_on_first_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
 
-        # 1) Single mode Step 1 explicit goal: retries once with force_respond=True + non-silent
+        # 1) Step 1 explicit goal: retries once with force_respond=True + non-silent
         #    guidance and recovers open_app instead of returning NOOP(duplex_silent_gate).
         single_planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
                 force_respond=False,
                 max_parse_retries=0,
@@ -1303,67 +1112,20 @@ async def test_issue12_explicit_active_goal_guards_silent_gate_in_single_and_dua
         assert len(seen_updates) == 2
         assert "Do NOT output <|silent|>" in seen_updates[0]["extra_body"]["aura_user_text"]
         assert seen_updates[1]["extra_body"]["aura_force_respond"] is True
-        await single_planner.close()
 
-        # 2) Dual mode Step 1 AND Step 2 (after a preparatory focus click): even when the duplex
-        #    watcher emits response.listen, active explicit goals delegate directly to the grounder.
-        grounder_calls: list[TurnContext] = []
-
-        class _RecordingGrounder(ScriptedPlanner):
-            async def plan(self, ctx: TurnContext) -> Any:
-                grounder_calls.append(ctx)
-                return await super().plan(ctx)
-
-        grounder = _RecordingGrounder(
-            actions=[
-                DesktopAction(kind=ActionKind.OPEN_APP, text="https://www.xiaohongshu.com"),
-                DesktopAction(kind=ActionKind.TYPE_TEXT, text="人工智能", replace=False),
-            ]
-        )
-        dual_planner = RealtimeDuplexPlanner(
-            DuplexSettings(
-                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-                profile="aura_silent",
-                mode="dual",
-            ),
-            grounding_planner=grounder,
-        )
-        r_dual_step1 = await dual_planner.plan(
-            TurnContext(session_id="s12-dual", revision=1, step=1, goal="打开小红书", frame=frame)
-        )
-        assert r_dual_step1.action.kind is ActionKind.OPEN_APP
-        assert grounder_calls[0].goal == "打开小红书"
-
-        click_receipt = ({"action": {"kind": "click", "x": 500, "y": 200}, "ok": True},)
-        r_dual_step2 = await dual_planner.plan(
-            TurnContext(
-                session_id="s12-dual",
-                revision=1,
-                step=2,
-                goal="在搜索框输入 人工智能 并回车搜索",
-                frame=frame,
-                history=click_receipt,
-            )
-        )
-        assert r_dual_step2.action.kind is ActionKind.TYPE_TEXT
-        assert r_dual_step2.action.text == "人工智能"
-        assert grounder_calls[1].goal == "在搜索框输入 人工智能 并回车搜索"
-
-        # 3) Passive step=0 or empty-goal noise still short-circuits to NOOP without grounder.
-        r_passive = await dual_planner.plan(
-            TurnContext(session_id="s12-dual", revision=1, step=0, goal="SILENT_CHECK", frame=frame)
+        # 2) Passive step=0 or empty-goal noise still short-circuits to NOOP without retry.
+        r_passive = await single_planner.plan(
+            TurnContext("s12-passive", 1, 0, "SILENT_CHECK", frame)
         )
         assert r_passive.action.kind is ActionKind.NOOP
         assert r_passive.action.reason == "duplex_silent_gate"
-        assert len(grounder_calls) == 2
 
-        r_empty = await dual_planner.plan(
-            TurnContext(session_id="s12-dual", revision=1, step=1, goal="", frame=frame)
+        r_empty = await single_planner.plan(
+            TurnContext(session_id="s12-empty", revision=1, step=1, goal="", frame=frame)
         )
         assert r_empty.action.kind is ActionKind.NOOP
         assert r_empty.action.reason == "duplex_silent_gate"
-        assert len(grounder_calls) == 2
-        await dual_planner.close()
+        await single_planner.close()
 
 
 @pytest.mark.asyncio
@@ -1392,7 +1154,6 @@ async def test_aura_silent_fast_fails_on_invalid_modalities_without_waiting_for_
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 turn_timeout_s=5.0,
             )
         )
@@ -1455,8 +1216,8 @@ def test_duplex_persistent_config_env_cli_and_sync_hooks_without_loop(
 
     # Calling sync reset/close hooks with active sessions and no running loop must not raise.
     planner = RealtimeDuplexPlanner(DuplexSettings())
-    s1 = _PersistentDuplexSession(ws=object(), revision=1, mode="single")
-    s2 = _PersistentDuplexSession(ws=object(), revision=1, mode="single")
+    s1 = _PersistentDuplexSession(ws=object(), revision=1)
+    s2 = _PersistentDuplexSession(ws=object(), revision=1)
     planner._sessions["no-loop-1"] = s1
     planner._sessions["no-loop-2"] = s2
     planner.on_revision_reset("no-loop-1", 2)
@@ -1514,7 +1275,6 @@ async def test_persistent_ws_reuses_single_connection_for_aura_and_tdm_with_delt
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
             )
         )
@@ -1584,7 +1344,6 @@ async def test_persistent_ws_reuses_single_connection_for_aura_and_tdm_with_delt
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="minicpm_tdm",
-                mode="single",
                 action_format="json",
             )
         )
@@ -1600,7 +1359,7 @@ async def test_persistent_ws_reuses_single_connection_for_aura_and_tdm_with_delt
 
 
 @pytest.mark.asyncio
-async def test_persistent_ws_rebases_on_revision_mode_max_turns_and_cleans_up_on_hooks() -> None:
+async def test_persistent_ws_rebases_on_revision_max_turns_and_cleans_up_on_hooks() -> None:
     rt = VirtualDesktopRuntime()
     frame = rt.capture_frame(1)
     conn_updates: list[list[dict[str, Any]]] = []
@@ -1609,22 +1368,14 @@ async def test_persistent_ws_rebases_on_revision_mode_max_turns_and_cleans_up_on
     async def _handler(ws: Any) -> None:
         updates: list[dict[str, Any]] = []
         conn_updates.append(updates)
-        is_dual = False
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
-                eb = msg["session"].get("extra_body") or {}
                 updates.append(msg["session"])
-                if "aura_system_prompt" in eb:
-                    is_dual = "watcher" in str(eb["aura_system_prompt"]).lower()
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
-                delta = (
-                    "<|respond|>Click CONFIRM"
-                    if is_dual
-                    else '<|respond|>{"action":"click","x":500,"y":500}'
-                )
+                delta = '<|respond|>{"action":"click","x":500,"y":500}'
                 await ws.send(
                     json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
                 )
@@ -1642,11 +1393,9 @@ async def test_persistent_ws_rebases_on_revision_mode_max_turns_and_cleans_up_on
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
                 max_session_turns=2,
-            ),
-            grounding_planner=ScriptedPlanner(),
+            )
         )
         # WS #1: Turns 1 & 2 share the same connection (max_session_turns=2).
         await planner.plan(TurnContext("s-rebase", 1, 1, "Goal A", frame))
@@ -1665,27 +1414,19 @@ async def test_persistent_ws_rebases_on_revision_mode_max_turns_and_cleans_up_on
         assert len(conn_updates) == 3
         assert "aura_system_prompt" in conn_updates[2][0]["extra_body"]
 
-        # WS #4: Mode change (single -> dual) -> cleanly closes WS #3 and opens WS #4 with watcher prompt.
-        r_dual = await planner.plan(
-            TurnContext("s-rebase", 2, 2, "Goal B", frame, duplex_mode="dual")
-        )
-        assert "+mock-scripted" in r_dual.model
-        assert len(conn_updates) == 4
-        assert "watcher" in conn_updates[3][0]["extra_body"]["aura_system_prompt"].lower()
-
-        # on_revision_reset immediately evicts WS #4 -> next turn opens WS #5.
+        # on_revision_reset immediately evicts WS #3 -> next turn opens WS #4.
         planner.on_revision_reset("s-rebase", 3)
         await planner.plan(TurnContext("s-rebase", 3, 1, "Goal C", frame))
-        assert len(conn_updates) == 5
+        assert len(conn_updates) == 4
 
-        # on_session_close immediately evicts WS #5 -> next turn opens WS #6.
+        # on_session_close immediately evicts WS #4 -> next turn opens WS #5.
         planner.on_session_close("s-rebase")
         await planner.plan(TurnContext("s-rebase", 3, 2, "Goal C", frame))
-        assert len(conn_updates) == 6
+        assert len(conn_updates) == 5
 
         await planner.close()
 
-    assert close_codes == [1000] * 6
+    assert close_codes == [1000] * 5
 
 
 @pytest.mark.asyncio
@@ -1921,8 +1662,6 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
 async def test_passive_frame_allows_native_silent_gate_without_retry_and_steering_overrides() -> (
     None
 ):
-    from mysky.protocol import DesktopAction
-
     rt = VirtualDesktopRuntime()
     frame = rt.capture_frame(1)
     seen_updates: list[dict[str, Any]] = []
@@ -1965,7 +1704,6 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
                 force_respond=True,
                 max_parse_retries=0,
@@ -2012,41 +1750,6 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
         assert "[Live user steering]: Click Cancel instead" in seen_updates[2]["aura_user_text"]
         assert seen_updates[3]["aura_force_respond"] is True
         await planner.close()
-
-        # 4) Dual mode forwards steering_text into grounding_planner TurnContext.
-        grounded_ctxs: list[TurnContext] = []
-
-        class _SteerGrounder(ScriptedPlanner):
-            async def plan(self, ctx: TurnContext) -> Any:
-                grounded_ctxs.append(ctx)
-                return await super().plan(ctx)
-
-        grounder = _SteerGrounder(actions=[DesktopAction(kind=ActionKind.CLICK, text="Cancel")])
-        dual_planner = RealtimeDuplexPlanner(
-            DuplexSettings(
-                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-                profile="aura_silent",
-                mode="dual",
-            ),
-            grounding_planner=grounder,
-        )
-        r_dual = await dual_planner.plan(
-            TurnContext(
-                "s-steer-dual",
-                1,
-                2,
-                "Submit form",
-                frame,
-                steering_text="Actually click Cancel",
-            )
-        )
-        assert r_dual.action.kind is ActionKind.CLICK
-        assert len(grounded_ctxs) == 1
-        assert grounded_ctxs[0].steering_text == "Actually click Cancel"
-        assert "Actually click Cancel" in (
-            f"{grounded_ctxs[0].goal}\n{grounded_ctxs[0].extra_instructions}"
-        )
-        await dual_planner.close()
 
 
 @pytest.mark.asyncio
@@ -2902,7 +2605,7 @@ def test_openai_compat_build_request_body_renders_steering_text() -> None:
     from mysky.providers import OpenAICompatPlanner
 
     frame = VirtualDesktopRuntime().capture_frame(1)
-    planner = OpenAICompatPlanner(ModelSettings(model="vision-test"))
+    planner = OpenAICompatPlanner(ModelSettings(provider="openai_compat", model="vision-test"))
 
     body_with_steer = planner.build_request_body(
         TurnContext(
@@ -2980,7 +2683,7 @@ def test_duplex_action_format_native_audio_and_video_fps_config_and_cli(
     bench_args = parser.parse_args(
         [
             "duplex-bench",
-            "--duplex-action-format",
+            "--action-format",
             "json",
             "--no-duplex-native-audio",
             "--duplex-video-stream-fps",
@@ -2990,6 +2693,13 @@ def test_duplex_action_format_native_audio_and_video_fps_config_and_cli(
     assert bench_args.duplex_action_format == "json"
     assert bench_args.duplex_native_audio is False
     assert bench_args.duplex_video_stream_fps == 0.5
+    legacy_bench_args = parser.parse_args(["duplex-bench", "--duplex-action-format", "json"])
+    assert legacy_bench_args.duplex_action_format == "json"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["gateway", "--duplex-mode", "dual"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["duplex-bench", "--mode", "dual"])
 
     assert main(["gateway", "--duplex-video-stream-fps", "5.0"]) == 2
     assert main(["duplex-bench", "--duplex-video-stream-fps", "-0.1"]) == 2
@@ -3063,7 +2773,6 @@ async def test_skydive17_single_brain_default_prompt_float_coords_and_bare_click
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 max_parse_retries=1,
             )
         )
@@ -3397,7 +3106,6 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 native_audio_input=True,
@@ -3483,7 +3191,6 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="json",
             )
         )
@@ -3541,7 +3248,6 @@ async def test_p1_1_single_mode_steering_forces_respond_and_retries_silent_with_
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 force_respond=False,
                 max_parse_retries=0,
@@ -3886,7 +3592,6 @@ async def test_issue23_persistent_duplex_no_duplicate_video_frames_and_goal_anch
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
                 profile="aura_silent",
-                mode="single",
                 action_format="skydive_17",
                 persistent_session=True,
                 native_audio_input=True,

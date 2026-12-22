@@ -18,7 +18,6 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   closeSettings: () => ipcRenderer.send("settings:close"),
   minimizeSettings: () => ipcRenderer.send("settings:minimize"),
   onToggleRecording: (cb) => bindChannel("hud:toggle-recording", cb),
-  onSetDuplexMode: (cb) => bindChannel("hud:set-duplex-mode", cb),
   onEmergencyStop: (cb) => bindChannel("hud:emergency-stop", cb),
   onSettingsRefresh: (cb) => bindChannel("settings:refresh", cb),
 });

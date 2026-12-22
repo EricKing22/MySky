@@ -1,5 +1,5 @@
 import type React from "react";
-import type { ConfirmRequest, DuplexMode, EngineState } from "../shared/types";
+import type { ConfirmRequest, EngineState } from "../shared/types";
 import { DismissGlyph, HaltGlyph, LevelBars, MenuGlyph, SubmitGlyph, VoiceGlyph } from "./Glyphs";
 import type { HudMood } from "./hudHelpers";
 
@@ -12,8 +12,6 @@ export interface HudPillProps {
   hasPendingStart: boolean;
   connected: boolean;
   confirmReq: ConfirmRequest | null;
-  duplexMode?: DuplexMode;
-  onToggleDuplexMode?: () => void;
   canStopTask: boolean;
   voiceActive: boolean;
   micStarting: boolean;
@@ -45,8 +43,6 @@ export function HudPill(props: HudPillProps) {
     hasPendingStart,
     connected,
     confirmReq,
-    duplexMode,
-    onToggleDuplexMode,
     canStopTask,
     voiceActive,
     micStarting,
@@ -77,21 +73,6 @@ export function HudPill(props: HudPillProps) {
         onPointerUp={(e) => onDragEnd(e)}
       >
         <span className={`ms-dot ${mood}`} />
-        {duplexMode && onToggleDuplexMode && (
-          <button
-            type="button"
-            className={`ms-mode-chip ${duplexMode === "dual" ? "dual" : "single"}`}
-            onClick={onToggleDuplexMode}
-            disabled={!connected}
-            title={
-              duplexMode === "dual"
-                ? "当前：双脑协作模式（点击切换单模型 AURA）"
-                : "当前：单模型 AURA 默认（点击切换双脑模式）"
-            }
-          >
-            {duplexMode === "dual" ? "双脑" : "单模"}
-          </button>
-        )}
         <form
           className="ms-form"
           onSubmit={(e) => {

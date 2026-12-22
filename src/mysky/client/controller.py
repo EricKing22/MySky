@@ -217,7 +217,6 @@ class _GoalLoopState:
     supports_native_audio_stream: bool = False
     action_format: str = "json"
     video_stream_fps: float = 0.0
-    duplex_mode: str = ""
     receipts: list[ExecutionReceipt] = field(default_factory=list)
     consecutive_noops: int = 0
     consecutive_static_waits: int = 0
@@ -1797,8 +1796,6 @@ class MySkyController:
             payload["platform_os"] = state.platform_os
         if state.supports_duplex_streaming:
             payload["stream_frames"] = True
-        if state.duplex_mode:
-            payload["duplex_mode"] = state.duplex_mode
         return payload
 
     @staticmethod
@@ -2323,16 +2320,6 @@ class MySkyController:
         )
         state.supports_native_audio_stream = welcome.get("native_audio_stream") is True
         state.video_stream_fps = self._parse_video_stream_fps(welcome.get("video_stream_fps"))
-
-        raw_modes = welcome.get("duplex_modes")
-        advertised_modes = (
-            [str(m) for m in raw_modes if isinstance(m, str)] if isinstance(raw_modes, list) else []
-        )
-        desired_mode = self.settings.duplex.mode
-        if advertised_modes:
-            state.duplex_mode = desired_mode
-        elif desired_mode == "dual":
-            return state.fail(0, "gateway_error: dual_mode_unsupported")
 
         await self._ws_send_json(ws, state, self._build_goal_set_payload(state))
         goal_ack = await self._recv_or_cancel(state)

@@ -760,12 +760,6 @@ async def test_gateway_ws_live_steer_preserves_history_merges_and_validates() ->
             await _ws_send(ws, {"type": "goal.steer", "revision": 1.5, "text": "Bad rev type"})
             assert (await _ws_recv(ws))["type"] == "error"
 
-            await _ws_send(
-                ws,
-                {"type": "goal.steer", "revision": 1, "text": "Bad mode", "duplex_mode": "dual"},
-            )
-            assert (await _ws_recv(ws))["type"] == "error"
-
             # Turn 1 completes and records receipt history.
             await _ws_send(ws, _frame_push_msg(rt, 1))
             assert (await _ws_recv(ws))["type"] == "frame.ack"
@@ -1072,7 +1066,6 @@ async def test_gateway_persistent_duplex_full_loop_barge_in_steer_and_passive() 
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             model="aura-e2e-mock",
             profile="aura_silent",
-            mode="single",
             action_format="json",
             persistent_session=True,
             force_respond=True,
@@ -1293,7 +1286,6 @@ async def test_gateway_steer_persists_goal_across_overflow_and_duplex_rebase() -
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             model="aura-rebase-mock",
             profile="aura_silent",
-            mode="single",
             action_format="json",
             persistent_session=True,
             max_session_turns=2,
@@ -1563,7 +1555,23 @@ def test_gateway_capabilities_advertise_native_av_and_action_format() -> None:
             assert welcome["asr_configured"] is True
             assert welcome["external_asr_configured"] is True
 
-    # 4) Persistent planner with default DuplexSettings tracks configured default format & FPS.
+    # 4) Default AppSettings() uses single-brain duplex (aura_silent, skydive_17, 1.5 FPS).
+    default_cfg = AppSettings()
+    assert default_cfg.model.provider == "duplex"
+    assert default_cfg.duplex.profile == "aura_silent"
+    assert default_cfg.duplex.action_format == "skydive_17"
+    with TestClient(create_gateway_app(default_cfg)) as client:
+        health = client.get("/healthz").json()
+        assert health["provider"] == "duplex"
+        assert health["duplex_profile"] == "aura_silent"
+        assert health["action_format"] == "skydive_17"
+        assert health["native_audio_stream"] is True
+        assert health["video_stream_fps"] == 1.5
+        assert "duplex_mode" not in health
+        assert "duplex_modes" not in health
+        assert "grounding_model" not in health
+
+    # 4b) Persistent planner with default DuplexSettings tracks configured default format & FPS.
     default_duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
     expected_default_fmt = getattr(DuplexSettings(), "action_format", "json")
     expected_default_fps = float(getattr(DuplexSettings(), "video_stream_fps", 1.5))
@@ -2764,7 +2772,6 @@ async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             model="aura-r3-p0-mock",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             force_respond=True,
@@ -2972,7 +2979,6 @@ async def test_gateway_e2e_r3_p0_1_scroll_and_open_app_pointer_coord_invalidatio
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             model="aura-r3-scroll-mock",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             force_respond=True,
@@ -3247,7 +3253,6 @@ async def test_gateway_e2e_r3_p1_2_native_audio_steer_evicts_ws_and_preserves_st
             ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
             model="aura-r3-p1-mock",
             profile="aura_silent",
-            mode="single",
             action_format="skydive_17",
             persistent_session=True,
             native_audio_input=True,
