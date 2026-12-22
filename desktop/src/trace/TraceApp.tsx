@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStickToBottom } from "use-stick-to-bottom";
 import {
   MySkyHudClient,
   buildUiAuthHeaders,
@@ -151,11 +152,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
     }
   }
 
-  return order
-    .slice()
-    .reverse()
-    .map((rid) => byRun.get(rid)!)
-    .filter(Boolean);
+  return order.map((rid) => byRun.get(rid)!).filter(Boolean);
 }
 
 function actionKindClass(kind: string): string {
@@ -174,6 +171,10 @@ export function TraceApp() {
   const [copied, setCopied] = useState(false);
   const httpRef = useRef("");
   const tokenRef = useRef("");
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+    initial: "instant",
+    resize: "smooth",
+  });
 
   useEffect(() => {
     let disposed = false;
@@ -362,153 +363,171 @@ export function TraceApp() {
         </div>
       </header>
 
-      <main className="trace-body">
-        {runs.length === 0 ? (
-          <div className="trace-empty">
-            <strong>等待任务执行</strong>
-            <div>在右下角胶囊输入或说出一条指令后，这里会实时展示：</div>
-            <div>每一步模型返回的完整 JSON 动作、模型耗时、前景窗口，以及本地实际执行回执或拦截原因。</div>
-          </div>
-        ) : (
-          runs.map((run) => {
-            const stateBadge =
-              run.state === "running"
-                ? { cls: "running", label: "执行中" }
-                : run.state === "done"
-                  ? { cls: "ok", label: "已完成" }
-                  : run.state === "cancelled"
-                    ? { cls: "neutral", label: "已停止" }
-                    : { cls: "err", label: "未完成 / 失败" };
-
-            return (
-              <section key={run.runId} className="run-card">
-                <div className="run-head">
-                  <div className="run-goal-wrap">
-                    <div className="run-goal">{run.goal}</div>
-                    <div className="run-meta">
-                      <span>#{run.runId}</span>
-                      <span>{formatClock(run.startedAt)}</span>
-                      {run.duplexMode && (
-                        <span>{run.duplexMode === "dual" ? "双脑" : "单模"}</span>
-                      )}
-                      <span>{run.steps.length} 步</span>
-                      {typeof run.elapsedMs === "number" && (
-                        <span>{(run.elapsedMs / 1000).toFixed(2)} s</span>
-                      )}
-                    </div>
-                  </div>
-                  <span className={`pill ${stateBadge.cls}`}>{stateBadge.label}</span>
+      <div className="trace-body-wrap">
+        <main ref={scrollRef} className="trace-body">
+          <div ref={contentRef} className="trace-content">
+            {runs.length === 0 ? (
+              <div className="trace-empty">
+                <strong>等待任务执行</strong>
+                <div>在右下角胶囊输入或说出一条指令后，这里会实时展示：</div>
+                <div>
+                  每一步模型返回的完整 JSON 动作、模型耗时、前景窗口，以及本地实际执行回执或拦截原因。
                 </div>
+              </div>
+            ) : (
+              runs.map((run) => {
+                const stateBadge =
+                  run.state === "running"
+                    ? { cls: "running", label: "执行中" }
+                    : run.state === "done"
+                      ? { cls: "ok", label: "已完成" }
+                      : run.state === "cancelled"
+                        ? { cls: "neutral", label: "已停止" }
+                        : { cls: "err", label: "未完成 / 失败" };
 
-                <div className="step-list">
-                  {run.steps.length === 0 ? (
-                    <div className="step-row">
-                      <div className="step-receipt">
-                        {run.state === "running"
-                          ? "正在截屏并等待远端模型返回…"
-                          : "未收到任何模型动作（可能在发送前即被拦截或连接失败）"}
-                      </div>
-                    </div>
-                  ) : (
-                    run.steps.map((st) => {
-                      const rawAction = st.action || (st.raw ? { raw: st.raw } : null);
-                      const kindStr =
-                        typeof st.action?.action === "string"
-                          ? st.action.action
-                          : st.status === "error"
-                            ? "error"
-                            : "unknown";
-                      const stBadge =
-                        st.status === "ok"
-                          ? { cls: "ok", label: "已执行" }
-                          : st.status === "blocked"
-                            ? { cls: "warn", label: "已拦截" }
-                            : st.status === "denied"
-                              ? { cls: "warn", label: "已拒绝" }
-                              : st.status === "error"
-                                ? { cls: "err", label: "错误" }
-                                : { cls: "running", label: "执行中" };
-                      return (
-                        <div key={st.key} className="step-row">
-                          <div className="step-top">
-                            <span className="step-num">Step {st.step}</span>
-                            <span className={`step-kind ${actionKindClass(kindStr)}`}>
-                              {kindStr}
-                            </span>
-                            <span className={`pill ${stBadge.cls}`}>{stBadge.label}</span>
-                            {st.model && <span className="step-model">{st.model}</span>}
-                            {typeof st.modelLatencyMs === "number" && (
-                              <span className="step-model">{st.modelLatencyMs} ms</span>
-                            )}
-                          </div>
-                          {(st.windowApp || st.windowTitle) && (
-                            <div className="step-win">
-                              截屏前景：{st.windowApp || ""}
-                              {st.windowTitle && st.windowTitle !== st.windowApp
-                                ? ` · ${st.windowTitle}`
-                                : ""}
-                            </div>
+                return (
+                  <section key={run.runId} className="run-card">
+                    <div className="run-head">
+                      <div className="run-goal-wrap">
+                        <div className="run-goal">{run.goal}</div>
+                        <div className="run-meta">
+                          <span>#{run.runId}</span>
+                          <span>{formatClock(run.startedAt)}</span>
+                          {run.duplexMode && (
+                            <span>{run.duplexMode === "dual" ? "双脑" : "单模"}</span>
                           )}
-                          {rawAction && (
-                            <pre className="step-json">{JSON.stringify(rawAction, null, 2)}</pre>
-                          )}
-                          {st.detail && (
-                            <div
-                              className={`step-receipt ${
-                                st.status === "blocked" ||
-                                st.status === "denied" ||
-                                st.status === "error"
-                                  ? "err"
-                                  : ""
-                              }`}
-                            >
-                              <span>
-                                {st.status === "ok" ? "本地回执：" : "原因："}
-                                <code>{st.detail}</code>
-                                {humanizeNoticeText(st.detail, {
-                                  ok: st.status === "ok",
-                                  kind: st.status === "ok" ? "action" : "error",
-                                }) !== st.detail
-                                  ? `（${humanizeNoticeText(st.detail, {
-                                      ok: st.status === "ok",
-                                      kind: st.status === "ok" ? "action" : "error",
-                                    })}）`
-                                  : ""}
-                              </span>
-                              {typeof st.execLatencyMs === "number" && st.execLatencyMs > 0 && (
-                                <span>· {st.execLatencyMs} ms</span>
-                              )}
-                            </div>
+                          <span>{run.steps.length} 步</span>
+                          {typeof run.elapsedMs === "number" && (
+                            <span>{(run.elapsedMs / 1000).toFixed(2)} s</span>
                           )}
                         </div>
-                      );
-                    })
-                  )}
-                </div>
+                      </div>
+                      <span className={`pill ${stateBadge.cls}`}>{stateBadge.label}</span>
+                    </div>
 
-                {run.endReason && (
-                  <div className={`run-foot ${run.state === "failed" ? "err" : ""}`}>
-                    <span>
-                      结束说明：
-                      {humanizeNoticeText(run.endReason, {
-                        ok: run.state === "done",
-                        kind: run.state === "done" ? "done" : "error",
-                      }) || run.endReason}
-                      {humanizeNoticeText(run.endReason, {
-                        ok: run.state === "done",
-                        kind: run.state === "done" ? "done" : "error",
-                      }) !== run.endReason
-                        ? ` (${run.endReason})`
-                        : ""}
-                    </span>
-                    {run.endedAt && <span>{formatClock(run.endedAt)}</span>}
-                  </div>
-                )}
-              </section>
-            );
-          })
+                    <div className="step-list">
+                      {run.steps.length === 0 ? (
+                        <div className="step-row">
+                          <div className="step-receipt">
+                            {run.state === "running"
+                              ? "正在截屏并等待远端模型返回…"
+                              : "未收到任何模型动作（可能在发送前即被拦截或连接失败）"}
+                          </div>
+                        </div>
+                      ) : (
+                        run.steps.map((st) => {
+                          const rawAction = st.action || (st.raw ? { raw: st.raw } : null);
+                          const kindStr =
+                            typeof st.action?.action === "string"
+                              ? st.action.action
+                              : st.status === "error"
+                                ? "error"
+                                : "unknown";
+                          const stBadge =
+                            st.status === "ok"
+                              ? { cls: "ok", label: "已执行" }
+                              : st.status === "blocked"
+                                ? { cls: "warn", label: "已拦截" }
+                                : st.status === "denied"
+                                  ? { cls: "warn", label: "已拒绝" }
+                                  : st.status === "error"
+                                    ? { cls: "err", label: "错误" }
+                                    : { cls: "running", label: "执行中" };
+                          return (
+                            <div key={st.key} className="step-row">
+                              <div className="step-top">
+                                <span className="step-num">Step {st.step}</span>
+                                <span className={`step-kind ${actionKindClass(kindStr)}`}>
+                                  {kindStr}
+                                </span>
+                                <span className={`pill ${stBadge.cls}`}>{stBadge.label}</span>
+                                {st.model && <span className="step-model">{st.model}</span>}
+                                {typeof st.modelLatencyMs === "number" && (
+                                  <span className="step-model">{st.modelLatencyMs} ms</span>
+                                )}
+                              </div>
+                              {(st.windowApp || st.windowTitle) && (
+                                <div className="step-win">
+                                  截屏前景：{st.windowApp || ""}
+                                  {st.windowTitle && st.windowTitle !== st.windowApp
+                                    ? ` · ${st.windowTitle}`
+                                    : ""}
+                                </div>
+                              )}
+                              {rawAction && (
+                                <pre className="step-json">
+                                  {JSON.stringify(rawAction, null, 2)}
+                                </pre>
+                              )}
+                              {st.detail && (
+                                <div
+                                  className={`step-receipt ${
+                                    st.status === "blocked" ||
+                                    st.status === "denied" ||
+                                    st.status === "error"
+                                      ? "err"
+                                      : ""
+                                  }`}
+                                >
+                                  <span>
+                                    {st.status === "ok" ? "本地回执：" : "原因："}
+                                    <code>{st.detail}</code>
+                                    {humanizeNoticeText(st.detail, {
+                                      ok: st.status === "ok",
+                                      kind: st.status === "ok" ? "action" : "error",
+                                    }) !== st.detail
+                                      ? `（${humanizeNoticeText(st.detail, {
+                                          ok: st.status === "ok",
+                                          kind: st.status === "ok" ? "action" : "error",
+                                        })}）`
+                                      : ""}
+                                  </span>
+                                  {typeof st.execLatencyMs === "number" && st.execLatencyMs > 0 && (
+                                    <span>· {st.execLatencyMs} ms</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {run.endReason && (
+                      <div className={`run-foot ${run.state === "failed" ? "err" : ""}`}>
+                        <span>
+                          结束说明：
+                          {humanizeNoticeText(run.endReason, {
+                            ok: run.state === "done",
+                            kind: run.state === "done" ? "done" : "error",
+                          }) || run.endReason}
+                          {humanizeNoticeText(run.endReason, {
+                            ok: run.state === "done",
+                            kind: run.state === "done" ? "done" : "error",
+                          }) !== run.endReason
+                            ? ` (${run.endReason})`
+                            : ""}
+                        </span>
+                        {run.endedAt && <span>{formatClock(run.endedAt)}</span>}
+                      </div>
+                    )}
+                  </section>
+                );
+              })
+            )}
+          </div>
+        </main>
+        {!isAtBottom && runs.length > 0 && (
+          <button
+            type="button"
+            className="trace-jump-btn"
+            onClick={() => void scrollToBottom("smooth")}
+            title="回到底部并恢复自动下滑"
+          >
+            ↓ 回到最新
+          </button>
         )}
-      </main>
+      </div>
     </div>
   );
 }
