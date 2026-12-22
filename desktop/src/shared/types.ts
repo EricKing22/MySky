@@ -165,6 +165,7 @@ export interface MySkyDesktopBridge {
   copyText?: (text: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
+  setHudIgnoreMouse?: (ignore: boolean) => void;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;

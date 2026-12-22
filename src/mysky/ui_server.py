@@ -1758,6 +1758,14 @@ class UiControlHub:
             end_reason = _classify_end_reason_code(
                 completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
             )
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.end(
+                        run_id=run_id,
+                        completed=end_completed,
+                        steps=end_steps,
+                        reason_code=end_reason,
+                    )
             if run_id == self._run_id:
                 await self._broadcast_run_outcome(summary, last_ask)
         except asyncio.CancelledError:
@@ -1778,6 +1786,14 @@ class UiControlHub:
                     }
                 )
         finally:
+            if recorder is not None:
+                with contextlib.suppress(OSError):
+                    recorder.end(
+                        run_id=run_id,
+                        completed=end_completed,
+                        steps=end_steps,
+                        reason_code=end_reason,
+                    )
             with contextlib.suppress(Exception):
                 await self.record_trace_async(
                     {

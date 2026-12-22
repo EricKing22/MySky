@@ -527,3 +527,39 @@ export function computeHudLayout(params: {
   }
   return { expanded: false, width: 96, height: 50 };
 }
+
+export interface HudInteractiveRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export const HUD_POINTER_HIT_PAD_PX = 4;
+
+/**
+ * Hit-test pointer coordinates against visible HUD surfaces (`.ms-pill`, `.ms-sheet`)
+ * for the fixed transparent macOS HUD canvas. Includes a tight 4px halo inside stage
+ * padding so rapid cursor entry disables click-through before mousedown lands.
+ */
+export function isPointInHudRegions(
+  clientX: number,
+  clientY: number,
+  rects: readonly HudInteractiveRect[],
+  padPx: number = HUD_POINTER_HIT_PAD_PX,
+): boolean {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  const pad = Number.isFinite(padPx) ? Math.max(0, padPx) : 0;
+  for (const r of rects) {
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    if (
+      clientX >= r.left - pad &&
+      clientX <= r.right + pad &&
+      clientY >= r.top - pad &&
+      clientY <= r.bottom + pad
+    ) {
+      return true;
+    }
+  }
+  return false;
+}

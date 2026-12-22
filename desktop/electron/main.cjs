@@ -25,6 +25,8 @@ const DATA_DIR = ENV_DATA_DIR
 const MARGIN_EDGE = 20;
 const CAPSULE_W = 96;
 const CAPSULE_H = 50;
+const HUD_CANVAS_W = 392;
+const HUD_CANVAS_H = 300;
 const UI_TOKEN_HEADER = "x-mysky-ui-token";
 
 try {
@@ -48,6 +50,8 @@ const shell = {
   pinned: true,
   tracePinned: true,
   expanded: false,
+  hudFixedCanvas: false,
+  hudIgnoreMouse: false,
   stoleAppFocus: false,
   clientFocusEpoch: 0,
   anchorRight: 0,
@@ -295,11 +299,33 @@ function currentWorkArea() {
   return display.workArea;
 }
 
+function applyHudIgnoreMouse(ignore, opts) {
+  const next = Boolean(ignore);
+  if (!shell.hud || shell.hud.isDestroyed() || !shell.hudFixedCanvas) {
+    shell.hudIgnoreMouse = false;
+    return;
+  }
+  const force = Boolean(opts && opts.force);
+  if (!force && shell.hudIgnoreMouse === next) return;
+  shell.hudIgnoreMouse = next;
+  if (typeof shell.hud.setIgnoreMouseEvents === "function") {
+    if (next) {
+      shell.hud.setIgnoreMouseEvents(true, { forward: true });
+    } else {
+      shell.hud.setIgnoreMouseEvents(false);
+    }
+  }
+}
+
 function placeHudAnchored(width, height) {
   if (!shell.hud || shell.hud.isDestroyed()) return;
   const area = currentWorkArea();
-  const targetW = clampNumber(Math.round(width), 96, Math.min(460, area.width - 24));
-  const targetH = clampNumber(Math.round(height), 40, Math.min(440, area.height - 24));
+  const maxW = Math.max(CAPSULE_W, Math.min(460, area.width - 24));
+  const maxH = Math.max(CAPSULE_H, Math.min(440, area.height - 24));
+  const minW = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_W, maxW) : CAPSULE_W;
+  const minH = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
+  const targetW = clampNumber(Math.round(Math.max(width, minW)), minW, maxW);
+  const targetH = clampNumber(Math.round(Math.max(height, minH)), minH, maxH);
   const left = clampNumber(
     Math.round(shell.anchorRight - targetW),
     area.x + 8,
@@ -340,12 +366,22 @@ function createHudWindow() {
   shell.anchorBottom = area.y + area.height - MARGIN_EDGE;
   shell.clientFocusEpoch = 0;
   shell.expanded = false;
+  shell.hudFixedCanvas = false;
+  shell.hudIgnoreMouse = false;
+
+  const protoHasClickThrough =
+    process.platform === "darwin" &&
+    typeof BrowserWindow.prototype?.setIgnoreMouseEvents === "function";
+  const maxW = Math.max(CAPSULE_W, Math.min(460, area.width - 24));
+  const maxH = Math.max(CAPSULE_H, Math.min(440, area.height - 24));
+  const initialW = protoHasClickThrough ? Math.min(HUD_CANVAS_W, maxW) : CAPSULE_W;
+  const initialH = protoHasClickThrough ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
 
   const win = new BrowserWindow({
-    width: CAPSULE_W,
-    height: CAPSULE_H,
-    x: shell.anchorRight - CAPSULE_W,
-    y: shell.anchorBottom - CAPSULE_H,
+    width: initialW,
+    height: initialH,
+    x: clampNumber(shell.anchorRight - initialW, area.x + 8, area.x + area.width - initialW - 8),
+    y: clampNumber(shell.anchorBottom - initialH, area.y + 8, area.y + area.height - initialH - 8),
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -381,13 +417,28 @@ function createHudWindow() {
   lockWindowNavigation(win);
 
   win.once("ready-to-show", () => {
-    if (!win.isDestroyed()) win.showInactive();
+    if (!win.isDestroyed()) {
+      win.showInactive();
+      if (shell.hudFixedCanvas) {
+        applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+      }
+    }
   });
   win.on("closed", () => {
     shell.hud = null;
+    shell.hudFixedCanvas = false;
+    shell.hudIgnoreMouse = false;
   });
 
   shell.hud = win;
+  shell.hudFixedCanvas =
+    process.platform === "darwin" && typeof win.setIgnoreMouseEvents === "function";
+  if (shell.hudFixedCanvas) {
+    if (!protoHasClickThrough) {
+      placeHudAnchored(HUD_CANVAS_W, HUD_CANVAS_H);
+    }
+    applyHudIgnoreMouse(true, { force: true });
+  }
   win.loadURL(`${shell.daemonOrigin}/hud.html`);
 }
 
@@ -585,6 +636,9 @@ function releaseHudFocus() {
         if (typeof shell.hud.showInactive === "function") {
           shell.hud.showInactive();
         }
+        if (shell.hudFixedCanvas) {
+          applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+        }
         if (
           traceVisible &&
           shell.tracePinned &&
@@ -682,6 +736,11 @@ function registerIpcEndpoints() {
     return applyHudLayout(layout);
   });
 
+  ipcMain.on("hud:set-ignore-mouse", (event, ignore) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    applyHudIgnoreMouse(Boolean(ignore));
+  });
+
   ipcMain.on("hud:move-by", (event, delta) => {
     if (!isAuthorizedIpc(event, shell.hud) || !delta || typeof delta !== "object") return;
     const dx = Number(delta.dx) || 0;
@@ -690,13 +749,13 @@ function registerIpcEndpoints() {
     const area = currentWorkArea();
     const nextX = clampNumber(
       Math.round(bounds.x + dx),
-      area.x + 6,
-      area.x + area.width - bounds.width - 6,
+      area.x + 8,
+      area.x + area.width - bounds.width - 8,
     );
     const nextY = clampNumber(
       Math.round(bounds.y + dy),
-      area.y + 6,
-      area.y + area.height - bounds.height - 6,
+      area.y + 8,
+      area.y + area.height - bounds.height - 8,
     );
     shell.hud.setPosition(nextX, nextY, false);
     shell.anchorRight = nextX + bounds.width;
@@ -779,7 +838,25 @@ function registerIpcEndpoints() {
         },
       },
     );
-    Menu.buildFromTemplate(items).popup({ window: shell.hud });
+    Menu.buildFromTemplate(items).popup({
+      window: shell.hud,
+      callback: () => {
+        if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
+        if (
+          typeof screen.getCursorScreenPoint !== "function" ||
+          typeof shell.hud.getBounds !== "function"
+        ) {
+          return;
+        }
+        const pt = screen.getCursorScreenPoint();
+        const b = shell.hud.getBounds();
+        const inside =
+          pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
+        if (!inside) {
+          applyHudIgnoreMouse(true);
+        }
+      },
+    });
   });
 
   ipcMain.on("hud:open-trace", (event) => {

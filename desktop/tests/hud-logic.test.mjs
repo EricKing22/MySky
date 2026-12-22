@@ -37,6 +37,7 @@ import {
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
   HUD_MOTION_TIMINGS,
+  isPointInHudRegions,
   joinUtteranceParts,
   mergeUtteranceChunk,
   rememberBoundedId,
@@ -2238,4 +2239,254 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
   // Regression guard: createHudWindow resets clientFocusEpoch so recreated HUD accepts epoch 1.
   const mainCjs = readSrc("../electron/main.cjs");
   assert.ok(mainCjs.includes("shell.clientFocusEpoch = 0;"));
+});
+
+test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and toggles click-through safely", async () => {
+  // 1) Pure pointer hit-test helper for interactive HUD regions.
+  const regions = [
+    { left: 310, top: 256, right: 386, bottom: 294 }, // compact pill
+    { left: 10, top: 180, right: 386, bottom: 248 }, // sheet
+    { left: 0, top: 0, right: 0, bottom: 0 }, // hidden empty rect
+  ];
+  assert.equal(isPointInHudRegions(350, 275, regions), true);
+  assert.equal(isPointInHudRegions(306, 275, regions), true); // inside 4px entry halo
+  assert.equal(isPointInHudRegions(305, 275, regions), false); // transparent canvas
+  assert.equal(isPointInHudRegions(120, 40, regions), false);
+  assert.equal(isPointInHudRegions(200, 210, regions), true); // inside sheet
+  assert.equal(isPointInHudRegions(Number.NaN, 275, regions), false);
+
+  // 2) Electron main.cjs on darwin with setIgnoreMouseEvents keeps fixed 392x300 canvas.
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+  const trace = [];
+  const handlers = {};
+  const winEvents = {};
+  let boot;
+  let hudWin = null;
+  let bounds = null;
+  let cursorPoint = { x: 100, y: 100 };
+  let menuCallback = null;
+
+  const electron = {
+    app: {
+      setPath() {},
+      focus(opts) {
+        trace.push(["app.focus", opts]);
+      },
+      hide() {
+        trace.push(["app.hide"]);
+      },
+      whenReady() {
+        return {
+          then(fn) {
+            return {
+              catch(err) {
+                boot = fn().catch(err);
+              },
+            };
+          },
+        };
+      },
+      on() {},
+      quit() {},
+    },
+    screen: {
+      getPrimaryDisplay: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getDisplayMatching: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getCursorScreenPoint: () => ({ ...cursorPoint }),
+    },
+    dialog: { showErrorBox() {} },
+    globalShortcut: { register: () => true },
+    Menu: {
+      buildFromTemplate: () => ({
+        popup(opts) {
+          menuCallback = opts?.callback ?? null;
+        },
+      }),
+    },
+    ipcMain: {
+      handle(k, fn) {
+        handlers[k] = fn;
+      },
+      on(k, fn) {
+        handlers[k] = fn;
+      },
+    },
+    BrowserWindow: class {
+      constructor(opts) {
+        hudWin = this;
+        bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        this.webContents = {
+          mainFrame: {},
+          send() {},
+          focus() {
+            trace.push(["wc.focus"]);
+          },
+          setWindowOpenHandler() {},
+          on() {},
+        };
+      }
+      isDestroyed() {
+        return false;
+      }
+      getBounds() {
+        return { ...bounds };
+      }
+      setBounds(next) {
+        bounds = { ...next };
+        trace.push(["hud.setBounds", next.x, next.y, next.width, next.height]);
+      }
+      setPosition(x, y) {
+        bounds = { ...bounds, x, y };
+        trace.push(["hud.setPosition", x, y]);
+      }
+      setIgnoreMouseEvents(ignore, opts) {
+        trace.push(["hud.setIgnoreMouseEvents", ignore, Boolean(opts?.forward)]);
+      }
+      setFocusable(v) {
+        trace.push(["hud.setFocusable", v]);
+      }
+      show() {
+        trace.push(["hud.show"]);
+      }
+      showInactive() {
+        trace.push(["hud.showInactive"]);
+      }
+      focus() {
+        trace.push(["hud.focus"]);
+      }
+      blur() {
+        trace.push(["hud.blur"]);
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setContentProtection() {}
+      loadURL(u) {
+        this.webContents.mainFrame.url = u;
+      }
+      once(evName, fn) {
+        winEvents[evName] = fn;
+      }
+      on() {}
+    },
+  };
+  const modules = {
+    electron,
+    "node:path": path,
+    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:net": {
+      createServer: () => ({
+        unref() {},
+        on() {},
+        listen(_p, _h, cb) {
+          cb();
+        },
+        address: () => ({ port: 8000 }),
+        close: (cb) => cb?.(),
+      }),
+    },
+    "node:fs": { mkdirSync() {}, existsSync: () => false },
+    "node:http": {
+      request: () => ({ on() {}, end() {} }),
+      get(_u, _o, cb) {
+        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        cb({
+          statusCode: 200,
+          on(k, fn) {
+            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+            if (k === "end") fn();
+          },
+        });
+        return { on() {} };
+      },
+    },
+  };
+  vm.runInNewContext(source, {
+    require: (k) => modules[k],
+    process: {
+      env: {
+        MYSKY_VIRTUAL: "1",
+        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+        MYSKY_UI_TOKEN: "tok",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
+      },
+      platform: "darwin",
+    },
+    console: { log() {}, error() {} },
+    __dirname: "/fixture/desktop/electron",
+    URL,
+    Buffer,
+    setTimeout,
+  });
+  await boot;
+
+  // Initial fixed canvas is anchored bottom-right at 392x300 with click-through enabled.
+  assert.deepEqual(bounds, { x: 1058, y: 560, width: 392, height: 300 });
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // ready-to-show shows inactive and re-asserts click-through.
+  trace.length = 0;
+  winEvents["ready-to-show"]?.();
+  assert.deepEqual(trace, [
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
+
+  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
+
+  // Unauthorized sender cannot toggle click-through.
+  trace.length = 0;
+  handlers["hud:set-ignore-mouse"](badEv, false);
+  assert.deepEqual(trace, []);
+
+  // Hovering pill disables click-through (deduplicated).
+  handlers["hud:set-ignore-mouse"](ev, false);
+  handlers["hud:set-ignore-mouse"](ev, false);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+
+  // Expanding makes ZERO setBounds calls while stealing focus cleanly.
+  trace.length = 0;
+  assert.equal(
+    handlers["hud:set-layout-async"](ev, {
+      expanded: true,
+      width: 392,
+      height: 90,
+      focus: true,
+      epoch: 1,
+    }),
+    true,
+  );
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+  assert.ok(trace.some((t) => t[0] === "app.focus"));
+
+  // Collapsing back to compact makes ZERO setBounds calls and re-applies click-through after showInactive.
+  handlers["hud:set-ignore-mouse"](ev, true);
+  trace.length = 0;
+  assert.equal(
+    handlers["hud:set-layout-async"](ev, {
+      expanded: false,
+      width: 96,
+      height: 50,
+      releaseFocus: true,
+      epoch: 2,
+    }),
+    true,
+  );
+  assert.equal(trace.some((t) => t[0] === "hud.setBounds"), false);
+  assert.deepEqual(trace, [
+    ["hud.blur"],
+    ["hud.setFocusable", false],
+    ["app.hide"],
+    ["hud.showInactive"],
+    ["hud.setIgnoreMouseEvents", true, true],
+  ]);
+
+  // Native context menu dismissal restores click-through if cursor moved outside HUD bounds.
+  handlers["hud:set-ignore-mouse"](ev, false);
+  trace.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
+  cursorPoint = { x: 100, y: 100 };
+  menuCallback?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
 });

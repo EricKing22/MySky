@@ -23,6 +23,7 @@ import {
   deriveHudVisualTone,
   formatNativeAvCapability,
   HUD_MOTION_TIMINGS,
+  isPointInHudRegions,
   rememberBoundedId,
 } from "./hudHelpers";
 import { HudPill } from "./HudPill";
@@ -76,6 +77,8 @@ export function HudApp() {
   const pendingDuplexModeRef = useRef<DuplexMode | null>(null);
   const lastLayoutRef = useRef<{ expanded: boolean; width: number; height: number } | null>(null);
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0 });
+  const hudIgnoreMouseRef = useRef<boolean | null>(true);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const idleNoticeTimerRef = useRef<number | null>(null);
   const clearBargeInRef = useRef<() => void>(() => {});
@@ -100,6 +103,37 @@ export function HudApp() {
       speakText(text, Boolean(settingsRef.current?.voice_tts), setSpeakingState);
     },
     [setSpeakingState],
+  );
+
+  const setHudMouseIgnore = useCallback((ignore: boolean) => {
+    const desktop = window.myskyDesktop;
+    if (!desktop?.setHudIgnoreMouse) return;
+    if (hudIgnoreMouseRef.current === ignore) return;
+    hudIgnoreMouseRef.current = ignore;
+    desktop.setHudIgnoreMouse(ignore);
+  }, []);
+
+  const syncMousePassthrough = useCallback(
+    (clientX?: number, clientY?: number) => {
+      if (!window.myskyDesktop?.setHudIgnoreMouse) return;
+      if (dragRef.current.active) {
+        setHudMouseIgnore(false);
+        return;
+      }
+      const pt =
+        typeof clientX === "number" && typeof clientY === "number"
+          ? { x: clientX, y: clientY }
+          : lastPointerRef.current;
+      if (!pt || !stackRef.current) {
+        setHudMouseIgnore(true);
+        return;
+      }
+      const rects = Array.from(stackRef.current.querySelectorAll(".ms-pill, .ms-sheet")).map(
+        (el) => el.getBoundingClientRect(),
+      );
+      setHudMouseIgnore(!isPointInHudRegions(pt.x, pt.y, rects));
+    },
+    [setHudMouseIgnore],
   );
 
   const clearShrinkTimer = useCallback(() => {
@@ -264,11 +298,12 @@ export function HudApp() {
         lastLayoutRef.current = target;
         desktop?.setHudLayout({ ...target, releaseFocus: true, epoch });
         desktop?.releaseFocus({ epoch });
+        syncMousePassthrough();
         return;
       }
 
       // Keep the expanded transparent canvas open while the pill glides smoothly back to
-      // collapsed width, then shrink bounds and yield macOS focus once the transition settles.
+      // collapsed width, then update click-through and yield macOS focus once settled.
       pendingShrinkRef.current = true;
       shrinkTimerRef.current = window.setTimeout(() => {
         shrinkTimerRef.current = null;
@@ -280,6 +315,7 @@ export function HudApp() {
         ) {
           return;
         }
+        syncMousePassthrough();
         const target = computeHudLayout({
           isOpen: false,
           isCollapsedActive: hasCollapsedActiveRef.current,
@@ -294,7 +330,7 @@ export function HudApp() {
         }
       }, releaseDelayMs);
     },
-    [clearDomFocusTimer, clearExpandRaf, clearShrinkTimer],
+    [clearDomFocusTimer, clearExpandRaf, clearShrinkTimer, syncMousePassthrough],
   );
 
   const clearToast = useCallback(() => {
@@ -604,8 +640,10 @@ export function HudApp() {
 
   useLayoutEffect(() => {
     syncLayout();
+    syncMousePassthrough();
   }, [
     syncLayout,
+    syncMousePassthrough,
     notice,
     voiceHint,
     toastText,
@@ -617,6 +655,42 @@ export function HudApp() {
     status?.video_stream_fps,
     bargeInActive,
   ]);
+
+  useEffect(() => {
+    if (!window.myskyDesktop?.setHudIgnoreMouse) return;
+    const onPointerTrack = (ev: MouseEvent) => {
+      lastPointerRef.current = { x: ev.clientX, y: ev.clientY };
+      syncMousePassthrough(ev.clientX, ev.clientY);
+    };
+    const onPointerLeave = () => {
+      lastPointerRef.current = null;
+      syncMousePassthrough();
+    };
+    const onPointerCancel = () => {
+      dragRef.current.active = false;
+      dragRef.current.moved = false;
+      syncMousePassthrough();
+    };
+    const onWindowBlur = () => {
+      hudIgnoreMouseRef.current = null;
+    };
+    window.addEventListener("mousemove", onPointerTrack, { passive: true });
+    window.addEventListener("pointermove", onPointerTrack, { passive: true });
+    window.addEventListener("pointerdown", onPointerTrack, { passive: true });
+    window.addEventListener("pointerup", onPointerTrack, { passive: true });
+    window.addEventListener("pointercancel", onPointerCancel, { passive: true });
+    window.addEventListener("blur", onWindowBlur);
+    document.documentElement.addEventListener("mouseleave", onPointerLeave, { passive: true });
+    return () => {
+      window.removeEventListener("mousemove", onPointerTrack);
+      window.removeEventListener("pointermove", onPointerTrack);
+      window.removeEventListener("pointerdown", onPointerTrack);
+      window.removeEventListener("pointerup", onPointerTrack);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      document.documentElement.removeEventListener("mouseleave", onPointerLeave);
+    };
+  }, [syncMousePassthrough]);
 
   useEffect(() => {
     if (!isOpen || !stackRef.current || typeof ResizeObserver === "undefined") return;
@@ -894,6 +968,9 @@ export function HudApp() {
 
   const openMenu = (e?: React.MouseEvent) => {
     e?.preventDefault();
+    // Native menu dismissal can restore click-through in main.cjs while pointer is outside;
+    // force the next pointer event to re-sync authoritative state.
+    hudIgnoreMouseRef.current = null;
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
@@ -904,6 +981,7 @@ export function HudApp() {
   const onDragStart = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("button, input, form")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    setHudMouseIgnore(false);
     dragRef.current = {
       active: true,
       moved: false,
@@ -938,6 +1016,8 @@ export function HudApp() {
     const moved = dragRef.current.moved;
     dragRef.current.active = false;
     dragRef.current.moved = false;
+    lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    syncMousePassthrough(e.clientX, e.clientY);
     if (!moved) onClick?.();
   };
 
@@ -1012,6 +1092,7 @@ export function HudApp() {
       <div
         ref={stackRef}
         className="ms-stack"
+        onTransitionEnd={() => syncMousePassthrough()}
         title={isOpen && nativeAvCapability ? nativeAvCapability.title : undefined}
       >
         {isOpen && !confirmReq && nativeAvCapability && (
