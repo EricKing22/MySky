@@ -1,9 +1,10 @@
 :root {
   color-scheme: dark;
-  --bg: #14161c;
+  --bg: #13151b;
   --surface: rgba(255, 255, 255, 0.045);
   --surface-hover: rgba(255, 255, 255, 0.075);
-  --border: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.095);
+  --border-hover: rgba(255, 255, 255, 0.19);
   --text: #f4f6fa;
   --muted: rgba(255, 255, 255, 0.62);
   --green: #34d399;
@@ -22,7 +23,7 @@ body,
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--bg);
+  background: transparent;
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
@@ -31,6 +32,13 @@ body,
   height: 100%;
   display: flex;
   flex-direction: column;
+  background:
+    radial-gradient(100% 34% at 50% 0%, rgba(255, 255, 255, 0.055) 0%, transparent 65%),
+    var(--bg);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  overflow: hidden;
 }
 
 header {
@@ -52,6 +60,7 @@ header {
 header strong {
   font-size: 14px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .header-sub {
@@ -74,11 +83,20 @@ header strong {
   background: transparent;
   color: var(--muted);
   cursor: pointer;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring);
 }
 
 .window-controls button:hover {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.window-controls button:active {
+  transform: scale(0.92);
+  transition-duration: var(--ms-dur-press);
 }
 
 .content {
@@ -87,7 +105,7 @@ header strong {
   padding: 18px 20px 24px;
 }
 
-.content fieldset {
+.content > fieldset {
   border: none;
   margin: 0;
   padding: 0;
@@ -132,6 +150,7 @@ header strong {
   gap: 6px;
   font-size: 11.5px;
   color: var(--muted);
+  transition: color var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
 .conn-pill i {
@@ -139,6 +158,9 @@ header strong {
   height: 6px;
   border-radius: 50%;
   background: var(--amber);
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-reveal) var(--ms-ease-quart);
 }
 
 .conn-pill.ok {
@@ -147,6 +169,7 @@ header strong {
 
 .conn-pill.ok i {
   background: var(--green);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.56);
 }
 
 .mode-cards {
@@ -156,6 +179,7 @@ header strong {
 }
 
 .mode-card {
+  position: relative;
   text-align: left;
   padding: 13px 14px;
   border-radius: 13px;
@@ -166,21 +190,63 @@ header strong {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  transition: background 140ms ease, border-color 140ms ease;
+  transition:
+    background var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-reveal) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring);
+}
+
+.mode-card::after {
+  content: "";
+  position: absolute;
+  top: 13px;
+  right: 13px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffffff;
+  opacity: 0;
+  transform: scale(0.5);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.52);
+  transition:
+    opacity var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-reveal) var(--ms-ease-spring);
 }
 
 .mode-card:hover {
   background: var(--surface-hover);
+  border-color: var(--border-hover);
+}
+
+.mode-card:active {
+  transform: scale(0.986);
+  transition-duration: var(--ms-dur-press);
+}
+
+.mode-card:focus-visible,
+.dev-summary:focus-visible,
+.btn:focus-visible,
+.window-controls button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
 }
 
 .mode-card.active {
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.05) 100%);
-  border-color: rgba(255, 255, 255, 0.38);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.045) 100%);
+  border-color: rgba(255, 255, 255, 0.36);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.mode-card.active::after {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .mode-name {
   font-size: 14px;
   font-weight: 600;
+  padding-right: 14px;
 }
 
 .mode-desc {
@@ -203,6 +269,19 @@ header strong {
   gap: 14px;
   padding: 12px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  transition: background-color var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+label.pref-row {
+  cursor: pointer;
+}
+
+label.pref-row:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.pref-row.conditional {
+  animation: settingsRowIn var(--ms-dur-reveal) var(--ms-ease-quart) both;
 }
 
 .pref-row:last-child {
@@ -225,6 +304,17 @@ header strong {
   color: var(--muted);
 }
 
+.pref-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  color: #a7f3d0;
+  flex-shrink: 0;
+}
+
 .pref-select {
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -233,8 +323,24 @@ header strong {
   padding: 6px 10px;
   font-size: 12.5px;
   outline: none;
+  cursor: pointer;
+  transition:
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
+.pref-select:hover {
+  border-color: var(--border-hover);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.pref-select:focus {
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.07);
+}
+
+/* Tactile damped-spring switch */
 .ios-switch {
   position: relative;
   display: inline-flex;
@@ -255,8 +361,11 @@ header strong {
   position: absolute;
   inset: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.2);
-  transition: background 160ms ease;
+  background: rgba(255, 255, 255, 0.19);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  transition:
+    background-color var(--ms-dur-reveal) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
 .ios-track::after {
@@ -266,31 +375,108 @@ header strong {
   left: 2px;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
+  border-radius: 999px;
   background: #ffffff;
-  transition: transform 160ms ease;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+  transition:
+    transform 240ms var(--ms-ease-spring),
+    width 130ms var(--ms-ease-quart);
+}
+
+.ios-switch:active .ios-track::after {
+  width: 21px;
 }
 
 .ios-switch input:checked + .ios-track {
   background: var(--green);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
 }
 
 .ios-switch input:checked + .ios-track::after {
   transform: translateX(16px);
 }
 
+.ios-switch:active input:checked + .ios-track::after {
+  transform: translateX(13px);
+}
+
+.ios-switch input:focus-visible + .ios-track {
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.28);
+}
+
+/* Smooth CSS-Grid accordion for developer & connection settings */
 .dev-drawer {
   border-radius: 13px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.025);
+  overflow: hidden;
+  transition: border-color var(--ms-dur-reveal) var(--ms-ease-quart);
 }
 
-.dev-drawer summary {
+.dev-drawer.open {
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.dev-summary {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 12px 14px;
+  border: none;
+  background: transparent;
+  font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--muted);
+  text-align: left;
   cursor: pointer;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+.dev-summary:hover {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+}
+
+.dev-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition:
+    transform var(--ms-dur-reveal) var(--ms-ease-out),
+    color var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+.dev-drawer.open .dev-chevron {
+  transform: rotate(90deg);
+  color: var(--text);
+}
+
+.dev-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--ms-dur-morph) var(--ms-ease-out),
+    opacity var(--ms-dur-reveal) var(--ms-ease-quart);
+}
+
+.dev-drawer.open .dev-collapse {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.dev-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.dev-fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
 }
 
 .dev-body {
@@ -321,6 +507,20 @@ header strong {
   padding: 8px 10px;
   font-size: 12.5px;
   outline: none;
+  transition:
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-micro) var(--ms-ease-quart);
+}
+
+.field input:hover:not(:disabled) {
+  border-color: var(--border-hover);
+}
+
+.field input:focus {
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(0, 0, 0, 0.36);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.07);
 }
 
 .field-grid {
@@ -332,6 +532,7 @@ header strong {
 .probe-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   font-size: 12px;
 }
@@ -346,10 +547,40 @@ footer {
   flex-shrink: 0;
 }
 
-footer [role="status"] {
+.footer-status {
   margin-right: auto;
   font-size: 12px;
   color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.footer-status.is-dirty {
+  animation: settingsStatusIn var(--ms-dur-reveal) var(--ms-ease-quart) both;
+}
+
+.status-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  animation: settingsStatusIn var(--ms-dur-reveal) var(--ms-ease-quart) both;
+}
+
+.status-feedback i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-feedback.ok i {
+  background: var(--green);
+  animation: settingsOkPulse var(--ms-dur-pulse) var(--ms-ease-quart) both;
+}
+
+.status-feedback.error i {
+  background: var(--red);
 }
 
 .ok {
@@ -369,20 +600,117 @@ footer [role="status"] {
   font-size: 12.5px;
   font-weight: 550;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    opacity var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring);
 }
 
 .btn:hover:not(:disabled) {
   background: var(--surface-hover);
+  border-color: var(--border-hover);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: var(--ms-dur-press);
 }
 
 .btn.primary {
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.94);
   color: #14161c;
   border-color: transparent;
 }
 
+.btn.primary:hover:not(:disabled) {
+  background: #ffffff;
+}
+
 .btn.primary:disabled,
 .btn:disabled {
-  opacity: 0.4;
+  opacity: 0.38;
   cursor: not-allowed;
+}
+
+.btn-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  border-top-color: #ffffff;
+  animation: settingsSpin 0.78s linear infinite;
+  flex-shrink: 0;
+}
+
+.btn-spinner.dark {
+  border-color: rgba(20, 22, 28, 0.24);
+  border-top-color: #14161c;
+}
+
+@keyframes settingsRowIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes settingsStatusIn {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes settingsOkPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+  }
+  35% {
+    box-shadow: 0 0 0 5px rgba(52, 211, 153, 0.16);
+  }
+  100% {
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.45);
+  }
+}
+
+@keyframes settingsSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-card,
+  .mode-card::after,
+  .ios-track,
+  .ios-track::after,
+  .dev-drawer,
+  .dev-chevron,
+  .dev-collapse,
+  .field input,
+  .pref-select,
+  .btn,
+  .window-controls button {
+    transition-duration: 1ms;
+  }
+  .pref-row.conditional,
+  .footer-status.is-dirty,
+  .status-feedback,
+  .status-feedback.ok i {
+    animation: none;
+  }
 }

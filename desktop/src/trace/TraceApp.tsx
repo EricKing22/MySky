@@ -10,6 +10,7 @@ import type { DuplexMode, HudStatus, TraceEvent, UiSettings } from "../shared/ty
 
 interface StepView {
   key: string;
+  firstEventId: number;
   step: number;
   actionId: string;
   model: string;
@@ -26,6 +27,7 @@ interface StepView {
 
 interface RunView {
   runId: number;
+  firstEventId: number;
   goal: string;
   duplexMode?: DuplexMode;
   startedAt: number;
@@ -57,6 +59,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
     if (!run) {
       run = {
         runId: rid,
+        firstEventId: ev.id,
         goal: ev.goal || "(未记录指令)",
         duplexMode: ev.duplex_mode,
         startedAt: ev.ts_ms,
@@ -81,6 +84,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
       const actionId = ev.action_id || `step-${stepNum}`;
       run.steps.push({
         key: `${run.runId}-${actionId}-${ev.id}`,
+        firstEventId: ev.id,
         step: stepNum,
         actionId,
         model: ev.model || "",
@@ -104,6 +108,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
       if (!target) {
         target = {
           key: `${run.runId}-${actionId}-${ev.id}`,
+          firstEventId: ev.id,
           step: stepNum,
           actionId,
           model: ev.model || "",
@@ -129,6 +134,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
       const stepNum = ev.step ?? run.steps.length + 1;
       run.steps.push({
         key: `${run.runId}-err-${ev.id}`,
+        firstEventId: ev.id,
         step: stepNum,
         actionId: `err-${ev.id}`,
         model: ev.model || "",
@@ -171,6 +177,8 @@ export function TraceApp() {
   const [copied, setCopied] = useState(false);
   const httpRef = useRef("");
   const tokenRef = useRef("");
+  const initialMaxEventIdRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
     initial: "instant",
     resize: "smooth",
@@ -198,14 +206,23 @@ export function TraceApp() {
         if (res.ok && !disposed) {
           const data = (await res.json()) as { events?: TraceEvent[]; status?: HudStatus };
           if (Array.isArray(data.events)) {
+            const maxId = data.events.reduce((acc, item) => Math.max(acc, item.id), 0);
+            initialMaxEventIdRef.current = maxId;
             setEvents(data.events);
+          } else {
+            initialMaxEventIdRef.current = 0;
           }
           if (data.status) {
             setStatus(data.status);
           }
+        } else if (!disposed) {
+          initialMaxEventIdRef.current = 0;
         }
       } catch {
         // Ignore initial fetch errors; WS reconnect will follow.
+        if (!disposed) {
+          initialMaxEventIdRef.current = 0;
+        }
       }
 
       client = new MySkyHudClient(
@@ -239,7 +256,10 @@ export function TraceApp() {
             });
           },
           onTraceCleared: () => {
-            if (!disposed) setEvents([]);
+            if (!disposed) {
+              initialMaxEventIdRef.current = 0;
+              setEvents([]);
+            }
           },
         },
         uiToken,
@@ -250,6 +270,10 @@ export function TraceApp() {
     void init();
     return () => {
       disposed = true;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
       client?.disconnect();
     };
   }, []);
@@ -264,6 +288,7 @@ export function TraceApp() {
         method: "DELETE",
         headers: buildUiAuthHeaders(tokenRef.current),
       });
+      initialMaxEventIdRef.current = 0;
       setEvents([]);
     } catch {
       // ignore
@@ -282,8 +307,14 @@ export function TraceApp() {
         ok = true;
       }
       if (ok) {
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1600);
+        copiedTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copiedTimerRef.current = null;
+        }, 1600);
       }
     } catch {
       // ignore
@@ -306,6 +337,8 @@ export function TraceApp() {
 
   const currentMode = settings?.duplex_mode || status?.duplex_mode || "single";
   const isRunning = Boolean(status?.active);
+  const showJump = !isAtBottom && runs.length > 0;
+  const freshThreshold = initialMaxEventIdRef.current;
 
   return (
     <div className="trace-shell">
@@ -326,11 +359,11 @@ export function TraceApp() {
           </button>
           <button
             type="button"
-            className="trace-btn"
+            className={`trace-btn ${copied ? "copied" : ""}`}
             onClick={() => void handleCopyAll()}
             disabled={events.length === 0}
           >
-            {copied ? "已复制" : "复制 JSON"}
+            {copied ? "✓ 已复制" : "复制 JSON"}
           </button>
           <button
             type="button"
@@ -385,8 +418,12 @@ export function TraceApp() {
                         ? { cls: "neutral", label: "已停止" }
                         : { cls: "err", label: "未完成 / 失败" };
 
+                const isFreshRun = freshThreshold !== null && run.firstEventId > freshThreshold;
                 return (
-                  <section key={run.runId} className="run-card">
+                  <section
+                    key={run.runId}
+                    className={`run-card${isFreshRun ? " is-fresh" : ""}${run.state === "running" ? " is-running" : ""}`}
+                  >
                     <div className="run-head">
                       <div className="run-goal-wrap">
                         <div className="run-goal">{run.goal}</div>
@@ -433,8 +470,13 @@ export function TraceApp() {
                                   : st.status === "error"
                                     ? { cls: "err", label: "错误" }
                                     : { cls: "running", label: "执行中" };
+                          const isFreshStep =
+                            freshThreshold !== null && st.firstEventId > freshThreshold;
                           return (
-                            <div key={st.key} className="step-row">
+                            <div
+                              key={st.key}
+                              className={`step-row${isFreshStep ? " is-fresh" : ""}`}
+                            >
                               <div className="step-top">
                                 <span className="step-num">Step {st.step}</span>
                                 <span className={`step-kind ${actionKindClass(kindStr)}`}>
@@ -517,10 +559,13 @@ export function TraceApp() {
             )}
           </div>
         </main>
-        {!isAtBottom && runs.length > 0 && (
+        {runs.length > 0 && (
           <button
             type="button"
-            className="trace-jump-btn"
+            className={`trace-jump-btn ${showJump ? "is-visible" : ""}`}
+            aria-hidden={!showJump}
+            tabIndex={showJump ? 0 : -1}
+            disabled={!showJump}
             onClick={() => void scrollToBottom("smooth")}
             title="回到底部并恢复自动下滑"
           >

@@ -27,18 +27,22 @@ import {
 import {
   classifyHudKeyAction,
   computeHudLayout,
+  computeLevelBarScales,
   decideSpeechStartAction,
   decideTextSubmitRoute,
   decideVoiceFinalRoute,
   deriveBriefText,
   deriveHudMood,
+  deriveHudVisualTone,
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
+  HUD_MOTION_TIMINGS,
   joinUtteranceParts,
   mergeUtteranceChunk,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldResumeBargeInOnTeardown,
+  smoothAudioLevel,
 } from "../src/hud/hudHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
@@ -2005,4 +2009,224 @@ test("computeHudLayout pre-accounts for capability badge height and hud:set-layo
     ["app.hide"],
     ["hud.showInactive"],
   ]);
+});
+
+test("deriveHudVisualTone covers all HUD atmosphere states with strict priority and no stale error/done bleed", () => {
+  const activeStatus = {
+    state: "running",
+    active: true,
+    goal: "打开浏览器",
+    step: 2,
+    runtime: "desktop",
+    gateway_url: "http://127.0.0.1:8000",
+    work_mode: "continuous",
+    confirmation: null,
+  };
+  const idleStatus = { ...activeStatus, state: "idle", active: false };
+  const confirmReq = { request_id: "req-1", describe: "click", reason: "risky" };
+
+  assert.equal(
+    deriveHudVisualTone({
+      connected: false,
+      confirmReq,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: true,
+    }),
+    "offline",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...activeStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: { ...activeStatus, barge_in: true },
+      hasPendingStart: false,
+    }),
+    "barge_in",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+    }),
+    "listening",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "waiting_user",
+      status: { ...activeStatus, state: "waiting_user" },
+      hasPendingStart: false,
+    }),
+    "waiting",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+      noticeKind: "error",
+      toastText: "上一次错误",
+      toastTone: "error",
+    }),
+    "running",
+  );
+  // Idle error cues surface `error`; stale toastTone="error" with empty toastText must NOT stick.
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      dispatchError: "连接已断开",
+    }),
+    "error",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      toastText: "",
+      toastTone: "error",
+    }),
+    "idle",
+  );
+  // Fresh completion with active info toast surfaces `done`, then returns to `idle` once cleared.
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      noticeKind: "done",
+      toastText: "已完成",
+      toastTone: "info",
+    }),
+    "done",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: false,
+      engineState: "idle",
+      status: idleStatus,
+      hasPendingStart: false,
+      noticeKind: "done",
+      toastText: "",
+      toastTone: "info",
+    }),
+    "idle",
+  );
+});
+
+test("audio level damping uses fast attack / exponential decay and bounded 5-bar scales", () => {
+  // Fast attack vs slower exponential decay over equal magnitude jumps
+  const afterAttack = smoothAudioLevel(0, 0.2);
+  const afterDecay = smoothAudioLevel(1, 0);
+  assert.ok(afterAttack > 0.5, `expected fast attack > 0.5, got ${afterAttack}`);
+  assert.ok(afterDecay > 0.7 && afterDecay < 0.85, `expected smooth decay in (0.7,0.85), got ${afterDecay}`);
+
+  // Repeated silence converges cleanly to exact 0 without subnormal drift
+  let level = 0.9;
+  for (let i = 0; i < 40; i += 1) {
+    level = smoothAudioLevel(level, 0);
+  }
+  assert.equal(level, 0);
+
+  // Non-finite or out-of-range values clamp safely
+  assert.equal(smoothAudioLevel(Number.NaN, Number.POSITIVE_INFINITY), 0);
+  assert.ok(smoothAudioLevel(0.5, 10) <= 1);
+
+  const liveScales = computeLevelBarScales(0.85, false);
+  assert.equal(liveScales.length, 5);
+  for (const s of liveScales) {
+    assert.ok(Number.isFinite(s) && s >= 0.24 && s <= 1, `scale out of bounds: ${s}`);
+  }
+  assert.ok(liveScales[2] > liveScales[0] && liveScales[2] > liveScales[4]);
+
+  const connScales = computeLevelBarScales(0, true);
+  assert.equal(connScales.length, 5);
+  assert.ok(connScales[2] > connScales[0]);
+});
+
+test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-bar wiring hold", () => {
+  // Collapse transition must finish before Electron window bounds shrink timer fires.
+  assert.ok(HUD_MOTION_TIMINGS.collapseMs < HUD_MOTION_TIMINGS.windowShrinkDelayMs);
+  assert.ok(HUD_MOTION_TIMINGS.bodyRevealDelayMs < HUD_MOTION_TIMINGS.expandMs);
+
+  const readSrc = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
+  const motionCss = readSrc("../src/shared/motion.css");
+  const hudCss = readSrc("../src/hud/styles.css");
+  const traceCss = readSrc("../src/trace/styles.css");
+  const settingsCss = readSrc("../src/settings/styles.css");
+  const glyphsTsx = readSrc("../src/hud/Glyphs.tsx");
+
+  for (const token of [
+    "--ms-ease-quart",
+    "--ms-ease-out",
+    "--ms-ease-glide",
+    "--ms-ease-spring",
+    "--ms-dur-morph",
+    "--ms-dur-collapse",
+    "--ms-dur-pulse",
+  ]) {
+    assert.ok(motionCss.includes(token), `missing shared motion token: ${token}`);
+  }
+
+  for (const [name, css] of [
+    ["motion.css", motionCss],
+    ["hud/styles.css", hudCss],
+    ["trace/styles.css", traceCss],
+    ["settings/styles.css", settingsCss],
+  ]) {
+    assert.ok(
+      css.includes("@media (prefers-reduced-motion: reduce)"),
+      `${name} must declare prefers-reduced-motion fallback`,
+    );
+  }
+
+  for (const entry of ["../src/hud/main.tsx", "../src/trace/main.tsx", "../src/settings/main.tsx"]) {
+    assert.ok(readSrc(entry).includes('../shared/motion.css'), `${entry} must import shared/motion.css`);
+  }
+
+  // Regression guard: LevelBars must apply `.ms-wave-bar` so CSS styles & connecting waves take effect.
+  assert.ok(glyphsTsx.includes('className="ms-wave-bar"'));
+
+  // Regression guard: trace fresh-item keyframes must stay compositor-only (no height/max-height animation).
+  const cardKf = traceCss.match(/@keyframes traceCardEnter\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  const rowKf = traceCss.match(/@keyframes traceRowEnter\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(cardKf.length > 0 && rowKf.length > 0);
+  assert.equal(/height|margin|padding/.test(cardKf + rowKf), false);
 });

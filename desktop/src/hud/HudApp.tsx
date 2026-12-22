@@ -20,7 +20,9 @@ import {
   decideTextSubmitRoute,
   deriveBriefText,
   deriveHudMood,
+  deriveHudVisualTone,
   formatNativeAvCapability,
+  HUD_MOTION_TIMINGS,
   rememberBoundedId,
 } from "./hudHelpers";
 import { HudPill } from "./HudPill";
@@ -254,7 +256,7 @@ export function HudApp() {
   );
 
   const collapseHud = useCallback(
-    (releaseDelayMs = 220) => {
+    (releaseDelayMs: number = HUD_MOTION_TIMINGS.windowShrinkDelayMs) => {
       clearReleaseFocusTimer();
       clearDomFocusTimer();
       clearShrinkTimer();
@@ -591,7 +593,7 @@ export function HudApp() {
         } else {
           desktop.setHudLayout({ ...settled, releaseFocus: false, epoch });
         }
-      }, 220);
+      }, HUD_MOTION_TIMINGS.windowShrinkDelayMs);
       return;
     }
 
@@ -963,6 +965,19 @@ export function HudApp() {
     hasPendingStart,
     bargeInActive,
   });
+  const visualTone = deriveHudVisualTone({
+    connected,
+    confirmReq,
+    voiceActive,
+    engineState,
+    status,
+    hasPendingStart,
+    bargeInActive,
+    dispatchError,
+    noticeKind: notice?.kind ?? null,
+    toastText,
+    toastTone,
+  });
 
   const noticeText = notice
     ? humanizeNoticeText(notice.text, { ok: notice.ok, kind: notice.kind }) || notice.text
@@ -1014,20 +1029,7 @@ export function HudApp() {
         title={isOpen && nativeAvCapability ? nativeAvCapability.title : undefined}
       >
         {isOpen && !confirmReq && nativeAvCapability && (
-          <div
-            className="ms-sheet whisper"
-            title={nativeAvCapability.title}
-            style={{
-              width: "auto",
-              padding: "3px 10px",
-              borderRadius: 999,
-              fontSize: 11,
-              lineHeight: 1.35,
-              color: "var(--muted)",
-              letterSpacing: "0.01em",
-              userSelect: "none",
-            }}
-          >
+          <div className="ms-sheet whisper ms-cap-badge" title={nativeAvCapability.title}>
             {nativeAvCapability.label}
           </div>
         )}
@@ -1061,6 +1063,7 @@ export function HudApp() {
           isOpen={isOpen}
           isCollapsedActive={isCollapsedActive}
           mood={mood}
+          visualTone={visualTone}
           engineState={engineState}
           statusActive={Boolean(status?.active)}
           hasPendingStart={hasPendingStart}

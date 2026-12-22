@@ -1,3 +1,6 @@
+import { useEffect, useRef, useState } from "react";
+import { computeLevelBarScales, smoothAudioLevel } from "./hudHelpers";
+
 export function VoiceGlyph({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -72,12 +75,59 @@ export function TraceGlyph({ size = 14 }: { size?: number }) {
 }
 
 export function LevelBars({ level, connecting }: { level: number; connecting?: boolean }) {
-  const weights = [0.5, 0.9, 1.0, 0.72, 0.48];
-  const base = connecting ? 0.14 : Math.max(0.16, Math.min(1, level * 5.2));
+  const [smoothed, setSmoothed] = useState(() => smoothAudioLevel(0, level));
+  const currentRef = useRef(smoothed);
+  const targetRef = useRef(level);
+  const rafRef = useRef<number | null>(null);
+
+  targetRef.current = level;
+
+  useEffect(() => {
+    if (connecting) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      currentRef.current = 0;
+      setSmoothed(0);
+      return;
+    }
+
+    const tick = () => {
+      const prev = currentRef.current;
+      const next = smoothAudioLevel(prev, targetRef.current);
+      currentRef.current = next;
+      setSmoothed(next);
+      const targetNorm = Math.max(0, Math.min(1, targetRef.current * 5.2));
+      const targetShaped = targetNorm <= 0 ? 0 : Math.pow(targetNorm, 0.72);
+      if (Math.abs(targetShaped - next) > 0.008) {
+        rafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        rafRef.current = null;
+      }
+    };
+
+    if (rafRef.current === null) {
+      rafRef.current = window.requestAnimationFrame(tick);
+    }
+
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [level, connecting]);
+
+  const scales = computeLevelBarScales(smoothed, Boolean(connecting));
   return (
     <span className={`ms-wave ${connecting ? "connecting" : ""}`} aria-hidden="true">
-      {weights.map((w, idx) => (
-        <i key={idx} style={{ height: `${Math.round(4 + base * w * 12)}px` }} />
+      {scales.map((scale, idx) => (
+        <i
+          key={idx}
+          className="ms-wave-bar"
+          style={connecting ? undefined : { transform: `scaleY(${scale})` }}
+        />
       ))}
     </span>
   );

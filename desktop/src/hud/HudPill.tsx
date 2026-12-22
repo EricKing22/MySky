@@ -9,12 +9,13 @@ import {
   TraceGlyph,
   VoiceGlyph,
 } from "./Glyphs";
-import type { HudMood } from "./hudHelpers";
+import type { HudMood, HudVisualTone } from "./hudHelpers";
 
 export interface HudPillProps {
   isOpen: boolean;
   isCollapsedActive: boolean;
   mood: HudMood;
+  visualTone: HudVisualTone;
   engineState: EngineState;
   statusActive: boolean;
   hasPendingStart: boolean;
@@ -48,6 +49,7 @@ export function HudPill(props: HudPillProps) {
     isOpen,
     isCollapsedActive,
     mood,
+    visualTone,
     engineState,
     statusActive,
     hasPendingStart,
@@ -78,7 +80,11 @@ export function HudPill(props: HudPillProps) {
 
   const showCollapsedWave = !isOpen && voiceActive;
   const showCollapsedSpinner =
-    !isOpen && !voiceActive && ((statusActive && engineState === "running") || hasPendingStart);
+    !isOpen &&
+    !voiceActive &&
+    visualTone !== "barge_in" &&
+    ((statusActive && engineState === "running") || hasPendingStart);
+  const leadingKind = showCollapsedWave ? "wave" : showCollapsedSpinner ? "spinner" : "dot";
   const pillModeClass = isOpen
     ? "expanded"
     : isCollapsedActive
@@ -88,6 +94,7 @@ export function HudPill(props: HudPillProps) {
   return (
     <div
       className={`ms-pill ${pillModeClass} ${mood}`}
+      data-tone={visualTone}
       onPointerDown={onDragStart}
       onPointerMove={onDragMove}
       onPointerUp={(e) => {
@@ -100,15 +107,18 @@ export function HudPill(props: HudPillProps) {
     >
       <span
         className={`ms-leading${isOpen && !confirmReq ? " toggleable" : ""}`}
+        data-kind={leadingKind}
         title={isOpen && !confirmReq ? "收起胶囊 (Esc)" : undefined}
       >
-        {showCollapsedWave ? (
-          <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
-        ) : showCollapsedSpinner ? (
-          <span className="ms-spinner" aria-hidden="true" />
-        ) : (
-          <span className={`ms-dot ${mood}`} />
-        )}
+        <span key={leadingKind} className="ms-leading-glyph">
+          {showCollapsedWave ? (
+            <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+          ) : showCollapsedSpinner ? (
+            <span className="ms-spinner" aria-hidden="true" />
+          ) : (
+            <span className={`ms-dot ${mood}`} data-tone={visualTone} />
+          )}
+        </span>
       </span>
 
       {isOpen ? (
@@ -117,6 +127,7 @@ export function HudPill(props: HudPillProps) {
             <button
               type="button"
               className={`ms-mode-chip ${duplexMode === "dual" ? "dual" : "single"}`}
+              data-mode={duplexMode}
               onClick={onToggleDuplexMode}
               disabled={!connected}
               title={
@@ -125,7 +136,8 @@ export function HudPill(props: HudPillProps) {
                   : "当前：单模型 AURA 默认（点击切换双脑模式）"
               }
             >
-              {duplexMode === "dual" ? "双脑" : "单模"}
+              <span className="ms-mode-dot" aria-hidden="true" />
+              <span>{duplexMode === "dual" ? "双脑" : "单模"}</span>
             </button>
           )}
           <form
@@ -164,11 +176,17 @@ export function HudPill(props: HudPillProps) {
               <VoiceGlyph size={14} />
             </button>
             {input.trim() ? (
-              <button type="submit" className="ms-send-btn" disabled={!connected} title="发送">
+              <button
+                key="send"
+                type="submit"
+                className="ms-send-btn"
+                disabled={!connected}
+                title="发送"
+              >
                 <SubmitGlyph size={13} />
               </button>
             ) : (
-              <>
+              <span key="tools" className="ms-trailing-tools">
                 {window.myskyDesktop && (
                   <button
                     type="button"
@@ -198,7 +216,7 @@ export function HudPill(props: HudPillProps) {
                     <DismissGlyph size={11} />
                   </button>
                 )}
-              </>
+              </span>
             )}
           </form>
         </div>

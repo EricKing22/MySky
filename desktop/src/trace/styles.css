@@ -1,9 +1,9 @@
 :root {
   color-scheme: dark;
-  --bg: rgba(20, 22, 28, 0.96);
-  --surface: rgba(255, 255, 255, 0.05);
-  --surface-strong: rgba(255, 255, 255, 0.08);
-  --border: rgba(255, 255, 255, 0.11);
+  --bg: rgba(18, 20, 26, 0.965);
+  --surface: rgba(255, 255, 255, 0.045);
+  --surface-strong: rgba(255, 255, 255, 0.085);
+  --border: rgba(255, 255, 255, 0.1);
   --text: #f4f6fa;
   --muted: rgba(255, 255, 255, 0.62);
   --dim: rgba(255, 255, 255, 0.42);
@@ -34,8 +34,11 @@ body,
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background:
+    radial-gradient(110% 42% at 50% 0%, rgba(255, 255, 255, 0.06) 0%, transparent 65%),
+    var(--bg);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
   border-radius: 14px;
   overflow: hidden;
 }
@@ -57,20 +60,26 @@ body,
   border-radius: 50%;
   background: var(--dim);
   flex-shrink: 0;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-reveal) var(--ms-ease-quart);
 }
 
 .trace-dot.ok {
   background: var(--green);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.42);
 }
 
 .trace-dot.running {
   background: var(--blue);
-  box-shadow: 0 0 8px rgba(96, 165, 250, 0.7);
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.72);
+  animation: traceDotBreath 2s ease-in-out infinite;
 }
 
 .trace-title {
   font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .trace-mode-badge {
@@ -79,10 +88,16 @@ body,
   border-radius: 999px;
   background: var(--surface-strong);
   color: var(--muted);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
 .trace-mode-badge.dual {
   background: rgba(192, 132, 252, 0.16);
+  border-color: rgba(192, 132, 252, 0.3);
   color: #e9d5ff;
 }
 
@@ -103,17 +118,46 @@ body,
   color: var(--muted);
   font-size: 11.5px;
   cursor: pointer;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring),
+    opacity var(--ms-dur-micro) ease;
 }
 
-.trace-btn:hover {
+.trace-btn:hover:not(:disabled) {
   background: var(--surface-strong);
   color: var(--text);
 }
 
+.trace-btn:active:not(:disabled) {
+  transform: scale(0.95);
+  transition-duration: var(--ms-dur-press);
+}
+
+.trace-btn:focus-visible,
+.trace-jump-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(147, 197, 253, 0.42);
+}
+
+.trace-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .trace-btn.active {
-  background: rgba(96, 165, 250, 0.18);
-  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.34);
   color: #dbeafe;
+}
+
+.trace-btn.copied {
+  background: rgba(52, 211, 153, 0.18);
+  border-color: rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+  animation: traceCopySettle 280ms var(--ms-ease-spring);
 }
 
 .trace-btn.win {
@@ -144,6 +188,7 @@ body,
   padding: 12px 14px 20px;
 }
 
+/* Smooth glide-in/glide-out jump button (outside scroll flow -> zero scroll jitter) */
 .trace-jump-btn {
   position: absolute;
   right: 16px;
@@ -153,23 +198,41 @@ body,
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid rgba(96, 165, 250, 0.42);
-  background: rgba(24, 28, 38, 0.94);
+  background: rgba(22, 26, 36, 0.95);
   color: #dbeafe;
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
-  transition: background 140ms ease, transform 120ms ease, border-color 140ms ease;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 6px 16px rgba(0, 0, 0, 0.36);
+  opacity: 0;
+  transform: translateY(8px) scale(0.95);
+  pointer-events: none;
+  transition:
+    opacity var(--ms-dur-reveal) var(--ms-ease-out),
+    transform var(--ms-dur-reveal) var(--ms-ease-out),
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
-.trace-jump-btn:hover {
-  background: rgba(37, 45, 62, 0.98);
-  border-color: rgba(147, 197, 253, 0.65);
+.trace-jump-btn.is-visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.trace-jump-btn.is-visible:hover {
+  background: rgba(34, 42, 58, 0.98);
+  border-color: rgba(147, 197, 253, 0.68);
   color: #ffffff;
+  transform: translateY(-1px) scale(1);
 }
 
-.trace-jump-btn:active {
-  transform: scale(0.96);
+.trace-jump-btn.is-visible:active {
+  transform: translateY(0) scale(0.95);
+  transition-duration: var(--ms-dur-press);
 }
 
 .trace-empty {
@@ -197,6 +260,16 @@ body,
   border: 1px solid var(--border);
   border-radius: 12px;
   overflow: hidden;
+  transition: border-color var(--ms-dur-reveal) var(--ms-ease-quart);
+}
+
+.run-card.is-running {
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+/* Compositor-only entry animation for newly streamed runs (preserves exact layout height) */
+.run-card.is-fresh {
+  animation: traceCardEnter var(--ms-dur-reveal) var(--ms-ease-quart) both;
 }
 
 .run-head {
@@ -234,17 +307,32 @@ body,
 .pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
+  transition:
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    color var(--ms-dur-micro) var(--ms-ease-quart),
+    border-color var(--ms-dur-micro) var(--ms-ease-quart);
 }
 
 .pill.running {
-  background: rgba(96, 165, 250, 0.18);
+  background: rgba(96, 165, 250, 0.16);
   color: #93c5fd;
+}
+
+.pill.running::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #93c5fd;
+  flex-shrink: 0;
+  animation: tracePillPulse 1.8s ease-in-out infinite;
 }
 
 .pill.ok {
@@ -273,6 +361,7 @@ body,
 }
 
 .step-row {
+  position: relative;
   padding: 9px 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.055);
   display: flex;
@@ -282,6 +371,20 @@ body,
 
 .step-row:first-child {
   border-top: none;
+}
+
+/* Compositor-only entry + brief exponential-decay arrival tint (zero height mutation) */
+.step-row.is-fresh {
+  animation: traceRowEnter var(--ms-dur-reveal) var(--ms-ease-quart) both;
+}
+
+.step-row.is-fresh::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(96, 165, 250, 0.12) 0%, transparent 55%);
+  animation: traceArrivalFade var(--ms-dur-pulse) var(--ms-ease-quart) both;
 }
 
 .step-top {
@@ -382,4 +485,85 @@ body,
 
 .run-foot.err {
   color: #fca5a5;
+}
+
+@keyframes traceDotBreath {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 6px rgba(96, 165, 250, 0.56);
+  }
+  50% {
+    opacity: 0.62;
+    box-shadow: 0 0 11px rgba(96, 165, 250, 0.84);
+  }
+}
+
+@keyframes tracePillPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+@keyframes traceCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes traceRowEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes traceArrivalFade {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes traceCopySettle {
+  0% {
+    transform: scale(0.95);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-dot.running,
+  .pill.running::before,
+  .run-card.is-fresh,
+  .step-row.is-fresh,
+  .step-row.is-fresh::after,
+  .trace-btn.copied {
+    animation: none;
+  }
+  .trace-jump-btn,
+  .trace-btn,
+  .pill,
+  .run-card {
+    transition-duration: 1ms;
+  }
 }
