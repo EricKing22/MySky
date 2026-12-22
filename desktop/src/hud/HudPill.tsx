@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type React from "react";
 import type { ConfirmRequest, DuplexMode, EngineState } from "../shared/types";
 import {
@@ -78,6 +79,7 @@ export function HudPill(props: HudPillProps) {
     onDragEnd,
   } = props;
 
+  const toggleDotDownRef = useRef(false);
   const showCollapsedWave = !isOpen && voiceActive;
   const showCollapsedSpinner =
     !isOpen &&
@@ -95,13 +97,24 @@ export function HudPill(props: HudPillProps) {
     <div
       className={`ms-pill ${pillModeClass} ${mood}`}
       data-tone={visualTone}
-      onPointerDown={onDragStart}
-      onPointerMove={onDragMove}
-      onPointerUp={(e) => {
-        const clickedToggleDot = Boolean(
+      onPointerDown={(e) => {
+        toggleDotDownRef.current = Boolean(
           isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
         );
+        onDragStart(e);
+      }}
+      onPointerMove={onDragMove}
+      onPointerUp={(e) => {
+        const clickedToggleDot =
+          toggleDotDownRef.current ||
+          Boolean(
+            isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
+          );
+        toggleDotDownRef.current = false;
         onDragEnd(e, isOpen ? (clickedToggleDot ? onCollapse : undefined) : onExpandCollapsed);
+      }}
+      onPointerCancel={() => {
+        toggleDotDownRef.current = false;
       }}
       title={isOpen ? "拖动移动 · 点击圆点收起 · 右键菜单" : "点击输入 · 拖动移动 · 右键菜单"}
     >

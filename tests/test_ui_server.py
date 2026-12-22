@@ -2094,7 +2094,9 @@ async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
 
 
 @pytest.mark.asyncio
-async def test_ui_latest_trace_persisted_and_replaced_per_run(tmp_path: pathlib.Path) -> None:
+async def test_ui_trace_privacy_default_and_opt_in_atomic_persistence(
+    tmp_path: pathlib.Path,
+) -> None:
     gw_app = create_gateway_app(AppSettings(), planner=ScriptedPlanner())
     gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
     gw_task = asyncio.create_task(gw_server.serve())
@@ -2102,13 +2104,41 @@ async def test_ui_latest_trace_persisted_and_replaced_per_run(tmp_path: pathlib.
         await asyncio.sleep(0.01)
     gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
 
-    state_dir = tmp_path / "trace_disk"
-    ui_cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
-    ui_app = create_ui_app(ui_cfg, virtual_runtime=True, state_dir=state_dir)
-    hub = ui_app.state.mysky_ui_hub
-    trace_file = state_dir / "latest_trace.jsonl"
-
     try:
+        # 1) Default (trace_verbose=False): zero disk file, raw goal/text/title redacted from memory & WS.
+        default_dir = tmp_path / "trace_default"
+        ui_cfg = replace(AppSettings(), gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session")
+        default_app = create_ui_app(
+            ui_cfg, virtual_runtime=True, state_dir=default_dir, trace_verbose=False
+        )
+        default_hub = default_app.state.mysky_ui_hub
+        default_file = default_dir / "latest_trace.jsonl"
+
+        await default_hub.start_goal("Secret goal marker XYZ")
+        assert default_hub._task is not None
+        await asyncio.wait_for(default_hub._task, timeout=5.0)
+        assert not default_file.exists()
+        mem_events = default_hub.traces_list()
+        assert mem_events[0]["kind"] == "run.start"
+        assert "goal" not in mem_events[0]
+        assert mem_events[-1]["kind"] == "run.end"
+        serialized_default = json.dumps(mem_events, ensure_ascii=False)
+        assert "Secret goal marker XYZ" not in serialized_default
+        for ev in mem_events:
+            assert "window_title" not in ev
+            act = ev.get("action")
+            if isinstance(act, dict):
+                assert "text" not in act
+        await default_hub.close()
+
+        # 2) Explicit opt-in (trace_verbose=True): atomic per-run replacement + truthful DELETE failure.
+        verbose_dir = tmp_path / "trace_verbose"
+        verbose_app = create_ui_app(
+            ui_cfg, virtual_runtime=True, state_dir=verbose_dir, trace_verbose=True
+        )
+        hub = verbose_app.state.mysky_ui_hub
+        trace_file = verbose_dir / "latest_trace.jsonl"
+
         assert not trace_file.exists()
         await hub.start_goal("First goal")
         assert hub._task is not None
@@ -2121,7 +2151,7 @@ async def test_ui_latest_trace_persisted_and_replaced_per_run(tmp_path: pathlib.
         assert any(ev["kind"] == "step.proposal" for ev in run1_lines)
         assert any(ev["kind"] == "step.result" for ev in run1_lines)
 
-        # Starting a new goal replaces the previous file with only the new run's events.
+        # Starting a new goal atomically replaces the previous file with only the new run's events.
         await hub.start_goal("Second goal")
         assert hub._task is not None
         await asyncio.wait_for(hub._task, timeout=5.0)
@@ -2131,10 +2161,91 @@ async def test_ui_latest_trace_persisted_and_replaced_per_run(tmp_path: pathlib.
         assert all(ev["run_id"] == run2_lines[0]["run_id"] for ev in run2_lines)
         assert run2_lines[-1]["kind"] == "run.end"
 
-        # Clearing traces removes latest_trace.jsonl.
-        await hub.clear_traces()
+        # Failed file unlink surfaces HTTP 500 and preserves in-memory traces.
+        client = TestClient(verbose_app)
+        headers = {UI_TOKEN_HEADER: verbose_app.state.mysky_ui_token}
+        with patch.object(pathlib.Path, "unlink", side_effect=OSError("disk busy")):
+            fail_resp = client.delete("/api/traces", headers=headers)
+            assert fail_resp.status_code == 500
+            assert fail_resp.json()["ok"] is False
+            assert len(hub.traces_list()) > 0
+            assert trace_file.exists()
+
+        # Succeeding DELETE removes latest_trace.jsonl and clears memory.
+        ok_resp = client.delete("/api/traces", headers=headers)
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["ok"] is True
         assert not trace_file.exists()
+        assert hub.traces_list() == []
         await hub.close()
     finally:
         gw_server.should_exit = True
         await gw_task
+
+
+@pytest.mark.asyncio
+async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
+    tmp_path: pathlib.Path,
+) -> None:
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "obs")
+    hub = app.state.mysky_ui_hub
+
+    class _MemWs:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    hud_ws = _MemWs()
+    obs_ws = _MemWs()
+    await hub.register(hud_ws, observer=False)
+    await hub.register(obs_ws, observer=True)
+    assert hud_ws in hub._clients
+    assert obs_ws in hub._observers
+    assert obs_ws not in hub._clients
+
+    # Both control and observer receive broadcast events.
+    await hub.record_trace_async({"kind": "run.start", "run_id": 1})
+    assert any(m.get("type") == "trace.event" for m in obs_ws.sent)
+    assert any(m.get("type") == "trace.event" for m in hud_ws.sent)
+
+    # Disconnecting the HUD control client MUST cancel active work even while observer remains connected.
+    cancelled = asyncio.Event()
+
+    async def _worker() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    hub._state = "running"
+    hub._run_id = 1
+    hub._task = asyncio.create_task(_worker())
+    await asyncio.sleep(0)
+
+    hub.unregister(hud_ws)
+    await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+    assert obs_ws in hub._observers
+    assert hub._state == "idle"
+
+    # Observer disconnect leaves clean state; endpoint rejects control commands from role=observer.
+    hub.unregister(obs_ws)
+    assert not hub._observers
+    run_id_before = hub._run_id
+    client = TestClient(app)
+    token = app.state.mysky_ui_token
+    with client.websocket_connect(
+        "/ws/hud?role=observer", headers={UI_TOKEN_HEADER: token}
+    ) as ws:
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json()["type"] == "pong"
+        ws.send_json({"type": "task.start", "goal": "ignored by observer"})
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json()["type"] == "pong"
+        assert hub._run_id == run_id_before
+        assert hub._task is None
+    await hub.close()

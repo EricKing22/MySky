@@ -168,6 +168,15 @@ function actionKindClass(kind: string): string {
   return "";
 }
 
+function mergeTraceEvents(prev: TraceEvent[], incoming: TraceEvent[]): TraceEvent[] {
+  if (incoming.length === 0) return prev;
+  const byId = new Map<number, TraceEvent>();
+  for (const ev of prev) byId.set(ev.id, ev);
+  for (const ev of incoming) byId.set(ev.id, ev);
+  const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id);
+  return merged.length > 250 ? merged.slice(merged.length - 250) : merged;
+}
+
 export function TraceApp() {
   const [events, setEvents] = useState<TraceEvent[]>([]);
   const [connected, setConnected] = useState(false);
@@ -187,6 +196,37 @@ export function TraceApp() {
   useEffect(() => {
     let disposed = false;
     let client: MySkyHudClient | null = null;
+    let hasConnectedOnce = false;
+
+    async function fetchAndMergeTraces(httpBase: string, uiToken: string, isInitial: boolean) {
+      try {
+        const res = await fetch(`${httpBase}/api/traces`, {
+          headers: buildUiAuthHeaders(uiToken),
+        });
+        if (res.ok && !disposed) {
+          const data = (await res.json()) as { events?: TraceEvent[]; status?: HudStatus };
+          if (Array.isArray(data.events)) {
+            if (isInitial) {
+              const maxId = data.events.reduce((acc, item) => Math.max(acc, item.id), 0);
+              initialMaxEventIdRef.current = maxId;
+            }
+            setEvents((prev) => mergeTraceEvents(prev, data.events || []));
+          } else if (isInitial) {
+            initialMaxEventIdRef.current = 0;
+          }
+          if (data.status) {
+            setStatus(data.status);
+          }
+        } else if (isInitial && !disposed) {
+          initialMaxEventIdRef.current = 0;
+        }
+      } catch {
+        // Ignore transient fetch errors; WS reconnect will reconcile.
+        if (isInitial && !disposed) {
+          initialMaxEventIdRef.current = 0;
+        }
+      }
+    }
 
     async function init() {
       const cfg = window.myskyDesktop
@@ -199,38 +239,22 @@ export function TraceApp() {
       httpRef.current = httpBase;
       tokenRef.current = uiToken;
 
-      try {
-        const res = await fetch(`${httpBase}/api/traces`, {
-          headers: buildUiAuthHeaders(uiToken),
-        });
-        if (res.ok && !disposed) {
-          const data = (await res.json()) as { events?: TraceEvent[]; status?: HudStatus };
-          if (Array.isArray(data.events)) {
-            const maxId = data.events.reduce((acc, item) => Math.max(acc, item.id), 0);
-            initialMaxEventIdRef.current = maxId;
-            setEvents(data.events);
-          } else {
-            initialMaxEventIdRef.current = 0;
-          }
-          if (data.status) {
-            setStatus(data.status);
-          }
-        } else if (!disposed) {
-          initialMaxEventIdRef.current = 0;
-        }
-      } catch {
-        // Ignore initial fetch errors; WS reconnect will follow.
-        if (!disposed) {
-          initialMaxEventIdRef.current = 0;
-        }
-      }
+      await fetchAndMergeTraces(httpBase, uiToken, true);
+      if (disposed) return;
 
       client = new MySkyHudClient(
         httpBase,
         cfg.daemonWs,
         {
           onConnectionChange: (ok) => {
-            if (!disposed) setConnected(ok);
+            if (disposed) return;
+            setConnected(ok);
+            if (ok) {
+              if (hasConnectedOnce) {
+                void fetchAndMergeTraces(httpBase, uiToken, false);
+              }
+              hasConnectedOnce = true;
+            }
           },
           onSnapshot: (st, s) => {
             if (!disposed) {
@@ -249,11 +273,7 @@ export function TraceApp() {
           onNotice: () => undefined,
           onTraceEvent: (ev) => {
             if (disposed) return;
-            setEvents((prev) => {
-              if (prev.some((p) => p.id === ev.id)) return prev;
-              const next = [...prev, ev];
-              return next.length > 250 ? next.slice(next.length - 250) : next;
-            });
+            setEvents((prev) => mergeTraceEvents(prev, [ev]));
           },
           onTraceCleared: () => {
             if (!disposed) {
@@ -263,6 +283,7 @@ export function TraceApp() {
           },
         },
         uiToken,
+        { observer: true },
       );
       client.connect();
     }
@@ -284,14 +305,15 @@ export function TraceApp() {
     const base = httpRef.current;
     if (!base) return;
     try {
-      await fetch(`${base}/api/traces`, {
+      const res = await fetch(`${base}/api/traces`, {
         method: "DELETE",
         headers: buildUiAuthHeaders(tokenRef.current),
       });
+      if (!res.ok) return;
       initialMaxEventIdRef.current = 0;
       setEvents([]);
     } catch {
-      // ignore
+      // Keep visible trace entries when deletion fails.
     }
   }, []);
 

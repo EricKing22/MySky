@@ -382,6 +382,50 @@ class MySkyController:
             with contextlib.suppress(Exception):
                 self._on_trace(event)
 
+    def _emit_proposal_trace(
+        self,
+        *,
+        step: int,
+        reply: dict[str, Any],
+        frame: FrameRecord,
+        proposal: tuple[str, DesktopAction] | None,
+        prop_err: str | None,
+    ) -> None:
+        if prop_err is not None:
+            self._emit_trace(
+                {
+                    "kind": "step.error",
+                    "step": step,
+                    "detail": f"gateway_error: {prop_err}",
+                    "raw": {
+                        k: reply.get(k)
+                        for k in ("type", "detail", "error", "model", "action")
+                        if k in reply
+                    },
+                }
+            )
+            return
+        if proposal is None:
+            return
+        raw_lat = reply.get("latency_ms")
+        model_latency_ms = (
+            round(float(raw_lat), 1)
+            if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
+            else None
+        )
+        self._emit_trace(
+            {
+                "kind": "step.proposal",
+                "step": step,
+                "action_id": proposal[0],
+                "model": str(reply.get("model") or ""),
+                "model_latency_ms": model_latency_ms,
+                "action": proposal[1].to_dict(),
+                "window_app": frame.window_app or frame.window_owner,
+                "window_title": frame.window_title,
+            }
+        )
+
     @property
     def has_active_session(self) -> bool:
         with self._lock:
@@ -2678,39 +2722,12 @@ class MySkyController:
         proposal, prop_err = self._parse_proposal_msg(
             reply, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step}"
         )
+        self._emit_proposal_trace(
+            step=step, reply=reply, frame=frame, proposal=proposal, prop_err=prop_err
+        )
         if prop_err is not None:
-            self._emit_trace(
-                {
-                    "kind": "step.error",
-                    "step": step,
-                    "detail": f"gateway_error: {prop_err}",
-                    "raw": {
-                        k: reply.get(k)
-                        for k in ("type", "detail", "error", "model", "action")
-                        if k in reply
-                    },
-                }
-            )
             return None, state.fail(step, f"gateway_error: {prop_err}"), False
         assert proposal is not None
-        raw_lat = reply.get("latency_ms")
-        model_latency_ms = (
-            round(float(raw_lat), 1)
-            if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
-            else None
-        )
-        self._emit_trace(
-            {
-                "kind": "step.proposal",
-                "step": step,
-                "action_id": proposal[0],
-                "model": str(reply.get("model") or ""),
-                "model_latency_ms": model_latency_ms,
-                "action": proposal[1].to_dict(),
-                "window_app": frame.window_app or frame.window_owner,
-                "window_title": frame.window_title,
-            }
-        )
         return proposal, None, False
 
     async def _handle_reobserve_on_title_change(
@@ -2788,39 +2805,12 @@ class MySkyController:
                 proposal, prop_err = self._parse_proposal_msg(
                     msg, state, frame_seq=frame.frame_seq, fallback_action_id=f"step-{step + 1}"
                 )
+                self._emit_proposal_trace(
+                    step=step + 1, reply=msg, frame=frame, proposal=proposal, prop_err=prop_err
+                )
                 if prop_err is not None:
-                    self._emit_trace(
-                        {
-                            "kind": "step.error",
-                            "step": step + 1,
-                            "detail": f"gateway_error: {prop_err}",
-                            "raw": {
-                                k: msg.get(k)
-                                for k in ("type", "detail", "error", "model", "action")
-                                if k in msg
-                            },
-                        }
-                    )
                     return state.fail(step, f"gateway_error: {prop_err}")
                 assert proposal is not None
-                raw_lat = msg.get("latency_ms")
-                model_latency_ms = (
-                    round(float(raw_lat), 1)
-                    if isinstance(raw_lat, int | float) and not isinstance(raw_lat, bool)
-                    else None
-                )
-                self._emit_trace(
-                    {
-                        "kind": "step.proposal",
-                        "step": step + 1,
-                        "action_id": proposal[0],
-                        "model": str(msg.get("model") or ""),
-                        "model_latency_ms": model_latency_ms,
-                        "action": proposal[1].to_dict(),
-                        "window_app": frame.window_app or frame.window_owner,
-                        "window_title": frame.window_title,
-                    }
-                )
                 state.prefetched_proposal = (frame, proposal[0], proposal[1])
                 return "proposal"
             if mtype == "turn.ignored":

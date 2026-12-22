@@ -2229,4 +2229,13 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
   const rowKf = traceCss.match(/@keyframes traceRowEnter\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
   assert.ok(cardKf.length > 0 && rowKf.length > 0);
   assert.equal(/height|margin|padding/.test(cardKf + rowKf), false);
+
+  // Regression guard: TraceApp connects as a read-only observer and checks disposed after fetch.
+  const traceTsx = readSrc("../src/trace/TraceApp.tsx");
+  assert.ok(traceTsx.includes("{ observer: true }"));
+  assert.ok(traceTsx.includes("await fetchAndMergeTraces(httpBase, uiToken, true);\n      if (disposed) return;"));
+
+  // Regression guard: createHudWindow resets clientFocusEpoch so recreated HUD accepts epoch 1.
+  const mainCjs = readSrc("../electron/main.cjs");
+  assert.ok(mainCjs.includes("shell.clientFocusEpoch = 0;"));
 });

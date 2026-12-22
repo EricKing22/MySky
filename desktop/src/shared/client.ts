@@ -350,6 +350,10 @@ export class AudioStreamHandle {
   }
 }
 
+export interface HudClientOptions {
+  observer?: boolean;
+}
+
 export class MySkyHudClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
@@ -362,9 +366,17 @@ export class MySkyHudClient {
   private readonly cb: HudClientCallbacks;
   private readonly uiToken: string;
 
-  constructor(httpBase: string, wsUrl: string, cb: HudClientCallbacks, uiToken = "") {
+  constructor(
+    httpBase: string,
+    wsUrl: string,
+    cb: HudClientCallbacks,
+    uiToken = "",
+    options: HudClientOptions = {},
+  ) {
     this.httpBase = httpBase;
-    this.wsUrl = wsUrl;
+    this.wsUrl = options.observer
+      ? `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}role=observer`
+      : wsUrl;
     this.cb = cb;
     this.uiToken = uiToken;
   }

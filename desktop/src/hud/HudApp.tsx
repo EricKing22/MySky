@@ -54,7 +54,6 @@ export function HudApp() {
   const nextReqSeqRef = useRef<number>(0);
   const pendingStartRef = useRef<{ reqId: string; baseRunId: number } | null>(null);
   const lastStatusVersionRef = useRef<{ runId: number | null; seq: number | null } | null>(null);
-  const releaseFocusTimerRef = useRef<number | null>(null);
   const shrinkTimerRef = useRef<number | null>(null);
   const pendingShrinkRef = useRef<boolean>(false);
   const expandRafRef = useRef<number | null>(null);
@@ -103,13 +102,6 @@ export function HudApp() {
     [setSpeakingState],
   );
 
-  const clearReleaseFocusTimer = useCallback(() => {
-    if (releaseFocusTimerRef.current !== null) {
-      window.clearTimeout(releaseFocusTimerRef.current);
-      releaseFocusTimerRef.current = null;
-    }
-  }, []);
-
   const clearShrinkTimer = useCallback(() => {
     if (shrinkTimerRef.current !== null) {
       window.clearTimeout(shrinkTimerRef.current);
@@ -145,7 +137,6 @@ export function HudApp() {
 
   const expandHud = useCallback(
     (opts?: { focus?: boolean; immediate?: boolean; afterOpen?: () => void }) => {
-      clearReleaseFocusTimer();
       clearShrinkTimer();
       clearExpandRaf();
       const epoch = ++focusEpochRef.current;
@@ -209,7 +200,7 @@ export function HudApp() {
           finishOpen();
         });
     },
-    [clearExpandRaf, clearReleaseFocusTimer, clearShrinkTimer],
+    [clearExpandRaf, clearShrinkTimer],
   );
 
   const clearPendingStart = useCallback(() => {
@@ -257,7 +248,6 @@ export function HudApp() {
 
   const collapseHud = useCallback(
     (releaseDelayMs: number = HUD_MOTION_TIMINGS.windowShrinkDelayMs) => {
-      clearReleaseFocusTimer();
       clearDomFocusTimer();
       clearShrinkTimer();
       clearExpandRaf();
@@ -304,7 +294,7 @@ export function HudApp() {
         }
       }, releaseDelayMs);
     },
-    [clearDomFocusTimer, clearExpandRaf, clearReleaseFocusTimer, clearShrinkTimer],
+    [clearDomFocusTimer, clearExpandRaf, clearShrinkTimer],
   );
 
   const clearToast = useCallback(() => {
@@ -547,7 +537,6 @@ export function HudApp() {
     const desktop = window.myskyDesktop;
     if (!desktop?.setHudLayout && !desktop?.setHudLayoutAsync) return;
     if (isOpen) {
-      clearReleaseFocusTimer();
       clearShrinkTimer();
     } else if (pendingShrinkRef.current) {
       return;
@@ -606,7 +595,6 @@ export function HudApp() {
       desktop.setHudLayout(payload);
     }
   }, [
-    clearReleaseFocusTimer,
     clearShrinkTimer,
     confirmReq,
     hasCapabilityBadge,
@@ -823,7 +811,6 @@ export function HudApp() {
       offStop?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (idleNoticeTimerRef.current !== null) window.clearTimeout(idleNoticeTimerRef.current);
-      clearReleaseFocusTimer();
       clearShrinkTimer();
       clearExpandRaf();
       clearDomFocusTimer();
@@ -841,7 +828,6 @@ export function HudApp() {
     clearExpandRaf,
     clearPendingConfirmTimer,
     clearPendingStart,
-    clearReleaseFocusTimer,
     clearShrinkTimer,
     expandHud,
     hasLiveCapture,

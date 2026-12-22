@@ -42,7 +42,6 @@ export const HUD_MOTION_TIMINGS = Object.freeze({
   collapseMs: 205,
   windowShrinkDelayMs: 220,
   bodyRevealDelayMs: 52,
-  collapsedRevealDelayMs: 65,
 });
 
 export const LEVEL_BAR_WEIGHTS: readonly number[] = [0.52, 0.88, 1.0, 0.78, 0.46];

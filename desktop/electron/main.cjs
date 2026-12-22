@@ -338,6 +338,8 @@ function createHudWindow() {
   const area = screen.getPrimaryDisplay().workArea;
   shell.anchorRight = area.x + area.width - MARGIN_EDGE;
   shell.anchorBottom = area.y + area.height - MARGIN_EDGE;
+  shell.clientFocusEpoch = 0;
+  shell.expanded = false;
 
   const win = new BrowserWindow({
     width: CAPSULE_W,
