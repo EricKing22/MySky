@@ -179,6 +179,9 @@ export interface MySkyDesktopBridge {
   onToggleRecording: (cb: () => void) => () => void;
   onSetDuplexMode: (cb: (mode: DuplexMode) => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;
+  onSyncMousePassthrough?: (
+    cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void,
+  ) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
 }
 

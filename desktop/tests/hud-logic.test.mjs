@@ -2265,6 +2265,11 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   let bounds = null;
   let cursorPoint = { x: 100, y: 100 };
   let menuCallback = null;
+  const sentMessages = [];
+  const displays = [
+    { workArea: { width: 1470, height: 855, x: 0, y: 25 } },
+    { workArea: { width: 1920, height: 1055, x: 1470, y: 25 } },
+  ];
 
   const electron = {
     app: {
@@ -2290,8 +2295,13 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
       quit() {},
     },
     screen: {
-      getPrimaryDisplay: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
-      getDisplayMatching: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
+      getPrimaryDisplay: () => displays[0],
+      getAllDisplays: () => displays,
+      getDisplayMatching: (rect) => {
+        const cx = rect.x + rect.width / 2;
+        return cx >= 1470 ? displays[1] : displays[0];
+      },
+      getDisplayNearestPoint: (pt) => (pt.x >= 1470 ? displays[1] : displays[0]),
       getCursorScreenPoint: () => ({ ...cursorPoint }),
     },
     dialog: { showErrorBox() {} },
@@ -2317,7 +2327,9 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
         bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
         this.webContents = {
           mainFrame: {},
-          send() {},
+          send(channel, payload) {
+            sentMessages.push([channel, payload]);
+          },
           focus() {
             trace.push(["wc.focus"]);
           },
@@ -2482,11 +2494,56 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
     ["hud.setIgnoreMouseEvents", true, true],
   ]);
 
-  // Native context menu dismissal restores click-through if cursor moved outside HUD bounds.
+  // Native context menu dismissal restores click-through if cursor moved outside HUD bounds
+  // AND notifies renderer with live cursor coordinates (covering transparent-area dismissal too).
   handlers["hud:set-ignore-mouse"](ev, false);
   trace.length = 0;
+  sentMessages.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
   cursorPoint = { x: 100, y: 100 };
   menuCallback?.();
   assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+    ["hud:sync-mouse-passthrough", { inside: false, clientX: -958, clientY: -460 }],
+  ]);
+
+  // Menu dismissed over transparent area inside HUD bounds forwards local coords to renderer for re-hit-test.
+  handlers["hud:set-ignore-mouse"](ev, false);
+  trace.length = 0;
+  sentMessages.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false, duplexMode: "single" });
+  cursorPoint = { x: bounds.x + 120, y: bounds.y + 40 };
+  menuCallback?.();
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+    ["hud:sync-mouse-passthrough", { inside: true, clientX: 120, clientY: 40 }],
+  ]);
+
+  // Dragging collapsed pill can reach top-left visible edge (x=8, y=33) instead of canvas-edge (318, 264).
+  handlers["hud:move-by"](ev, { dx: -2000, dy: -2000 });
+  assert.equal(bounds.x + bounds.width, 8 + 96);
+  assert.equal(bounds.y + bounds.height, 25 + 8 + 50);
+
+  // Expanding while parked at top-left clamps visible 392x90 panel completely inside workArea.
+  handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 90,
+    focus: true,
+    epoch: 3,
+  });
+  assert.equal(bounds.x, 8);
+  assert.equal(bounds.y + bounds.height, 25 + 8 + 90);
+
+  // Collapsing returns to top-left parking spot cleanly, and dragging right crosses into Display 2.
+  handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 4,
+  });
+  assert.equal(bounds.x + bounds.width, 8 + 96);
+  handlers["hud:move-by"](ev, { dx: 1360, dy: 200 }); // near Display 1 right seam (1464)
+  handlers["hud:move-by"](ev, { dx: 20, dy: 0 }); // crosses seam into Display 2 smoothly
+  assert.ok(bounds.x + bounds.width > 1470, `expected anchorRight > 1470, got ${bounds.x + bounds.width}`);
 });

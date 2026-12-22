@@ -105,19 +105,19 @@ export function HudApp() {
     [setSpeakingState],
   );
 
-  const setHudMouseIgnore = useCallback((ignore: boolean) => {
+  const setHudMouseIgnore = useCallback((ignore: boolean, force = false) => {
     const desktop = window.myskyDesktop;
     if (!desktop?.setHudIgnoreMouse) return;
-    if (hudIgnoreMouseRef.current === ignore) return;
+    if (!force && hudIgnoreMouseRef.current === ignore) return;
     hudIgnoreMouseRef.current = ignore;
     desktop.setHudIgnoreMouse(ignore);
   }, []);
 
   const syncMousePassthrough = useCallback(
-    (clientX?: number, clientY?: number) => {
+    (clientX?: number, clientY?: number, force = false) => {
       if (!window.myskyDesktop?.setHudIgnoreMouse) return;
       if (dragRef.current.active) {
-        setHudMouseIgnore(false);
+        setHudMouseIgnore(false, force);
         return;
       }
       const pt =
@@ -125,13 +125,13 @@ export function HudApp() {
           ? { x: clientX, y: clientY }
           : lastPointerRef.current;
       if (!pt || !stackRef.current) {
-        setHudMouseIgnore(true);
+        setHudMouseIgnore(true, force);
         return;
       }
       const rects = Array.from(stackRef.current.querySelectorAll(".ms-pill, .ms-sheet")).map(
         (el) => el.getBoundingClientRect(),
       );
-      setHudMouseIgnore(!isPointInHudRegions(pt.x, pt.y, rects));
+      setHudMouseIgnore(!isPointInHudRegions(pt.x, pt.y, rects), force);
     },
     [setHudMouseIgnore],
   );
@@ -674,6 +674,16 @@ export function HudApp() {
     const onWindowBlur = () => {
       hudIgnoreMouseRef.current = null;
     };
+    const offSyncMouse = window.myskyDesktop?.onSyncMousePassthrough?.((pt) => {
+      hudIgnoreMouseRef.current = null;
+      if (pt && pt.inside && typeof pt.clientX === "number" && typeof pt.clientY === "number") {
+        lastPointerRef.current = { x: pt.clientX, y: pt.clientY };
+        syncMousePassthrough(pt.clientX, pt.clientY, true);
+      } else {
+        lastPointerRef.current = null;
+        syncMousePassthrough(undefined, undefined, true);
+      }
+    });
     window.addEventListener("mousemove", onPointerTrack, { passive: true });
     window.addEventListener("pointermove", onPointerTrack, { passive: true });
     window.addEventListener("pointerdown", onPointerTrack, { passive: true });
@@ -682,6 +692,7 @@ export function HudApp() {
     window.addEventListener("blur", onWindowBlur);
     document.documentElement.addEventListener("mouseleave", onPointerLeave, { passive: true });
     return () => {
+      offSyncMouse?.();
       window.removeEventListener("mousemove", onPointerTrack);
       window.removeEventListener("pointermove", onPointerTrack);
       window.removeEventListener("pointerdown", onPointerTrack);

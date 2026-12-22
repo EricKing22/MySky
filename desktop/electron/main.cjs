@@ -52,6 +52,8 @@ const shell = {
   expanded: false,
   hudFixedCanvas: false,
   hudIgnoreMouse: false,
+  hudContentW: CAPSULE_W,
+  hudContentH: CAPSULE_H,
   stoleAppFocus: false,
   clientFocusEpoch: 0,
   anchorRight: 0,
@@ -291,12 +293,64 @@ function isAnyShellWindow(event) {
   );
 }
 
+function hudWorkAreaForMove(rawRight, rawBottom, visibleW, visibleH, dx, dy) {
+  const centerX = Math.round(rawRight - visibleW / 2);
+  const centerY = Math.round(rawBottom - visibleH / 2);
+  const probeX = dx > 0 ? Math.round(rawRight) : dx < 0 ? Math.round(rawRight - visibleW) : centerX;
+  const probeY =
+    dy > 0 ? Math.round(rawBottom) : dy < 0 ? Math.round(rawBottom - visibleH) : centerY;
+  if (typeof screen.getDisplayNearestPoint === "function") {
+    const nearest = screen.getDisplayNearestPoint({ x: probeX, y: probeY });
+    if (nearest && nearest.workArea) return nearest.workArea;
+  }
+  return currentWorkArea();
+}
+
+function clampAnchorInDisplays(rawRight, rawBottom, visibleW, visibleH, area) {
+  const displays = typeof screen.getAllDisplays === "function" ? screen.getAllDisplays() : [];
+  let hasLeftNeighbor = false;
+  let hasRightNeighbor = false;
+  let hasTopNeighbor = false;
+  let hasBottomNeighbor = false;
+  for (const disp of displays) {
+    const wa = disp && disp.workArea;
+    if (!wa) continue;
+    if (wa.x === area.x && wa.y === area.y && wa.width === area.width && wa.height === area.height) {
+      continue;
+    }
+    const yOverlap = wa.y < area.y + area.height && wa.y + wa.height > area.y;
+    const xOverlap = wa.x < area.x + area.width && wa.x + wa.width > area.x;
+    if (yOverlap && Math.abs(wa.x + wa.width - area.x) <= 2) hasLeftNeighbor = true;
+    if (yOverlap && Math.abs(wa.x - (area.x + area.width)) <= 2) hasRightNeighbor = true;
+    if (xOverlap && Math.abs(wa.y + wa.height - area.y) <= 2) hasTopNeighbor = true;
+    if (xOverlap && Math.abs(wa.y - (area.y + area.height)) <= 2) hasBottomNeighbor = true;
+  }
+  const minRight = hasLeftNeighbor ? -Infinity : area.x + 8 + visibleW;
+  const maxRight = hasRightNeighbor ? Infinity : area.x + area.width - 8;
+  const minBottom = hasTopNeighbor ? -Infinity : area.y + 8 + visibleH;
+  const maxBottom = hasBottomNeighbor ? Infinity : area.y + area.height - 8;
+  return {
+    right: clampNumber(Math.round(rawRight), minRight, maxRight),
+    bottom: clampNumber(Math.round(rawBottom), minBottom, maxBottom),
+  };
+}
+
 function currentWorkArea() {
-  const display =
-    shell.hud && !shell.hud.isDestroyed() && typeof shell.hud.getBounds === "function"
-      ? screen.getDisplayMatching(shell.hud.getBounds())
-      : screen.getPrimaryDisplay();
-  return display.workArea;
+  if (shell.hud && !shell.hud.isDestroyed() && typeof shell.hud.getBounds === "function") {
+    const b = shell.hud.getBounds();
+    if (shell.hudFixedCanvas) {
+      const vw = Math.min(b.width, shell.hudContentW || CAPSULE_W);
+      const vh = Math.min(b.height, shell.hudContentH || CAPSULE_H);
+      return screen.getDisplayMatching({
+        x: b.x + b.width - vw,
+        y: b.y + b.height - vh,
+        width: vw,
+        height: vh,
+      }).workArea;
+    }
+    return screen.getDisplayMatching(b).workArea;
+  }
+  return screen.getPrimaryDisplay().workArea;
 }
 
 function applyHudIgnoreMouse(ignore, opts) {
@@ -322,20 +376,26 @@ function placeHudAnchored(width, height) {
   const area = currentWorkArea();
   const maxW = Math.max(CAPSULE_W, Math.min(460, area.width - 24));
   const maxH = Math.max(CAPSULE_H, Math.min(440, area.height - 24));
+  const visibleW = clampNumber(Math.round(width), CAPSULE_W, maxW);
+  const visibleH = clampNumber(Math.round(height), CAPSULE_H, maxH);
+  shell.hudContentW = visibleW;
+  shell.hudContentH = visibleH;
   const minW = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_W, maxW) : CAPSULE_W;
   const minH = shell.hudFixedCanvas ? Math.min(HUD_CANVAS_H, maxH) : CAPSULE_H;
-  const targetW = clampNumber(Math.round(Math.max(width, minW)), minW, maxW);
-  const targetH = clampNumber(Math.round(Math.max(height, minH)), minH, maxH);
-  const left = clampNumber(
-    Math.round(shell.anchorRight - targetW),
-    area.x + 8,
-    area.x + area.width - targetW - 8,
+  const targetW = clampNumber(Math.max(visibleW, minW), minW, maxW);
+  const targetH = clampNumber(Math.max(visibleH, minH), minH, maxH);
+  const clampedRight = clampNumber(
+    Math.round(shell.anchorRight),
+    area.x + 8 + visibleW,
+    area.x + area.width - 8,
   );
-  const top = clampNumber(
-    Math.round(shell.anchorBottom - targetH),
-    area.y + 8,
-    area.y + area.height - targetH - 8,
+  const clampedBottom = clampNumber(
+    Math.round(shell.anchorBottom),
+    area.y + 8 + visibleH,
+    area.y + area.height - 8,
   );
+  const left = clampedRight - targetW;
+  const top = clampedBottom - targetH;
   if (typeof shell.hud.getBounds === "function") {
     const cur = shell.hud.getBounds();
     if (
@@ -368,6 +428,8 @@ function createHudWindow() {
   shell.expanded = false;
   shell.hudFixedCanvas = false;
   shell.hudIgnoreMouse = false;
+  shell.hudContentW = CAPSULE_W;
+  shell.hudContentH = CAPSULE_H;
 
   const protoHasClickThrough =
     process.platform === "darwin" &&
@@ -746,20 +808,23 @@ function registerIpcEndpoints() {
     const dx = Number(delta.dx) || 0;
     const dy = Number(delta.dy) || 0;
     const bounds = shell.hud.getBounds();
-    const area = currentWorkArea();
-    const nextX = clampNumber(
-      Math.round(bounds.x + dx),
-      area.x + 8,
-      area.x + area.width - bounds.width - 8,
-    );
-    const nextY = clampNumber(
-      Math.round(bounds.y + dy),
-      area.y + 8,
-      area.y + area.height - bounds.height - 8,
-    );
+    const rawRight = bounds.x + bounds.width + dx;
+    const rawBottom = bounds.y + bounds.height + dy;
+    const visibleW = shell.hudFixedCanvas
+      ? Math.min(bounds.width, shell.hudContentW || CAPSULE_W)
+      : bounds.width;
+    const visibleH = shell.hudFixedCanvas
+      ? Math.min(bounds.height, shell.hudContentH || CAPSULE_H)
+      : bounds.height;
+    const area = hudWorkAreaForMove(rawRight, rawBottom, visibleW, visibleH, dx, dy);
+    const clamped = clampAnchorInDisplays(rawRight, rawBottom, visibleW, visibleH, area);
+    const nextRight = clamped.right;
+    const nextBottom = clamped.bottom;
+    const nextX = nextRight - bounds.width;
+    const nextY = nextBottom - bounds.height;
     shell.hud.setPosition(nextX, nextY, false);
-    shell.anchorRight = nextX + bounds.width;
-    shell.anchorBottom = nextY + bounds.height;
+    shell.anchorRight = nextRight;
+    shell.anchorBottom = nextBottom;
   });
 
   ipcMain.on("hud:focus", (event, opts) => {
@@ -842,19 +907,21 @@ function registerIpcEndpoints() {
       window: shell.hud,
       callback: () => {
         if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
+        let payload = { inside: false, clientX: -1, clientY: -1 };
         if (
-          typeof screen.getCursorScreenPoint !== "function" ||
-          typeof shell.hud.getBounds !== "function"
+          typeof screen.getCursorScreenPoint === "function" &&
+          typeof shell.hud.getBounds === "function"
         ) {
-          return;
+          const pt = screen.getCursorScreenPoint();
+          const b = shell.hud.getBounds();
+          const inside =
+            pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
+          payload = { inside, clientX: pt.x - b.x, clientY: pt.y - b.y };
         }
-        const pt = screen.getCursorScreenPoint();
-        const b = shell.hud.getBounds();
-        const inside =
-          pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
-        if (!inside) {
+        if (!payload.inside) {
           applyHudIgnoreMouse(true);
         }
+        shell.hud.webContents?.send("hud:sync-mouse-passthrough", payload);
       },
     });
   });

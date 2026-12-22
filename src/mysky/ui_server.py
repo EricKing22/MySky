@@ -1695,23 +1695,7 @@ class UiControlHub:
                 {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
             )
 
-    async def _finalize_worker_run(
-        self,
-        run_id: int,
-        recorder: _SessionRecorder | None,
-        *,
-        completed: bool,
-        steps: int,
-        reason_code: str,
-    ) -> None:
-        if recorder is not None:
-            with contextlib.suppress(OSError):
-                recorder.end(
-                    run_id=run_id,
-                    completed=completed,
-                    steps=steps,
-                    reason_code=reason_code,
-                )
+    async def _finalize_worker_run(self, run_id: int) -> None:
         if run_id != self._run_id:
             return
         denied = self._deny_pending_confirm_sync()
@@ -1743,6 +1727,7 @@ class UiControlHub:
         end_steps = 0
         end_reason = "cancelled"
         end_reason_detail = "cancelled"
+        outcome_locked = False
         t_run_start = time.perf_counter()
         try:
             if prev_task is not None and not prev_task.done():
@@ -1758,6 +1743,7 @@ class UiControlHub:
             end_reason = _classify_end_reason_code(
                 completed=summary.completed, has_ask=bool(last_ask), raw_reason=summary.reason
             )
+            outcome_locked = True
             if recorder is not None:
                 with contextlib.suppress(OSError):
                     recorder.end(
@@ -1769,22 +1755,26 @@ class UiControlHub:
             if run_id == self._run_id:
                 await self._broadcast_run_outcome(summary, last_ask)
         except asyncio.CancelledError:
-            controller.cancel()
-            end_reason = "cancelled"
-            end_reason_detail = "cancelled"
+            if not outcome_locked:
+                controller.cancel()
+                end_completed = False
+                end_reason = "cancelled"
+                end_reason_detail = "cancelled"
             raise
         except Exception as exc:
-            end_reason = f"error:{type(exc).__name__}"
-            end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
-            if run_id == self._run_id:
-                await self.broadcast(
-                    {
-                        "type": "notice",
-                        "kind": "error",
-                        "text": f"执行连接异常：{type(exc).__name__}",
-                        "ok": False,
-                    }
-                )
+            if not outcome_locked:
+                end_completed = False
+                end_reason = f"error:{type(exc).__name__}"
+                end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
+                if run_id == self._run_id:
+                    await self.broadcast(
+                        {
+                            "type": "notice",
+                            "kind": "error",
+                            "text": f"执行连接异常：{type(exc).__name__}",
+                            "ok": False,
+                        }
+                    )
         finally:
             if recorder is not None:
                 with contextlib.suppress(OSError):
@@ -1806,13 +1796,7 @@ class UiControlHub:
                         "elapsed_ms": round((time.perf_counter() - t_run_start) * 1000.0, 1),
                     }
                 )
-            await self._finalize_worker_run(
-                run_id,
-                recorder,
-                completed=end_completed,
-                steps=end_steps,
-                reason_code=end_reason,
-            )
+            await self._finalize_worker_run(run_id)
 
     async def close(self) -> None:
         await self.stop_goal("shutdown")

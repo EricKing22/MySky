@@ -27,5 +27,6 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   onToggleRecording: (cb) => bindChannel("hud:toggle-recording", cb),
   onSetDuplexMode: (cb) => bindChannel("hud:set-duplex-mode", cb),
   onEmergencyStop: (cb) => bindChannel("hud:emergency-stop", cb),
+  onSyncMousePassthrough: (cb) => bindChannel("hud:sync-mouse-passthrough", cb),
   onSettingsRefresh: (cb) => bindChannel("settings:refresh", cb),
 });

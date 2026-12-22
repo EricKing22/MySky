@@ -2293,3 +2293,65 @@ async def test_ui_observer_ws_never_blocks_hud_disconnect_cancel_or_mutates(
         assert hub._run_id == run_id_before
         assert hub._task is None
     await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_run_worker_locks_outcome_when_cancelled_during_outcome_broadcast(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Cancellation during outcome broadcast must not diverge recorder JSONL vs trace run.end."""
+    from types import SimpleNamespace
+
+    from mysky.ui_server import _SessionRecorder
+
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path)
+    hub = app.state.mysky_ui_hub
+    recorder = _SessionRecorder(tmp_path, run_id=1, goal_len=4)
+
+    class _DoneController:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        async def run_goal(self, goal: str, *, gateway_url: str) -> Any:
+            return SimpleNamespace(completed=True, steps=2, reason="done")
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    ctrl = _DoneController()
+    hub._run_id = 1
+    hub._state = "running"
+    hub._controller = ctrl
+    ready = asyncio.Event()
+    ready.set()
+
+    async def _cancel_on_outcome(summary: Any, last_ask: list[str]) -> None:
+        raise asyncio.CancelledError
+
+    with (
+        patch.object(hub, "_broadcast_run_outcome", side_effect=_cancel_on_outcome),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await hub._run_worker(
+            1,
+            ctrl,  # type: ignore[arg-type]
+            "test",
+            hub._store.get(),
+            ready,
+            None,
+            [],
+            recorder,
+        )
+
+    assert ctrl.cancelled is False
+    rec_rows = [json.loads(line) for line in recorder.path.read_text("utf-8").splitlines()]
+    rec_ends = [r for r in rec_rows if r.get("event") == "run.end"]
+    assert len(rec_ends) == 1
+    assert rec_ends[0]["completed"] is True
+    assert rec_ends[0]["reason_code"] == "completed"
+
+    trace_ends = [ev for ev in hub.traces_list() if ev.get("kind") == "run.end"]
+    assert len(trace_ends) == 1
+    assert trace_ends[0]["completed"] is True
+    assert trace_ends[0]["reason"] == "completed"
+    await hub.close()
