@@ -135,13 +135,13 @@ def test_git_history_scanner_fails_closed_on_missing_objects_or_unreadable_log(
     repo.mkdir()
 
     def git(*args: str, stdin: str | None = None) -> str:
-        return subprocess.run(
+        raw_out = subprocess.run(
             ["git", "-C", str(repo), *args],
-            input=stdin,
-            text=True,
+            input=stdin.encode("utf-8") if stdin is not None else None,
             capture_output=True,
             check=True,
-        ).stdout.strip()
+        ).stdout
+        return raw_out.decode("utf-8", errors="replace").strip()
 
     git("init", "-b", "main")
     git("config", "user.name", "Test")

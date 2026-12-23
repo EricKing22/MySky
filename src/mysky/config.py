@@ -289,6 +289,13 @@ class SafetySettings:
         "com.agilebits.onepassword",
         "com.agilebits.onepassword7",
         "com.bitwarden.",
+        "systemsettings.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "credentialuibroker.exe",
+        "consent.exe",
     )
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 0

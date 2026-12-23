@@ -84,10 +84,14 @@ def encode_frame_jpeg(
 ) -> tuple[bytes, str]:
     """Resize if wider than `max_width`, encode JPEG, and return `(bytes, sha256_prefix)`."""
     frame_digest = digest or compute_frame_digest(image)
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     if rgb.width > max_width:
         new_h = max(1, round(rgb.height * (max_width / rgb.width)))
-        rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+        factor = rgb.width // max_width
+        if factor >= 2:
+            rgb = rgb.reduce(factor)
+        if rgb.size != (max_width, new_h):
+            rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=quality)
     return buf.getvalue(), frame_digest

@@ -129,7 +129,8 @@ def test_macos_26_auto_capture_uses_screencapture_without_mss_and_cleans_temp_bm
     assert hashlib.sha256(img1.tobytes()).digest() == hashlib.sha256(img2.tobytes()).digest()
     assert len(seen_cmds) == 2
     assert seen_cmds[0][:-1] == ["/usr/sbin/screencapture", "-x", "-D", "2", "-t", "bmp"]
-    assert seen_modes == [0o600, 0o600]
+    if os.name != "nt":
+        assert seen_modes == [0o600, 0o600]
     assert all(not os.path.exists(p) for p in seen_paths)
 
 

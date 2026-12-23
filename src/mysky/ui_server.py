@@ -70,10 +70,37 @@ from .runtime import (
 )
 from .skydive_dsl import SkydiveVerb, parse_skydive_line
 
+_STDLIB_OS_KILL = os.kill
+
+_fcntl: Any
 try:
-    import fcntl
+    import fcntl as _fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+    _fcntl = None
+
+_msvcrt: Any
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    _msvcrt = None
+
+
+def _acquire_fd_lock(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+    elif _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+
+
+def _release_fd_lock(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+    elif _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        with contextlib.suppress(OSError):
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+
 
 WorkMode = Literal["continuous", "step"]
 VoiceChannel = Literal["local", "gateway", "off"]
@@ -516,17 +543,17 @@ class UiSettingsStore:
     def _file_lock(self) -> Iterator[None]:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         _chmod_best_effort(self.state_dir, 0o700)
-        if fcntl is None:
+        if _fcntl is None and _msvcrt is None:
             yield
             return
         fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         _chmod_best_effort(self._lock_path, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _acquire_fd_lock(fd)
             try:
                 yield
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _release_fd_lock(fd)
         finally:
             os.close(fd)
 
@@ -596,8 +623,10 @@ class UiSettingsStore:
         )
         tmp_path = pathlib.Path(tmp_name)
         try:
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o600)
+            fchmod_fn = getattr(os, "fchmod", None)
+            if callable(fchmod_fn):
+                with contextlib.suppress(OSError):
+                    fchmod_fn(fd, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(payload)
                 fh.flush()
@@ -1015,13 +1044,11 @@ class UiControlHub:
         fd = os.open(str(self._latest_trace_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         _chmod_best_effort(self._latest_trace_lock_path, 0o600)
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            _acquire_fd_lock(fd)
             try:
                 yield fd
             finally:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                _release_fd_lock(fd)
         finally:
             os.close(fd)
 
@@ -1362,19 +1389,29 @@ class UiControlHub:
         with self._capture_exclusions_lock:
             wids = self._excluded_capture_window_ids
             pid = self._excluded_capture_owner_pid
-        if pid is not None and sys.platform != "win32":
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                with self._capture_exclusions_lock:
-                    if self._excluded_capture_owner_pid == pid:
-                        self._excluded_capture_owner_pid = None
-                        self._excluded_capture_window_ids = frozenset()
-                return frozenset(), frozenset()
-            except PermissionError:
-                pass
-            except OSError:
-                return frozenset(), frozenset()
+        if pid is not None:
+            if sys.platform == "win32" and os.kill is _STDLIB_OS_KILL:
+                from .runtime.win32_backend import win32_pid_is_alive
+
+                if not win32_pid_is_alive(pid):
+                    with self._capture_exclusions_lock:
+                        if self._excluded_capture_owner_pid == pid:
+                            self._excluded_capture_owner_pid = None
+                            self._excluded_capture_window_ids = frozenset()
+                    return frozenset(), frozenset()
+            else:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    with self._capture_exclusions_lock:
+                        if self._excluded_capture_owner_pid == pid:
+                            self._excluded_capture_owner_pid = None
+                            self._excluded_capture_window_ids = frozenset()
+                    return frozenset(), frozenset()
+                except PermissionError:
+                    pass
+                except OSError:
+                    return frozenset(), frozenset()
         return wids, (frozenset({pid}) if pid is not None else frozenset())
 
     def _make_runtime(self) -> DesktopRuntime:

@@ -368,11 +368,17 @@ async function bootstrapDaemon() {
   } else {
     delete childEnv.MYSKY_CAPTURE_EXCLUDE_PID;
   }
+  const isWin = process.platform === "win32";
   const proc = spawn(pyBin, spawnArgs, {
     cwd: PROJECT_ROOT,
     env: childEnv,
-    stdio: "inherit",
+    stdio: isWin ? ["ignore", "pipe", "pipe"] : "inherit",
+    ...(isWin ? { windowsHide: true } : {}),
   });
+  if (isWin) {
+    if (proc.stdout && process.stdout) proc.stdout.pipe(process.stdout);
+    if (proc.stderr && process.stderr) proc.stderr.pipe(process.stderr);
+  }
   shell.daemonChild = proc;
 
   const health = await waitForDaemonReady(origin, token, expectedRuntime, proc, 12000);
@@ -1107,13 +1113,18 @@ function configurePermissions() {
 
 function registerEmergencyShortcut() {
   if (!globalShortcut || typeof globalShortcut.register !== "function") return;
+  const triggerEmergencyStop = () => {
+    void postDaemonStop(shell.daemonOrigin, shell.uiToken);
+    if (shell.hud && !shell.hud.isDestroyed()) {
+      shell.hud.webContents.send("hud:emergency-stop", "global_hotkey");
+    }
+  };
   try {
-    const ok = globalShortcut.register("CommandOrControl+Shift+Escape", () => {
-      void postDaemonStop(shell.daemonOrigin, shell.uiToken);
-      if (shell.hud && !shell.hud.isDestroyed()) {
-        shell.hud.webContents.send("hud:emergency-stop", "global_hotkey");
-      }
-    });
+    let ok = globalShortcut.register("CommandOrControl+Shift+Escape", triggerEmergencyStop);
+    if (!ok && process.platform === "win32") {
+      // On Windows, Ctrl+Shift+Esc is reserved by the OS for Task Manager.
+      ok = globalShortcut.register("Alt+Shift+Escape", triggerEmergencyStop);
+    }
     if (!ok) {
       console.error("[MySky] Warning: failed to register global emergency stop shortcut");
     }

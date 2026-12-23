@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#models"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="Technical Report Coming Soon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS and Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS, Windows, and Linux">
 </p>
 
 <p>
@@ -161,7 +161,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
   </picture>
 </p>
 
-- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device SenseVoice INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
+- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `DXGI` / `X11`) paired with default on-device SenseVoice INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Persistent WebSocket (`src/mysky/duplex/realtime_adapter.py`) to self-hosted `vLLM-Omni` with warm KV cache, native `<|silent|>` / `<|respond|>`, and `response.cancel` preemption.
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution.
 
@@ -169,7 +169,7 @@ Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Pr
 
 ## Quick Start
 
-Requires **Python 3.10+** and **Node.js 20+** (macOS Apple Silicon primary; Linux X11 and virtual sandbox supported).
+Requires **Python 3.10+** and **Node.js 20+** (macOS Apple Silicon primary; Windows 10/11 DXGI/Win32, Linux X11, and virtual sandbox supported).
 
 ### 1. Install
 
@@ -230,7 +230,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | Trigger / Setting | Default | Local Behavior |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc`) | Always on | Global emergency kill switch |
+| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`) | Always on | Global emergency kill switch |
 | `Cmd+Shift+M` (`Ctrl+Shift+M`) | Always on | Mute or unmute microphone |
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |

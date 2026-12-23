@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import stat
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -229,8 +230,9 @@ def test_settings_persistence_permissions_origin_token_isolation_and_cross_insta
             )
             assert upd.status_code == 200
             assert upd.json()["revision"] == 2
-            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
-            assert stat.S_IMODE(store.file_path.stat().st_mode) == 0o600
+            if sys.platform != "win32":
+                assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+                assert stat.S_IMODE(store.file_path.stat().st_mode) == 0o600
             assert env_token not in store.file_path.read_text(encoding="utf-8")
 
             # Stale revision returns 409 with latest current settings.
@@ -638,7 +640,8 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
 
             trace_files = sorted((state_dir / "sessions").glob("run-*.jsonl"))
             assert len(trace_files) >= 2
-            assert stat.S_IMODE(trace_files[-1].stat().st_mode) == 0o600
+            if sys.platform != "win32":
+                assert stat.S_IMODE(trace_files[-1].stat().st_mode) == 0o600
             entries = [
                 json.loads(line)
                 for line in trace_files[-1].read_text(encoding="utf-8").splitlines()

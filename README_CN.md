@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#开源模型"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="技术报告即将发布"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT 协议"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS 与 Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS、Windows 与 Linux">
 </p>
 
 <p>
@@ -161,7 +161,7 @@
   </picture>
 </p>
 
-- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 SenseVoice INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
+- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `DXGI` / `X11`）+ 默认本机 SenseVoice INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：单条持久化 WebSocket（`src/mysky/duplex/realtime_adapter.py`）直连本地 `vLLM-Omni`，保持热 KV 缓存、原生 `<|silent|>` / `<|respond|>` 门控与在途 `response.cancel` 抢占。
 - **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认。
 
@@ -169,7 +169,7 @@
 
 ## 快速开始
 
-环境要求：**Python 3.10+** 与 **Node.js 20+**（优先支持 macOS Apple Silicon，同时支持 Linux X11 与虚拟沙盒）。
+环境要求：**Python 3.10+** 与 **Node.js 20+**（优先支持 macOS Apple Silicon，同时支持 Windows 10/11 原生 DXGI/Win32、Linux X11 与虚拟沙盒）。
 
 ### 1. 安装依赖
 
@@ -230,7 +230,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | 触发方式 / 配置 | 默认态 | 本地行为 |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
+| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
 | `Cmd+Shift+M`（Linux `Ctrl+Shift+M`） | 始终生效 | 一键静音或恢复麦克风 |
 | `Esc` | 始终生效 | 运行中立即停手，空闲时收起面板 |
 | `Y` / `N` | `supervised` | 删除与高危操作本地二次确认 |

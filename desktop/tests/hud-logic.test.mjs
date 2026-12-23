@@ -2222,7 +2222,8 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
   assert.ok(HUD_MOTION_TIMINGS.collapseMs < HUD_MOTION_TIMINGS.windowShrinkDelayMs);
   assert.ok(HUD_MOTION_TIMINGS.bodyRevealDelayMs < HUD_MOTION_TIMINGS.expandMs);
 
-  const readSrc = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
+  const readSrc = (rel) =>
+    fs.readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const motionCss = readSrc("../src/shared/motion.css");
   const hudCss = readSrc("../src/hud/styles.css");
   const overlayCss = readSrc("../src/overlay/styles.css");

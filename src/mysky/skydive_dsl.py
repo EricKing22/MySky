@@ -212,6 +212,27 @@ _LINUX_SYMBOLIC_HOTKEYS: dict[str, tuple[str, ...]] = {
     "launchpad": ("super",),
 }
 
+_WINDOWS_SYMBOLIC_HOTKEYS: dict[str, tuple[str, ...]] = {
+    "spotlight": ("cmd", "s"),
+    "spotlight_window": ("cmd", "e"),
+    "space_left": ("cmd", "ctrl", "left"),
+    "space_right": ("cmd", "ctrl", "right"),
+    "mission_control": ("cmd", "tab"),
+    "show_desktop": ("cmd", "d"),
+    "application_windows": ("alt", "tab"),
+    "next_input_source": ("cmd", "space"),
+    "previous_input_source": ("cmd", "shift", "space"),
+    "screenshot": ("printscreen",),
+    "screenshot_region": ("cmd", "shift", "s"),
+    "screenshot_to_clipboard": ("printscreen",),
+    "screenshot_region_to_clipboard": ("cmd", "shift", "s"),
+    "focus_next_window": ("alt", "tab"),
+    "character_viewer": ("cmd", "."),
+    "zoom_in": ("ctrl", "plus"),
+    "zoom_out": ("ctrl", "minus"),
+    "launchpad": ("cmd",),
+}
+
 SKYDIVE_17_SYSTEM_PROMPT = (
     "You are MySky, a precise real-time desktop vision-action controller. "
     "Given the current desktop view and user goal, output ONLY raw Skydive-17 command line(s) "
@@ -338,6 +359,11 @@ def _is_valid_press_or_hold_key(key: str, *, allow_mouse: bool = False) -> bool:
 def _is_linux_platform(platform_os: str) -> bool:
     low = (platform_os or "").strip().lower()
     return low in {"linux", "x11", "ubuntu", "debian", "fedora", "arch"}
+
+
+def _is_windows_platform(platform_os: str) -> bool:
+    low = (platform_os or "").strip().lower()
+    return low in {"windows", "win32", "win"}
 
 
 def _select_all_modifier(platform_os: str) -> str:
@@ -725,6 +751,10 @@ def parse_skydive_program(
 
 
 def _map_symbolic_hotkey(symbolic_name: str, platform_os: str) -> tuple[str, ...] | None:
+    if _is_windows_platform(platform_os):
+        return _WINDOWS_SYMBOLIC_HOTKEYS.get(symbolic_name) or _MACOS_SYMBOLIC_HOTKEYS.get(
+            symbolic_name
+        )
     if _is_linux_platform(platform_os):
         return _LINUX_SYMBOLIC_HOTKEYS.get(symbolic_name) or _MACOS_SYMBOLIC_HOTKEYS.get(
             symbolic_name

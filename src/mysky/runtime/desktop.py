@@ -1,4 +1,4 @@
-"""Cross-platform local desktop runtime for macOS (Quartz/screencapture/lsappinfo/AppKit) and Linux X11 (mss/xdotool)."""
+"""Cross-platform local desktop runtime for macOS, Linux X11, and Windows Win32."""
 
 from __future__ import annotations
 
@@ -39,14 +39,42 @@ from ..protocol import (
     NormCoord,
     clamp_scroll,
     normalize_key_name,
+    now_ms,
     parse_canonical_hotkey,
 )
-from .base import DesktopRuntime, DispatchAborted, WindowInfo
+from .base import (
+    DesktopRuntime,
+    DispatchAborted,
+    WindowInfo,
+    compute_frame_digest,
+    encode_frame_jpeg,
+)
 from .macos_ax import (
     extract_macos_ax_tree,
     macos_ax_is_trusted,
     parse_macos_window_identity,
 )
+from .win32_backend import (
+    ensure_win32_dpi_awareness,
+    resolve_windows_open_target,
+    win32_foreground_window,
+    win32_grab_screen,
+    win32_is_available,
+    win32_monitor_bounds,
+    win32_mouse_button,
+    win32_mouse_click,
+    win32_mouse_scroll,
+    win32_move_cursor,
+    win32_open_target,
+    win32_pid_is_alive,
+    win32_pointer_position,
+    win32_select_all,
+    win32_send_hotkey,
+    win32_tap_backspace,
+    win32_type_text,
+    win32_window_bounds,
+)
+from .win32_dxgi import DxgiDesktopDuplicator, dxgi_is_supported, get_shared_dxgi_duplicator
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -234,9 +262,14 @@ def _parse_positive_int_env(name: str) -> int | None:
     return val if 1 <= val <= 0x7FFFFFFF else None
 
 
+_STDLIB_OS_KILL = os.kill
+
+
 def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0 or sys.platform == "win32":
-        return pid > 0
+    if pid <= 0:
+        return False
+    if sys.platform == "win32" and os.kill is _STDLIB_OS_KILL:
+        return win32_pid_is_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -724,6 +757,21 @@ def doctor_checks() -> dict[str, Any]:
             warnings.append(
                 "screencapture CLI missing; macOS screen capture backend 'screencapture' will fail"
             )
+    elif system == "windows":
+        checks["win32_available"] = win32_is_available()
+        checks["dxgi_available"] = dxgi_is_supported()
+        checks["dpi_aware"] = ensure_win32_dpi_awareness()
+        win_mode = os.environ.get("MYSKY_WINDOWS_CAPTURE_BACKEND", "auto").strip().lower()
+        if win_mode == "gdi":
+            checks["windows_capture_backend"] = "win32_gdi"
+        elif win_mode == "mss":
+            checks["windows_capture_backend"] = "mss" if checks["mss_installed"] else "win32_gdi"
+        elif checks["dxgi_available"]:
+            checks["windows_capture_backend"] = "dxgi"
+        else:
+            checks["windows_capture_backend"] = "mss" if checks["mss_installed"] else "win32_gdi"
+        if not checks["win32_available"]:
+            warnings.append("Win32 user32/kernel32 ctypes bindings unavailable")
     checks["warnings"] = warnings
     return checks
 
@@ -795,7 +843,31 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._macos_quartz_exclude_warned = False
         self._capture_exclusions_provider = capture_exclusions_provider
         self._env_exclude_pid = _parse_positive_int_env("MYSKY_CAPTURE_EXCLUDE_PID")
+        self._win32_dxgi: DxgiDesktopDuplicator | None = None
+        self._win32_dxgi_disabled = False
+        self._win32_dxgi_lock = threading.Lock()
         register_macos_main_loop()
+
+    def _active_win32_dxgi(self) -> DxgiDesktopDuplicator | None:
+        if self.system != "windows" or self._win32_dxgi_disabled:
+            return None
+        mode = os.environ.get("MYSKY_WINDOWS_CAPTURE_BACKEND", "auto").strip().lower()
+        if mode in {"mss", "gdi"} or not dxgi_is_supported():
+            return None
+        with self._win32_dxgi_lock:
+            if self._win32_dxgi is None:
+                self._win32_dxgi = get_shared_dxgi_duplicator(self.monitor_index)
+            return self._win32_dxgi
+
+    def _disable_win32_dxgi(self, exc: Exception) -> None:
+        with self._win32_dxgi_lock:
+            if not self._win32_dxgi_disabled:
+                self._win32_dxgi_disabled = True
+                _LOGGER.warning(
+                    "Windows DXGI capture unavailable (%s); falling back to mss/GDI",
+                    type(exc).__name__,
+                )
+            self._win32_dxgi = None
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""
@@ -876,6 +948,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         win_bounds = exp_win.bounds if isinstance(exp_win, WindowInfo) else None
         if win_bounds is None and self.system == "linux" and isinstance(exp_win, WindowInfo):
             win_bounds = self._linux_window_bounds(exp_win.window_id)
+        elif win_bounds is None and self.system == "windows" and isinstance(exp_win, WindowInfo):
+            win_bounds = win32_window_bounds(exp_win.window_id)
         scroll_pt = self._compute_fallback_scroll_target(
             self._effective_screen_bounds(), win_bounds
         )
@@ -887,11 +961,11 @@ class LocalDesktopRuntime(DesktopRuntime):
         return {"scroll_target_px": scroll_pt}
 
     def prepare_action(self, action: DesktopAction) -> dict[str, Any] | None:
-        """Stage pre-dispatch metadata (scroll anchor, Quartz typing check, macOS app lookup)
+        """Stage pre-dispatch metadata (scroll anchor, Quartz typing check, OS app lookup)
         BEFORE final live safety checks so no blocking lookup runs after verification.
         """
         if action.kind is ActionKind.SCROLL and action.target is None:
-            if self.system in {"darwin", "linux"}:
+            if self.system in {"darwin", "linux", "windows"}:
                 return self._prepare_targetless_scroll()
             return None
         if action.kind is ActionKind.TYPE_TEXT:
@@ -915,6 +989,15 @@ class LocalDesktopRuntime(DesktopRuntime):
             if cmd is None:
                 return {"macos_open_not_found": True}
             return {"macos_open_cmd": cmd}
+        if action.kind is ActionKind.OPEN_APP and self.system == "windows":
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            target = resolve_windows_open_target(action.text)
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if target is None:
+                return {"windows_open_not_found": True}
+            return {"windows_open_target": target}
         return None
 
     def _select_mss_monitor(self, sct: Any) -> dict[str, int]:
@@ -924,11 +1007,12 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _grab_mss(self) -> Image.Image:
         import mss
 
-        # Open a fresh mss context per call so worker-thread captures stay X11 thread-safe.
-        with mss.mss() as sct:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        # Open a fresh mss context per call so worker-thread captures stay X11/GDI thread-safe.
+        with mss_cls() as sct:
             mon = self._select_mss_monitor(sct)
             shot = sct.grab(mon)
-            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            return Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
 
     def _grab_macos_screencapture(self) -> Image.Image:
         sc_bin = _screencapture_path()
@@ -1005,10 +1089,16 @@ class LocalDesktopRuntime(DesktopRuntime):
                 round(bounds.size.width),
                 round(bounds.size.height),
             )
+        if self.system == "windows":
+            ensure_win32_dpi_awareness()
+            win_bounds = win32_monitor_bounds(self.monitor_index)
+            if win_bounds is not None:
+                return win_bounds
         if _has_module("mss"):
             import mss
 
-            with mss.mss() as sct:
+            mss_cls = getattr(mss, "MSS", mss.mss)
+            with mss_cls() as sct:
                 mon = self._select_mss_monitor(sct)
                 return (
                     int(mon.get("left", 0)),
@@ -1157,6 +1247,24 @@ class LocalDesktopRuntime(DesktopRuntime):
             return owned, "ok"
 
     def capture_image(self) -> Image.Image:
+        if self.system == "windows":
+            ensure_win32_dpi_awareness()
+            dxgi = self._active_win32_dxgi()
+            if dxgi is not None:
+                try:
+                    return dxgi.grab()
+                except Exception as exc:
+                    self._disable_win32_dxgi(exc)
+            mode = os.environ.get("MYSKY_WINDOWS_CAPTURE_BACKEND", "auto").strip().lower()
+            if mode != "gdi" and _has_module("mss"):
+                try:
+                    return self._grab_mss()
+                except Exception:
+                    pass
+            win_bounds = win32_monitor_bounds(self.monitor_index)
+            if win_bounds is not None:
+                return win32_grab_screen(win_bounds)
+            return self._grab_mss()
         if self.system != "darwin":
             return self._grab_mss()
         raw_mode = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
@@ -1214,6 +1322,128 @@ class LocalDesktopRuntime(DesktopRuntime):
         if time.monotonic() - t0 > _MACOS_MSS_SLOW_FALLBACK_S and _screencapture_path():
             self._macos_prefer_screencapture = True
         return img
+
+    def _can_use_win32_dxgi_fast_frame(self) -> bool:
+        return (
+            self.system == "windows"
+            and "capture_image" not in self.__dict__
+            and type(self).capture_image is LocalDesktopRuntime.capture_image
+            and self._active_win32_dxgi() is not None
+        )
+
+    def capture_frame(
+        self,
+        frame_seq: int,
+        *,
+        max_width: int = 1280,
+        quality: int = 80,
+    ) -> FrameRecord:
+        if self._can_use_win32_dxgi_fast_frame():
+            dxgi = self._active_win32_dxgi()
+            if dxgi is not None:
+                try:
+                    win_before = self.foreground_window()
+                    img, (nat_w, nat_h), epoch = dxgi.grab_for_encode(max_width=max_width)
+                    win_after = self.foreground_window()
+                    digest = dxgi.get_cached_digest(epoch)
+                    if digest is None:
+                        digest = compute_frame_digest(img)
+                        dxgi.set_cached_digest(epoch, digest)
+                    jpeg_bytes = dxgi.get_cached_jpeg(epoch, max_width, quality)
+                    if jpeg_bytes is None:
+                        jpeg_bytes, _ = encode_frame_jpeg(
+                            img, max_width=max_width, quality=quality, digest=digest
+                        )
+                        dxgi.set_cached_jpeg(epoch, max_width, quality, jpeg_bytes)
+                    return FrameRecord(
+                        frame_seq=frame_seq,
+                        captured_ms=now_ms(),
+                        width=nat_w,
+                        height=nat_h,
+                        jpeg_bytes=jpeg_bytes,
+                        digest=digest,
+                        window_title=win_after.title,
+                        window_app=win_after.app_name,
+                        window_owner=win_after.owner_name,
+                        window_id=win_after.window_id,
+                        window_readable=bool(win_before.readable and win_after.readable),
+                        window_stable=bool(win_before == win_after),
+                        pre_window_title=win_before.title,
+                        pre_window_app=win_before.app_name,
+                        pre_window_owner=win_before.owner_name,
+                        pre_window_id=win_before.window_id,
+                        pre_handoff_target_id=win_before.handoff_target_id,
+                        handoff_target_id=win_after.handoff_target_id,
+                        pre_window_bundle_id=win_before.bundle_id,
+                        window_bundle_id=win_after.bundle_id,
+                    )
+                except Exception as exc:
+                    self._disable_win32_dxgi(exc)
+        return super().capture_frame(frame_seq, max_width=max_width, quality=quality)
+
+    def capture_if_changed(
+        self,
+        frame_seq: int,
+        *,
+        last_digest: str,
+        force: bool = False,
+        max_width: int = 1280,
+        quality: int = 80,
+        pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
+    ) -> FrameRecord | None:
+        if self._can_use_win32_dxgi_fast_frame():
+            dxgi = self._active_win32_dxgi()
+            if dxgi is not None:
+                win_before = self.foreground_window()
+                if pre_capture_allow is not None and not pre_capture_allow(win_before):
+                    return None
+                try:
+                    img, (nat_w, nat_h), epoch = dxgi.grab_for_encode(max_width=max_width)
+                    digest = dxgi.get_cached_digest(epoch)
+                    if digest is None:
+                        digest = compute_frame_digest(img)
+                        dxgi.set_cached_digest(epoch, digest)
+                    if not force and digest == last_digest:
+                        return None
+                    win_after = self.foreground_window()
+                    jpeg_bytes = dxgi.get_cached_jpeg(epoch, max_width, quality)
+                    if jpeg_bytes is None:
+                        jpeg_bytes, _ = encode_frame_jpeg(
+                            img, max_width=max_width, quality=quality, digest=digest
+                        )
+                        dxgi.set_cached_jpeg(epoch, max_width, quality, jpeg_bytes)
+                    return FrameRecord(
+                        frame_seq=frame_seq,
+                        captured_ms=now_ms(),
+                        width=nat_w,
+                        height=nat_h,
+                        jpeg_bytes=jpeg_bytes,
+                        digest=digest,
+                        window_title=win_after.title,
+                        window_app=win_after.app_name,
+                        window_owner=win_after.owner_name,
+                        window_id=win_after.window_id,
+                        window_readable=bool(win_before.readable and win_after.readable),
+                        window_stable=bool(win_before == win_after),
+                        pre_window_title=win_before.title,
+                        pre_window_app=win_before.app_name,
+                        pre_window_owner=win_before.owner_name,
+                        pre_window_id=win_before.window_id,
+                        pre_handoff_target_id=win_before.handoff_target_id,
+                        handoff_target_id=win_after.handoff_target_id,
+                        pre_window_bundle_id=win_before.bundle_id,
+                        window_bundle_id=win_after.bundle_id,
+                    )
+                except Exception as exc:
+                    self._disable_win32_dxgi(exc)
+        return super().capture_if_changed(
+            frame_seq,
+            last_digest=last_digest,
+            force=force,
+            max_width=max_width,
+            quality=quality,
+            pre_capture_allow=pre_capture_allow,
+        )
 
     def capture_ax_tree(
         self,
@@ -1663,6 +1893,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         if self.system == "darwin":
             fast_win = self._macos_foreground_inprocess()
             return fast_win if fast_win is not None else self._macos_foreground_applescript()
+        if self.system == "windows":
+            return win32_foreground_window()
         return WindowInfo(readable=False)
 
     def pointer_position(self) -> tuple[int, int] | None:
@@ -1677,6 +1909,8 @@ class LocalDesktopRuntime(DesktopRuntime):
 
             loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
             return (round(loc.x), round(loc.y))
+        elif self.system == "windows":
+            return win32_pointer_position()
         return None
 
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
@@ -1696,6 +1930,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                 detail = self._dispatch_linux(action)
             elif self.system == "darwin":
                 detail = self._dispatch_macos(action)
+            elif self.system == "windows":
+                detail = self._dispatch_windows(action)
             else:
                 raise RuntimeError(f"Unsupported desktop platform: {self.system}")
             return ExecutionReceipt(
@@ -1849,6 +2085,111 @@ class LocalDesktopRuntime(DesktopRuntime):
             )
             return f"x11 open {action.text}"
         raise RuntimeError(f"Unhandled Linux action: {action.kind.value}")
+
+    def _windows_dispatch_pointer(self, action: DesktopAction) -> str:
+        assert action.target is not None
+        px, py = self._to_screen(action.target)
+        win32_move_cursor(px, py)
+        if action.kind is not ActionKind.MOVE:
+            self._recheck_before_input((px, py))
+        if action.kind is ActionKind.CLICK:
+            win32_mouse_click("left")
+        elif action.kind is ActionKind.DOUBLE_CLICK:
+            win32_mouse_click("left")
+            self._recheck_before_input((px, py))
+            win32_mouse_click("left")
+        elif action.kind is ActionKind.RIGHT_CLICK:
+            win32_mouse_click("right")
+        return f"win32 {action.kind.value} ({px}, {py})"
+
+    def _windows_dispatch_drag(self, action: DesktopAction) -> str:
+        assert action.target is not None and action.end_target is not None
+        bounds = self._effective_screen_bounds()
+        sx, sy = self._to_screen(action.target, bounds)
+        ex, ey = self._to_screen(action.end_target, bounds)
+        win32_move_cursor(sx, sy)
+        self._recheck_before_input((sx, sy))
+        win32_mouse_button("left", down=True)
+        try:
+            if (ex, ey) != (sx, sy):
+                steps = 8
+                for idx in range(1, steps + 1):
+                    if self._is_dispatch_cancelled():
+                        raise DispatchAborted("cancelled", "cancelled")
+                    t = idx / steps
+                    mx = round(sx + (ex - sx) * t)
+                    my = round(sy + (ey - sy) * t)
+                    win32_move_cursor(mx, my)
+                    if idx < steps:
+                        time.sleep(0.008)
+        finally:
+            win32_mouse_button("left", down=False)
+        return f"win32 drag ({sx},{sy})->({ex},{ey})"
+
+    def _windows_dispatch_scroll(self, action: DesktopAction) -> str:
+        scroll_pt = (
+            self._to_screen(action.target)
+            if action.target is not None
+            else self._pinned_scroll_target()
+        )
+        if scroll_pt is not None:
+            px, py = scroll_pt
+            win32_move_cursor(px, py)
+            self._recheck_before_input((px, py))
+        dx = clamp_scroll(action.delta_x)
+        dy = clamp_scroll(action.delta_y)
+        win32_mouse_scroll(dx, dy)
+        return f"win32 scroll dx={dx} dy={dy}"
+
+    def _windows_dispatch_type_text(self, action: DesktopAction) -> str:
+        self._validate_type_text(action.text)
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        if action.replace:
+            win32_select_all()
+            if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
+                raise DispatchAborted("cancelled", "cancelled")
+            win32_tap_backspace()
+            if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
+                raise DispatchAborted("cancelled", "cancelled")
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        win32_type_text(action.text)
+        verb = "replace" if action.replace else "type"
+        return f"win32 {verb} {len(action.text)} chars"
+
+    def _windows_dispatch_open_app(self, action: DesktopAction) -> str:
+        prep = self._get_pinned_prep() or {}
+        if prep.get("windows_open_not_found"):
+            raise _OpenAppNotFoundError("invalid or empty Windows open_app target")
+        prepared_target = prep.get("windows_open_target")
+        if isinstance(prepared_target, str) and prepared_target.strip():
+            target: str | None = prepared_target.strip()
+        else:
+            target = resolve_windows_open_target(action.text)
+        if target is None:
+            raise _OpenAppNotFoundError("invalid or empty Windows open_app target")
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        win32_open_target(target)
+        return f"win32 open {action.text}"
+
+    def _dispatch_windows(self, action: DesktopAction) -> str:
+        if action.kind in _POINTER_ACTIONS:
+            return self._windows_dispatch_pointer(action)
+        if action.kind is ActionKind.DRAG:
+            return self._windows_dispatch_drag(action)
+        if action.kind is ActionKind.SCROLL:
+            return self._windows_dispatch_scroll(action)
+        if action.kind is ActionKind.TYPE_TEXT:
+            return self._windows_dispatch_type_text(action)
+        if action.kind is ActionKind.HOTKEY:
+            canonical = parse_canonical_hotkey(action.keys)
+            combo = win32_send_hotkey(canonical)
+            return f"win32 hotkey {combo}"
+        if action.kind is ActionKind.OPEN_APP:
+            return self._windows_dispatch_open_app(action)
+        raise RuntimeError(f"Unhandled Windows action: {action.kind.value}")
 
     @staticmethod
     def _macos_warp_cursor(

@@ -278,6 +278,8 @@ def scan_git_history(root: pathlib.Path) -> list[str]:
         ["git", "-C", str(root), "show-ref", "--head"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if refs_proc.returncode == 1 and not refs_proc.stdout.strip() and not refs_proc.stderr.strip():
@@ -308,6 +310,8 @@ def scan_git_history(root: pathlib.Path) -> list[str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if msg_proc.returncode != 0:
