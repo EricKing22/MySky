@@ -259,6 +259,7 @@ class SafetyGuard:
         frame_digest: str,
         current_pointer_px: tuple[int, int] | None = None,
         screen_changed: bool | None = None,
+        allow_confirm_prompt: bool = True,
     ) -> SafetyVerdict:
         """Evaluate all local safety invariants before physical dispatch.
 
@@ -304,7 +305,7 @@ class SafetyGuard:
         if risk_reason:
             if self.settings.mode == "autonomous":
                 return SafetyVerdict(allowed=True, reason="autonomous")
-            if self.confirm_callback is not None:
+            if allow_confirm_prompt and self.confirm_callback is not None:
                 if bool(self.confirm_callback(action, risk_reason)):
                     return SafetyVerdict(allowed=True, reason="user_confirmed")
                 return SafetyVerdict(

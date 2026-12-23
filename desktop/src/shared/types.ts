@@ -26,12 +26,14 @@ export interface HudStatus {
   readonly action_format?: ActionFormat;
   readonly native_audio_stream?: boolean;
   readonly video_stream_fps?: number;
+  readonly act_while_speaking?: boolean;
 }
 
 export interface UiSettings {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
   voice_auto_send: boolean;
+  act_while_speaking?: boolean;
   voice_tts: boolean;
   safety_mode: SafetyMode;
   takeover_guard: boolean;
@@ -51,6 +53,7 @@ export interface UiSettingsPatch {
   work_mode?: WorkMode;
   voice_channel?: VoiceChannel;
   voice_auto_send?: boolean;
+  act_while_speaking?: boolean;
   voice_tts?: boolean;
   safety_mode?: SafetyMode;
   takeover_guard?: boolean;
@@ -77,6 +80,7 @@ export interface GatewayProbeResult {
   readonly action_format?: ActionFormat;
   readonly native_audio_stream?: boolean;
   readonly video_stream_fps?: number;
+  readonly act_while_speaking?: boolean;
   error?: string;
 }
 
@@ -105,12 +109,19 @@ export interface NoticeItem {
   text: string;
   ok?: boolean;
   step?: number;
+  speculative?: boolean;
 }
 
 export interface TraceEvent {
   id: number;
   ts_ms: number;
-  kind: "run.start" | "step.proposal" | "step.result" | "step.error" | "run.end";
+  kind:
+    | "run.start"
+    | "step.proposal"
+    | "step.result"
+    | "step.error"
+    | "step.partial_hold"
+    | "run.end";
   run_id: number;
   goal?: string;
   work_mode?: WorkMode;
@@ -133,6 +144,8 @@ export interface TraceEvent {
   steps?: number;
   reason?: string;
   elapsed_ms?: number | null;
+  speculative?: boolean;
+  utterance_id?: string;
 }
 
 export interface ShellConfig {
@@ -194,6 +207,7 @@ export type OverlayEvent =
       endY?: number;
       scrollDir?: OverlayScrollDirection;
       step?: number;
+      speculative?: boolean;
     }
   | {
       type: "pointer.result";

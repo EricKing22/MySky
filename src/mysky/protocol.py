@@ -266,6 +266,14 @@ READ_ONLY_ACTIONS = frozenset(
     }
 )
 TERMINAL_ACTIONS = frozenset({ActionKind.DONE, ActionKind.ASK})
+SPECULATIVE_PARTIAL_ALLOWED_KINDS: frozenset[ActionKind] = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.MOVE,
+        ActionKind.SCROLL,
+    }
+)
 
 
 @dataclass(frozen=True)

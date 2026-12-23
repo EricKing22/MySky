@@ -141,6 +141,11 @@ export function humanizeNoticeText(
 ): string {
   const text = (raw || "").trim();
   if (!text) return "";
+  const speculativeMatch = text.match(/^边说边动\s*·\s*(.+)$/);
+  if (speculativeMatch) {
+    const inner = humanizeNoticeText(speculativeMatch[1], opts);
+    return inner ? `边说边动 · ${inner}` : text;
+  }
   const isErrorNotice = opts?.ok === false || opts?.kind === "error";
   if (/^noop$/i.test(text)) {
     return isErrorNotice

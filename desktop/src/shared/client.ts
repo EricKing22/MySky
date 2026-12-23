@@ -653,6 +653,7 @@ export class MySkyHudClient {
           text: String(msg.text || ""),
           ok: msg.ok === undefined ? undefined : Boolean(msg.ok),
           step: typeof msg.step === "number" ? msg.step : undefined,
+          ...(msg.speculative === true ? { speculative: true } : {}),
         });
       } else if (mtype === "trace.event") {
         if (msg.event && typeof msg.event === "object") {
@@ -702,6 +703,15 @@ export class MySkyHudClient {
     const clean = text.trim();
     if (!clean) return false;
     return this.sendJson({ type: "task.steer", text: clean });
+  }
+
+  partialSteer(text: string, utteranceId?: string): boolean {
+    const clean = text.trim();
+    if (!clean) return false;
+    const uid = (utteranceId || "").trim();
+    const payload: Record<string, unknown> = { type: "task.partial_steer", text: clean };
+    if (uid) payload.utterance_id = uid;
+    return this.sendJson(payload);
   }
 
   bargeIn(): boolean {

@@ -11,6 +11,7 @@ export interface TraceStepForFormat {
   status?: "pending" | "ok" | "blocked" | "denied" | "error";
   detail?: string;
   raw?: unknown;
+  speculative?: boolean;
 }
 
 export interface TraceRunForFormat {
@@ -144,6 +145,7 @@ export function formatRunsAsAtomicLog(runs: TraceRunForFormat[]): string {
     const lines: string[] = [`# Run #${run.runId} [${run.state}] ${run.goal}`];
     for (const st of run.steps) {
       const meta: string[] = [`Step ${st.step}`];
+      if (st.speculative) meta.push("边说边动");
       if (st.model) meta.push(st.model);
       if (typeof st.modelLatencyMs === "number") meta.push(`${st.modelLatencyMs}ms`);
       if (st.status) meta.push(st.status);

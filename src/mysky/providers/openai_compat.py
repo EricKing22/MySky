@@ -97,8 +97,18 @@ class OpenAICompatPlanner(VisionPlanner):
         if ax_tree:
             user_lines.append(f"{DEFAULT_AX_TREE_HEADER}\n{ax_tree}")
         if ctx.history:
-            compact_hist = json.dumps(list(ctx.history[-6:]), ensure_ascii=False)
+            hist_limit = 4 if ctx.streaming_partial else 6
+            compact_hist = json.dumps(list(ctx.history[-hist_limit:]), ensure_ascii=False)
             user_lines.append(f"Recent actions & receipts: {compact_hist}")
+        if ctx.streaming_partial:
+            user_lines.append(f"[Live streaming speech — user is STILL speaking]: {ctx.goal}")
+            user_lines.append(
+                "The user has NOT finished speaking yet. If the spoken fragment is still "
+                "incomplete, ambiguous, or only a pause/negation without a concrete target, "
+                'emit {"action":"wait","duration_ms":500,"reason":"incomplete_speech"} to wait '
+                "and keep listening. ONLY if a clear, unambiguous, non-destructive target action "
+                "is already named in the partial speech, emit that single JSON action object now."
+            )
         user_lines.append("Respond with exactly one JSON action object.")
 
         body: dict[str, Any] = {

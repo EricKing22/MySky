@@ -335,6 +335,12 @@ body,
   color: #6ee7b7;
 }
 
+.pill.speculative {
+  background: rgba(34, 211, 238, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.32);
+  color: #a5f3fc;
+}
+
 .pill.warn {
   background: rgba(251, 191, 36, 0.16);
   color: #fde68a;

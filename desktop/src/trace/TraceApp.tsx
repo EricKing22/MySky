@@ -24,6 +24,7 @@ interface StepView {
   detail?: string;
   execLatencyMs?: number | null;
   raw?: unknown;
+  speculative?: boolean;
   tsMs: number;
 }
 
@@ -73,6 +74,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
   };
 
   for (const ev of events) {
+    if (ev.kind === "step.partial_hold") continue;
     const run = ensureRun(ev);
     if (ev.kind === "run.start") {
       if (ev.goal) run.goal = ev.goal;
@@ -93,6 +95,7 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
         windowApp: ev.window_app,
         windowTitle: ev.window_title,
         status: "pending",
+        speculative: ev.speculative === true,
         tsMs: ev.ts_ms,
       });
     } else if (ev.kind === "step.result") {
@@ -115,10 +118,12 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
           action: ev.action,
           atomicAction: ev.atomic_action,
           status: "pending",
+          speculative: ev.speculative === true,
           tsMs: ev.ts_ms,
         };
         run.steps.push(target);
       }
+      if (ev.speculative === true) target.speculative = true;
       if (ev.action && !target.action) target.action = ev.action;
       if (ev.atomic_action && !target.atomicAction) target.atomicAction = ev.atomic_action;
       target.detail = ev.detail;
@@ -524,6 +529,9 @@ export function TraceApp() {
                                 <span className={`step-kind ${actionKindClass(kindStr)}`}>
                                   {kindStr}
                                 </span>
+                                {st.speculative && (
+                                  <span className="pill speculative">边说边动</span>
+                                )}
                                 <span className={`pill ${stBadge.cls}`}>{stBadge.label}</span>
                                 {st.model && <span className="step-model">{st.model}</span>}
                                 {typeof st.modelLatencyMs === "number" && (

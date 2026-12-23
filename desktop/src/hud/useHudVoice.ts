@@ -28,6 +28,7 @@ import {
   quantizeAudioLevel,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
+  shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
   updateUtteranceStopPreview,
   UTTERANCE_CHUNK_TTL_MS,
@@ -121,6 +122,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const openUtteranceIdsRef = useRef<Set<string>>(new Set());
   const utteranceOriginRunIdRef = useRef<Map<string, number>>(new Map());
   const utteranceStopPreviewRef = useRef<Map<string, UtteranceStopPreview>>(new Map());
+  const lastPartialSteerTextRef = useRef<Map<string, string>>(new Map());
+  const partialSteerStartedIdleRunRef = useRef<Set<string>>(new Set());
+  const partialAnonSeqRef = useRef<number>(0);
   const unnamedSpeechOriginRunIdRef = useRef<number | null>(null);
   const deferredVoiceTextRef = useRef<string>("");
   const activeSpeechUtteranceIdRef = useRef<string | null>(null);
@@ -189,6 +193,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     openUtteranceIdsRef.current.clear();
     utteranceOriginRunIdRef.current.clear();
     utteranceStopPreviewRef.current.clear();
+    lastPartialSteerTextRef.current.clear();
+    partialSteerStartedIdleRunRef.current.clear();
     unnamedSpeechOriginRunIdRef.current = null;
     activeSpeechUtteranceIdRef.current = null;
     poisonedUnidentifiedRef.current = false;
@@ -459,9 +465,13 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (stopOpts.utteranceId) {
         openUtteranceIdsRef.current.delete(stopOpts.utteranceId);
         utteranceStopPreviewRef.current.delete(stopOpts.utteranceId);
+        lastPartialSteerTextRef.current.delete(stopOpts.utteranceId);
+        partialSteerStartedIdleRunRef.current.delete(stopOpts.utteranceId);
         markUtteranceSettled(stopOpts.utteranceId);
       } else if (stopOpts.fromPartial || stopOpts.chunkTruncated) {
         utteranceStopPreviewRef.current.delete("__unnamed__");
+        lastPartialSteerTextRef.current.delete("__unnamed__");
+        partialSteerStartedIdleRunRef.current.delete("__unnamed__");
         poisonedUnidentifiedRef.current = true;
       }
       if (!stopOpts.fromPartial) {
@@ -587,8 +597,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       const originRunId = payload.originRunId ?? trackedOriginRunId;
       const stopPreviewKey = payload.utteranceId ?? "__unnamed__";
       const stopPreview = utteranceStopPreviewRef.current.get(stopPreviewKey);
+      const startedIdleStreamingRun = partialSteerStartedIdleRunRef.current.has(stopPreviewKey);
       if (!payload.chunkTruncated) {
         utteranceStopPreviewRef.current.delete(stopPreviewKey);
+        lastPartialSteerTextRef.current.delete(stopPreviewKey);
+        partialSteerStartedIdleRunRef.current.delete(stopPreviewKey);
         if (payload.utteranceId) {
           openUtteranceIdsRef.current.delete(payload.utteranceId);
           utteranceOriginRunIdRef.current.delete(payload.utteranceId);
@@ -637,6 +650,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         });
         if (route === "resume") {
           resumeBargeInIfNeeded();
+        } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
+          clearBargeInState();
+          clientRef.current?.resumeAfterBargeIn();
         }
       };
 
@@ -784,6 +800,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           });
           if (suppressedRoute === "resume") {
             resumeBargeInIfNeeded();
+          } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
+            clearBargeInState();
+            clientRef.current?.resumeAfterBargeIn();
           }
           return;
         }
@@ -883,6 +902,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         const timer = window.setTimeout(() => {
           pendingUtteranceRef.current = null;
           utteranceStopPreviewRef.current.delete(stopPreviewKey);
+          lastPartialSteerTextRef.current.delete(stopPreviewKey);
+          partialSteerStartedIdleRunRef.current.delete(stopPreviewKey);
           clearDeferredVoiceAction();
           markUtteranceSettled(payload.utteranceId);
           if (payload.utteranceId) {
@@ -996,6 +1017,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         if (route === "resume") {
           resumeBargeInIfNeeded();
+        } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
+          clearBargeInState();
+          clientRef.current?.resumeAfterBargeIn();
         }
         return;
       }
@@ -1283,6 +1307,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           utteranceOriginRunIdRef.current.delete(`native:${id}`);
           utteranceStopPreviewRef.current.delete(id);
           utteranceStopPreviewRef.current.delete(`native:${id}`);
+          lastPartialSteerTextRef.current.delete(id);
+          lastPartialSteerTextRef.current.delete(`native:${id}`);
+          partialSteerStartedIdleRunRef.current.delete(id);
+          partialSteerStartedIdleRunRef.current.delete(`native:${id}`);
           if (
             activeSpeechUtteranceIdRef.current === id ||
             activeSpeechUtteranceIdRef.current === `native:${id}`
@@ -1302,20 +1330,28 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (signal.aborted) return;
         clearDeferredVoiceAction();
         const activeUid = activeSpeechUtteranceIdRef.current;
+        let hadIdleStreaming = false;
         if (activeUid) {
           openUtteranceIdsRef.current.delete(activeUid);
           utteranceOriginRunIdRef.current.delete(activeUid);
           utteranceStopPreviewRef.current.delete(activeUid);
+          lastPartialSteerTextRef.current.delete(activeUid);
+          hadIdleStreaming = partialSteerStartedIdleRunRef.current.delete(activeUid);
           markUtteranceSettled(activeUid);
           activeSpeechUtteranceIdRef.current = null;
           droppedAudioInFlightRef.current = false;
         } else {
           utteranceStopPreviewRef.current.delete("__unnamed__");
+          lastPartialSteerTextRef.current.delete("__unnamed__");
+          hadIdleStreaming = partialSteerStartedIdleRunRef.current.delete("__unnamed__");
           droppedAudioInFlightRef.current = true;
         }
         clearPendingUtterance();
         setLivePartial("");
-        resumeBargeInIfNeeded();
+        if (!resumeBargeInIfNeeded() && hadIdleStreaming) {
+          clearBargeInState();
+          clientRef.current?.resumeAfterBargeIn();
+        }
         showToast("音频发送拥塞丢帧，本次语音已作废，请重说", 3000, { tone: "warn" });
       },
       onBackpressureRecovered: () => {
@@ -1323,6 +1359,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         droppedAudioInFlightRef.current = false;
         openUtteranceIdsRef.current.clear();
         utteranceOriginRunIdRef.current.clear();
+        lastPartialSteerTextRef.current.clear();
+        partialSteerStartedIdleRunRef.current.clear();
         unnamedSpeechOriginRunIdRef.current = null;
         activeSpeechUtteranceIdRef.current = null;
       },
@@ -1339,8 +1377,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           if (utteranceId) {
             openUtteranceIdsRef.current.delete(utteranceId);
             utteranceStopPreviewRef.current.delete(utteranceId);
+            lastPartialSteerTextRef.current.delete(utteranceId);
           } else {
             utteranceStopPreviewRef.current.delete("__unnamed__");
+            lastPartialSteerTextRef.current.delete("__unnamed__");
           }
           markUtteranceSettled(utteranceId);
           if (utteranceId && activeSpeechUtteranceIdRef.current === utteranceId) {
@@ -1378,6 +1418,40 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearToast();
         clearRecognized();
         setLivePartial(`${text}…`);
+
+        const isStopPreview = Boolean(nextPreview && !nextPreview.sawNonStopContinuation);
+        const actWhileSpeaking = settingsRef.current?.act_while_speaking !== false;
+        const voiceAutoSend = settingsRef.current?.voice_auto_send !== false;
+        if (
+          shouldDispatchPartialSteer({
+            text,
+            prevDispatchedText: lastPartialSteerTextRef.current.get(previewKey),
+            actWhileSpeaking,
+            voiceAutoSend,
+            isStopPreview,
+            isNoise: isIdleVoiceNoise(text),
+            audioIncomplete,
+          })
+        ) {
+          const wasIdle = !statusRef.current?.active;
+          const effectiveUid =
+            utteranceId || `partial-anon-${++partialAnonSeqRef.current}`;
+          if (clientRef.current?.partialSteer(text, effectiveUid)) {
+            lastPartialSteerTextRef.current.set(previewKey, text);
+            while (lastPartialSteerTextRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
+              const oldestKey = lastPartialSteerTextRef.current.keys().next().value;
+              if (oldestKey === undefined) break;
+              lastPartialSteerTextRef.current.delete(oldestKey);
+            }
+            if (wasIdle) {
+              rememberBoundedId(partialSteerStartedIdleRunRef.current, previewKey);
+              bargeInActiveRef.current = true;
+              bargeInHoldReasonRef.current = null;
+              bargeInRunIdRef.current = null;
+              setBargeInActive(true);
+            }
+          }
+        }
       },
       onFinal: (payload) => {
         if (signal.aborted) return;
@@ -1413,6 +1487,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         openUtteranceIdsRef.current.clear();
         utteranceOriginRunIdRef.current.clear();
+        lastPartialSteerTextRef.current.clear();
+        partialSteerStartedIdleRunRef.current.clear();
         unnamedSpeechOriginRunIdRef.current = null;
         activeSpeechUtteranceIdRef.current = null;
         if (hadDeferred || hadPendingChunk || info.hadUnfinalizedSpeech) {
@@ -1433,6 +1509,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearDeferredVoiceAction();
         openUtteranceIdsRef.current.clear();
         utteranceOriginRunIdRef.current.clear();
+        lastPartialSteerTextRef.current.clear();
+        partialSteerStartedIdleRunRef.current.clear();
         unnamedSpeechOriginRunIdRef.current = null;
         activeSpeechUtteranceIdRef.current = null;
         if (drainingStreamRef.current === handle) {
@@ -1471,6 +1549,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearDeferredVoiceAction();
         openUtteranceIdsRef.current.clear();
         utteranceOriginRunIdRef.current.clear();
+        lastPartialSteerTextRef.current.clear();
+        partialSteerStartedIdleRunRef.current.clear();
         unnamedSpeechOriginRunIdRef.current = null;
         activeSpeechUtteranceIdRef.current = null;
         if (drainingStreamRef.current === handle) {

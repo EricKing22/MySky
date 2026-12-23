@@ -226,6 +226,7 @@ class AudioSettings:
     local_asr_model_dir: str = ""
     local_asr_language: str = "auto"
     local_asr_threads: int = 0
+    act_while_speaking: bool = True
 
     @property
     def frame_samples(self) -> int:
@@ -263,6 +264,7 @@ class AudioSettings:
                 "auto",
             ),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
+            act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
         )
 
 

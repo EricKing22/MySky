@@ -50,14 +50,22 @@ import {
   isPointInHudRegions,
   joinUtteranceParts,
   mergeUtteranceChunk,
+  MIN_PARTIAL_STEER_CHARS,
+  MIN_PARTIAL_STEER_DELTA_CHARS,
   quantizeAudioLevel,
   rememberBoundedId,
   sanitizeHudNoticeText,
   shouldClearLocalBargeInOnStatus,
+  shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
   smoothAudioLevel,
   updateUtteranceStopPreview,
 } from "../src/hud/hudHelpers.ts";
+import {
+  buildSparsePatch,
+  rebaseDraftOnRemote,
+  toDraft,
+} from "../src/settings/settingsHelpers.ts";
 import {
   deriveOverlayCaption,
   extractOverlayActionFromTrace,
@@ -5531,4 +5539,206 @@ test("stop-preview guard blocks drifted standalone stop finals while preserving 
     "utf8",
   );
   assert.match(mainSrc, /delete childEnv\.MYSKY_CAPTURE_EXCLUDE_PID/);
+});
+
+test("shouldDispatchPartialSteer enforces pure length/delta and safety guards without intent keywords", () => {
+  assert.equal(MIN_PARTIAL_STEER_CHARS, 4);
+  assert.equal(MIN_PARTIAL_STEER_DELTA_CHARS, 2);
+
+  // Disabled / guarded states always suppress.
+  const base = {
+    text: "帮我打开设置页面",
+    actWhileSpeaking: true,
+    voiceAutoSend: true,
+    isStopPreview: false,
+    isNoise: false,
+    audioIncomplete: false,
+  };
+  assert.equal(shouldDispatchPartialSteer(base), true);
+  assert.equal(shouldDispatchPartialSteer({ ...base, actWhileSpeaking: false }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, voiceAutoSend: false }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, isStopPreview: true }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, isNoise: true }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, audioIncomplete: true }), false);
+
+  // Short fragments (< 4 non-punctuation chars) are suppressed; >= 4 pass.
+  assert.equal(shouldDispatchPartialSteer({ ...base, text: "打开设" }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, text: "打开，设。" }), false);
+  assert.equal(shouldDispatchPartialSteer({ ...base, text: "打开设置" }), true);
+
+  // Punctuation-only jitter or 1-char ASR growth/edit is throttled; >= 2 char delta passes.
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, text: "打开设置。", prevDispatchedText: "打开设置" }),
+    false,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, text: "打开设置页", prevDispatchedText: "打开设置" }),
+    false,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, text: "打开设置页面", prevDispatchedText: "打开设置" }),
+    true,
+  );
+  // 1-char mid-text ASR jitter suppressed; 2-char revision passes.
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, text: "打开舍置页面", prevDispatchedText: "打开设置页面" }),
+    false,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, text: "打开网络页面", prevDispatchedText: "打开设置页面" }),
+    true,
+  );
+});
+
+test("MySkyHudClient.partialSteer sends exact task.partial_steer wire payload", () => {
+  const sent = [];
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = FakeWebSocket.OPEN;
+    }
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+
+  globalThis.WebSocket = FakeWebSocket;
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+
+  try {
+    const client = new MySkyHudClient(
+      "http://127.0.0.1:8000",
+      "ws://127.0.0.1:8000/ws/hud",
+      {
+        onConnectionChange() {},
+        onSnapshot() {},
+        onStatus() {},
+        onSettings() {},
+        onConfirmRequest() {},
+        onConfirmResolved() {},
+        onNotice() {},
+      },
+      "",
+    );
+    assert.equal(client.partialSteer("点击搜索框", "utt-1"), false);
+    client.connect();
+    assert.equal(client.partialSteer("   ", "utt-1"), false);
+    assert.equal(client.partialSteer("  点击搜索框  ", "utt-1"), true);
+    assert.equal(client.partialSteer("点击确认"), true);
+    assert.deepEqual(sent, [
+      { type: "task.partial_steer", text: "点击搜索框", utterance_id: "utt-1" },
+      { type: "task.partial_steer", text: "点击确认" },
+    ]);
+    client.disconnect();
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+});
+
+test("Settings helpers persist, patch, and rebase act_while_speaking cleanly", () => {
+  const saved = {
+    work_mode: "continuous",
+    voice_channel: "local",
+    voice_auto_send: true,
+    act_while_speaking: true,
+    voice_tts: false,
+    safety_mode: "supervised",
+    takeover_guard: false,
+    use_ax_tree: false,
+    record_session: false,
+    gateway_url: "ws://127.0.0.1:8000/ws/session",
+    gateway_auth_configured: false,
+    max_fps: 3,
+    max_steps: 25,
+    protected_titles: ["1password"],
+    revision: 4,
+  };
+
+  // Missing `act_while_speaking` defaults to `true`.
+  const legacySaved = { ...saved };
+  delete legacySaved.act_while_speaking;
+  assert.equal(toDraft(legacySaved).act_while_speaking, true);
+
+  const draft = { ...toDraft(saved), act_while_speaking: false };
+  const dirty = new Set(["act_while_speaking"]);
+  const patch = buildSparsePatch(draft, saved, dirty);
+  assert.deepEqual(patch, { expected_revision: 4, act_while_speaking: false });
+
+  // Rebase preserves dirty `act_while_speaking` when remote updates an unrelated field.
+  const remoteUpdated = { ...saved, max_steps: 40, revision: 5 };
+  const rebased = rebaseDraftOnRemote(draft, toDraft(saved), dirty, remoteUpdated);
+  assert.equal(rebased.nextDraft.act_while_speaking, false);
+  assert.equal(rebased.nextDraft.max_steps, "40");
+  assert.equal(rebased.nextDirty.has("act_while_speaking"), true);
+  assert.equal(rebased.otherConflict, false);
+});
+
+test("Speculative act-while-speaking badges render in overlay, trace atomic log, notice, and UI sources", () => {
+  // Overlay label and speculative flag.
+  const overlayAct = extractOverlayActionFromTrace({
+    kind: "step.proposal",
+    step: 1,
+    speculative: true,
+    action: { action: "click", x: 500, y: 500 },
+  });
+  assert.ok(overlayAct);
+  assert.equal(overlayAct.speculative, true);
+  assert.equal(overlayAct.label, "边说边动 · 点击");
+
+  // Trace atomic log meta includes `边说边动`.
+  const logText = formatRunsAsAtomicLog([
+    {
+      runId: 1,
+      goal: "点设置",
+      state: "done",
+      steps: [
+        {
+          step: 1,
+          speculative: true,
+          model: "test-model",
+          modelLatencyMs: 180,
+          status: "ok",
+          atomicAction: "move 500,500\nclick",
+        },
+      ],
+    },
+  ]);
+  assert.match(logText, /\[Step 1 · 边说边动 · test-model · 180ms · ok\]/);
+
+  // Humanized notice preserves `边说边动 · ` prefix while localizing action text.
+  assert.equal(
+    humanizeNoticeText("边说边动 · click (500, 500) — CONFIRM"),
+    "边说边动 · 点击「CONFIRM」(500, 500)",
+  );
+
+  // Source wiring checks for useHudVoice and SettingsApp.
+  const hookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(hookSrc, /shouldDispatchPartialSteer\(/);
+  assert.match(hookSrc, /clientRef\.current\?\.partialSteer\(/);
+  assert.match(hookSrc, /partialSteerStartedIdleRunRef/);
+
+  const settingsSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+    "utf8",
+  );
+  assert.match(settingsSrc, /边说边动（实验）/);
+  assert.match(settingsSrc, /act_while_speaking/);
 });

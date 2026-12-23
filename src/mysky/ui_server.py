@@ -90,6 +90,7 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
     "voice_channel",
     "voice_auto_send",
+    "act_while_speaking",
     "voice_tts",
     "safety_mode",
     "takeover_guard",
@@ -336,6 +337,7 @@ class UiSettings(BaseModel):
     work_mode: WorkMode = "continuous"
     voice_channel: VoiceChannel = "local"
     voice_auto_send: bool = True
+    act_while_speaking: bool = True
     voice_tts: bool = False
     safety_mode: SafetyMode = "supervised"
     takeover_guard: bool = False
@@ -366,6 +368,7 @@ class UiSettings(BaseModel):
         token = cfg.gateway.auth_token.strip()
         return cls(
             voice_channel=_env_voice_channel("local"),
+            act_while_speaking=cfg.audio.act_while_speaking,
             safety_mode=cfg.safety.mode,
             takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
             use_ax_tree=cfg.ax_tree.enabled,
@@ -437,6 +440,7 @@ class UiSettingsPatch(BaseModel):
     work_mode: WorkMode | None = None
     voice_channel: VoiceChannel | None = None
     voice_auto_send: bool | None = None
+    act_while_speaking: bool | None = None
     voice_tts: bool | None = None
     safety_mode: SafetyMode | None = None
     takeover_guard: bool | None = None
@@ -724,6 +728,8 @@ def _classify_end_reason_code(*, completed: bool, has_ask: bool, raw_reason: str
     low = (raw_reason or "").strip().lower()
     if low == "cancelled":
         return "cancelled"
+    if low == "streaming_utterance_discarded":
+        return "discarded"
     if low == "max_steps_reached":
         return "max_steps"
     if "takeover" in low:
@@ -796,7 +802,18 @@ _SAFE_TRACE_ACTION_KEYS: frozenset[str] = frozenset(
         "enter",
     }
 )
-_SAFE_TRACE_REASONS: frozenset[str] = frozenset({"skydive_stop", "duplex_silent_gate"})
+_SAFE_TRACE_REASONS: frozenset[str] = frozenset(
+    {
+        "skydive_stop",
+        "duplex_silent_gate",
+        "incomplete_speech",
+        "unsafe_action",
+        "safety_held",
+        "duplicate_frame_digest",
+        "window_unverified",
+        "planner_error",
+    }
+)
 _SAFE_TRACE_KEYS_BASE: frozenset[str] = frozenset(
     {
         "kind",
@@ -814,6 +831,8 @@ _SAFE_TRACE_KEYS_BASE: frozenset[str] = frozenset(
         "completed",
         "steps",
         "elapsed_ms",
+        "speculative",
+        "utterance_id",
     }
 )
 
@@ -983,6 +1002,7 @@ class UiControlHub:
         self._cached_action_format: str = "json"
         self._cached_native_audio_stream: bool = False
         self._cached_video_stream_fps: float = 0.0
+        self._cached_act_while_speaking: bool = False
         self._cached_external_asr_configured: bool | None = None
         self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=250)
         self._trace_lock = threading.Lock()
@@ -1299,6 +1319,7 @@ class UiControlHub:
         action_format: Any = None,
         native_audio_stream: Any = None,
         video_stream_fps: Any = None,
+        act_while_speaking: Any = None,
         external_asr_configured: Any = None,
     ) -> bool:
         try:
@@ -1308,6 +1329,7 @@ class UiControlHub:
         new_fmt = _normalize_action_format(action_format)
         new_native = native_audio_stream is True
         new_fps = _clamp_video_stream_fps(video_stream_fps)
+        new_aws = act_while_speaking is True
         new_ext_asr: bool | None = (
             external_asr_configured
             if isinstance(external_asr_configured, bool)
@@ -1322,12 +1344,14 @@ class UiControlHub:
             or self._cached_action_format != new_fmt
             or self._cached_native_audio_stream != new_native
             or self._cached_video_stream_fps != new_fps
+            or self._cached_act_while_speaking != new_aws
             or self._cached_external_asr_configured != new_ext_asr
         )
         self._cached_gw_url = normalized_url
         self._cached_action_format = new_fmt
         self._cached_native_audio_stream = new_native
         self._cached_video_stream_fps = new_fps
+        self._cached_act_while_speaking = new_aws
         self._cached_external_asr_configured = new_ext_asr
         return changed
 
@@ -1404,14 +1428,17 @@ class UiControlHub:
             action_format = ctrl.action_format
             native_audio_stream = ctrl.supports_native_audio_stream
             video_stream_fps = ctrl.video_stream_fps
+            act_while_speaking = ctrl.supports_act_while_speaking
         elif self._cached_gw_url and self._cached_gw_url == ui_cfg.gateway_url:
             action_format = self._cached_action_format
             native_audio_stream = self._cached_native_audio_stream
             video_stream_fps = self._cached_video_stream_fps
+            act_while_speaking = self._cached_act_while_speaking
         else:
             action_format = "json"
             native_audio_stream = False
             video_stream_fps = 0.0
+            act_while_speaking = False
         status_payload: dict[str, Any] = {
             "state": self._state,
             "active": self._state in {"running", "waiting_user"},
@@ -1424,6 +1451,7 @@ class UiControlHub:
             "action_format": action_format,
             "native_audio_stream": native_audio_stream,
             "video_stream_fps": video_stream_fps,
+            "act_while_speaking": act_while_speaking,
             "confirmation": confirm_payload,
             "run_id": self._run_id,
             "status_seq": self._status_seq,
@@ -1678,29 +1706,34 @@ class UiControlHub:
         last_ask: list[str],
         recorder: _SessionRecorder | None,
         executed_steps: list[int] | None = None,
+        speculative_action_ids: set[str] | None = None,
     ) -> Callable[[int, DesktopAction, ExecutionReceipt], None]:
         def _on_step(step: int, action: DesktopAction, receipt: ExecutionReceipt) -> None:
             if executed_steps is not None:
                 executed_steps[0] = max(executed_steps[0], int(step))
+            is_speculative = bool(
+                speculative_action_ids is not None and receipt.action_id in speculative_action_ids
+            )
             if recorder is not None:
+                rec_entry: dict[str, Any] = {
+                    "event": "step",
+                    "ts_ms": int(time.time() * 1000),
+                    "run_id": run_id,
+                    "step": step,
+                    "action_kind": action.kind.value,
+                    "target": [action.target.x, action.target.y]
+                    if action.target is not None
+                    else None,
+                    "keys": list(action.keys) if action.keys else None,
+                    "ok": receipt.ok,
+                    "blocked": receipt.blocked,
+                    "denied": receipt.denied,
+                    "latency_ms": round(receipt.latency_ms, 2),
+                }
+                if is_speculative:
+                    rec_entry["speculative"] = True
                 with contextlib.suppress(OSError):
-                    recorder.write(
-                        {
-                            "event": "step",
-                            "ts_ms": int(time.time() * 1000),
-                            "run_id": run_id,
-                            "step": step,
-                            "action_kind": action.kind.value,
-                            "target": [action.target.x, action.target.y]
-                            if action.target is not None
-                            else None,
-                            "keys": list(action.keys) if action.keys else None,
-                            "ok": receipt.ok,
-                            "blocked": receipt.blocked,
-                            "denied": receipt.denied,
-                            "latency_ms": round(receipt.latency_ms, 2),
-                        }
-                    )
+                    recorder.write(rec_entry)
             if run_id != self._run_id:
                 return
             self._step = step
@@ -1709,28 +1742,47 @@ class UiControlHub:
             if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
                 return
             desc = _describe_action_concrete(action)
-            asyncio.run_coroutine_threadsafe(
-                self.broadcast(
-                    {
-                        "type": "notice",
-                        "kind": "action",
-                        "step": step,
-                        "text": desc,
-                        "ok": receipt.ok,
-                    }
-                ),
-                loop,
-            )
+            notice_payload: dict[str, Any] = {
+                "type": "notice",
+                "kind": "action",
+                "step": step,
+                "text": f"边说边动 · {desc}" if is_speculative else desc,
+                "ok": receipt.ok,
+            }
+            if is_speculative:
+                notice_payload["speculative"] = True
+            asyncio.run_coroutine_threadsafe(self.broadcast(notice_payload), loop)
 
         return _on_step
 
-    async def start_goal(self, goal: str, *, client_req_id: str | None = None) -> bool:
+    async def start_goal(
+        self,
+        goal: str,
+        *,
+        client_req_id: str | None = None,
+        start_in_barge_in: bool = False,
+    ) -> bool:
         clean_goal = (goal or "").strip()
-        if not clean_goal:
+        if not clean_goal and not start_in_barge_in:
             return False
         clean_req_id = self._normalize_req_id(client_req_id)
         if clean_req_id is not None and clean_req_id in self._cancelled_req_ids:
             return False
+
+        if (
+            not start_in_barge_in
+            and clean_goal
+            and self._state != "idle"
+            and self._barge_in
+            and not self._goal
+            and self._controller is not None
+        ):
+            # Seamless handoff from an idle-started `streaming_init` run when the final
+            # transcript arrives via `task.start` before `status(active=True)` reaches HUD.
+            if clean_req_id is not None:
+                self._active_client_req_id = clean_req_id
+            if await self.steer_goal(clean_goal):
+                return True
 
         prev_task, _, denied_req = self._invalidate_active_sync()
         prev_tasks = tuple(
@@ -1744,6 +1796,7 @@ class UiControlHub:
         last_ask: list[str] = []
         executed_steps: list[int] = [0]
         run_end_emitted: list[bool] = [False]
+        speculative_action_ids: set[str] = set()
         t_run_start = time.perf_counter()
         recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
 
@@ -1766,6 +1819,7 @@ class UiControlHub:
                     action_format=caps.get("action_format"),
                     native_audio_stream=caps.get("native_audio_stream"),
                     video_stream_fps=caps.get("video_stream_fps"),
+                    act_while_speaking=caps.get("act_while_speaking"),
                 )
                 self._bump_status_seq()
                 await self._broadcast_status()
@@ -1828,6 +1882,10 @@ class UiControlHub:
                     )
 
         def _on_trace(ev: dict[str, Any]) -> None:
+            if ev.get("speculative") is True:
+                aid = ev.get("action_id")
+                if isinstance(aid, str) and aid:
+                    speculative_action_ids.add(aid)
             self.record_trace_sync({"run_id": run_id, **ev}, loop=loop)
 
         self.record_trace_sync(
@@ -1845,12 +1903,16 @@ class UiControlHub:
             self._make_runtime(),
             app_cfg,
             confirm_callback=self._make_confirm_callback(loop, run_id),
-            on_step=self._build_step_callback(loop, run_id, last_ask, recorder, executed_steps),
+            on_step=self._build_step_callback(
+                loop, run_id, last_ask, recorder, executed_steps, speculative_action_ids
+            ),
             on_barge_in_change=_on_barge_in_change,
             on_transcript=_on_transcript,
             on_capabilities_change=_on_capabilities_change,
             on_trace=_on_trace,
         )
+        if start_in_barge_in:
+            controller.arm_streaming_start()
         ready_event = asyncio.Event()
         task = asyncio.create_task(
             self._run_worker(
@@ -1865,6 +1927,7 @@ class UiControlHub:
                 executed_steps,
                 run_end_emitted,
                 t_run_start,
+                start_in_barge_in=start_in_barge_in,
             )
         )
         self._controller = controller
@@ -1906,7 +1969,7 @@ class UiControlHub:
 
         task.add_done_callback(_ensure_run_closed)
         self._state = "running"
-        self._barge_in = False
+        self._barge_in = bool(start_in_barge_in)
         self._goal = clean_goal
         self._step = 0
         self._bump_status_seq()
@@ -1991,6 +2054,23 @@ class UiControlHub:
         await self._broadcast_status()
         return resumed
 
+    async def partial_steer(self, text: str, *, utterance_id: str) -> bool:
+        """Forward a live streaming partial utterance for speculative execution (active or idle)."""
+        clean = (text or "").strip()
+        uid = (utterance_id or "").strip()[:64]
+        if not clean or not uid:
+            return False
+        ui_cfg = self._store.get()
+        if not ui_cfg.act_while_speaking or not ui_cfg.voice_auto_send:
+            return False
+        ctrl = self._controller
+        if ctrl is not None and self._state != "idle":
+            return ctrl.partial_steer(clean, utterance_id=uid)
+        started = await self.start_goal("", start_in_barge_in=True)
+        if not started or self._controller is None:
+            return False
+        return self._controller.partial_steer(clean, utterance_id=uid)
+
     async def steer_goal(self, text: str) -> bool:
         """Live-steer the active task in-place, seamlessly falling back to `start_goal()` if idle."""
         clean = (text or "").strip()
@@ -1999,6 +2079,7 @@ class UiControlHub:
         ctrl = self._controller
         if ctrl is None or self._state == "idle" or not ctrl.steer_goal(clean):
             return await self.start_goal(clean)
+        was_streaming_init = not self._goal
         self._barge_in = False
         denied = self._deny_pending_confirm_sync()
         if self._state == "waiting_user":
@@ -2020,15 +2101,16 @@ class UiControlHub:
         if denied is not None:
             await self._broadcast_confirm_resolved(denied[0], False)
         await self._broadcast_status()
-        await self.broadcast(
-            {
-                "type": "notice",
-                "kind": "action",
-                "step": self._step,
-                "text": f"已按新指令调整：{clean}",
-                "ok": True,
-            }
-        )
+        if not was_streaming_init:
+            await self.broadcast(
+                {
+                    "type": "notice",
+                    "kind": "action",
+                    "step": self._step,
+                    "text": f"已按新指令调整：{clean}",
+                    "ok": True,
+                }
+            )
         return True
 
     async def _broadcast_run_outcome(self, summary: Any, last_ask: list[str]) -> None:
@@ -2045,7 +2127,7 @@ class UiControlHub:
             await self.broadcast(
                 {"type": "notice", "kind": "ask", "text": last_ask[-1], "ok": True}
             )
-        elif summary.reason != "cancelled":
+        elif summary.reason not in {"cancelled", "streaming_utterance_discarded"}:
             await self.broadcast(
                 {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
             )
@@ -2080,6 +2162,7 @@ class UiControlHub:
         executed_steps: list[int] | None = None,
         run_end_emitted: list[bool] | None = None,
         t_run_start: float | None = None,
+        start_in_barge_in: bool = False,
     ) -> None:
         steps_box = executed_steps if executed_steps is not None else [0]
         run_end_box = run_end_emitted if run_end_emitted is not None else [False]
@@ -2112,7 +2195,14 @@ class UiControlHub:
             await ready_event.wait()
             if run_id != self._run_id or self._controller is not controller:
                 return
-            summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
+            if start_in_barge_in:
+                summary = await controller.run_goal(
+                    goal,
+                    gateway_url=ui_cfg.gateway_url,
+                    start_in_barge_in=True,
+                )
+            else:
+                summary = await controller.run_goal(goal, gateway_url=ui_cfg.gateway_url)
             end_completed = summary.completed
             end_steps = max(int(summary.steps), steps_box[0])
             end_reason_detail = summary.reason or ("done" if summary.completed else "failed")
@@ -2376,6 +2466,8 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
             result["duplex_streaming"] = data["duplex_streaming"]
         if isinstance(data.get("live_steering"), bool):
             result["live_steering"] = data["live_steering"]
+        if isinstance(data.get("act_while_speaking"), bool):
+            result["act_while_speaking"] = data["act_while_speaking"]
         raw_action_fmt = data.get("action_format")
         if isinstance(raw_action_fmt, str) and raw_action_fmt.strip():
             result["action_format"] = raw_action_fmt.strip()
@@ -2463,6 +2555,7 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
                     action_format=result.get("action_format"),
                     native_audio_stream=result.get("native_audio_stream"),
                     video_stream_fps=result.get("video_stream_fps"),
+                    act_while_speaking=result.get("act_while_speaking"),
                     external_asr_configured=result.get("external_asr_configured"),
                 )
                 if changed:
@@ -2503,6 +2596,17 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         if text:
             await ctx.hub.steer_goal(text)
+    elif mtype == "task.partial_steer":
+        raw_text = msg.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        raw_uid = msg.get("utterance_id")
+        uid = (
+            str(raw_uid).strip()[:64]
+            if isinstance(raw_uid, str | int) and not isinstance(raw_uid, bool)
+            else ""
+        )
+        if text and uid:
+            await ctx.hub.partial_steer(text, utterance_id=uid)
     elif mtype == "confirm.reply":
         ctx.hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
     elif mtype == "recording.set":

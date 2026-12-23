@@ -1482,8 +1482,42 @@ def build_skydive_user_prompt(
     passive_frame: bool = False,
     has_progress: bool = False,
     suppress_unchanged_warning: bool = False,
+    streaming_partial: bool = False,
 ) -> str:
     """Build a compact zero-JSON user prompt for Skydive-17 direct execution."""
+    if streaming_partial:
+        lines = [
+            f"Goal: {goal}",
+            f"Step: {step}",
+            f"Foreground window: {window_title or 'unknown'}",
+        ]
+        os_label = format_platform_os_label(platform_os)
+        if os_label == "macOS":
+            lines.append("Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)")
+        elif os_label:
+            lines.append(f"Target OS: {os_label}")
+        if extra_instructions:
+            lines.append(f"Constraints: {extra_instructions}")
+        cleaned_ax = sanitize_ax_tree_for_prompt(ax_tree)
+        if cleaned_ax:
+            lines.append(f"{SKYDIVE_AX_TREE_HEADER}\n{cleaned_ax}")
+        if history:
+            lines.append("Recent commands:")
+            for idx, item in enumerate(list(history[-6:]), start=1):
+                lines.append(
+                    f"{idx}. {format_history_entry_skydive(item, platform_os=platform_os)}"
+                )
+        lines.append(f"[Live streaming speech — user is STILL speaking]: {goal}")
+        lines.append(
+            "The user has NOT finished speaking yet. If the spoken fragment is still "
+            "incomplete, ambiguous, or only a pause/negation without a concrete target, "
+            "emit `sleep 500` to wait and keep listening. ONLY if a clear, unambiguous, "
+            "non-destructive target action is already named in the partial speech, emit "
+            "that single Skydive-17 command now."
+        )
+        lines.append("Respond with Skydive-17 command line(s) only.")
+        return "\n".join(lines)
+
     steering = steering_text.strip()
     is_passive_only = passive_frame and not steering
     lines = [

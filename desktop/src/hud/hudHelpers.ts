@@ -113,6 +113,73 @@ export function isConflictingStopPreviewFinal(
   return cleanedFinal.length < preview.stopTextLen + 3;
 }
 
+export const MIN_PARTIAL_STEER_CHARS = 4;
+export const MIN_PARTIAL_STEER_DELTA_CHARS = 2;
+
+const PARTIAL_STEER_NORM_RE = /[，,。.！!？?、；;：:\s"'“”‘’()（）[\]【】…]+/g;
+
+function normalizePartialSteerText(raw: string): string {
+  return (raw || "").trim().replace(PARTIAL_STEER_NORM_RE, "");
+}
+
+/**
+ * Pure throttling gate for streaming partial-speech speculative dispatch.
+ * Enforces ONLY deterministic configuration, stop-preview/noise/audio guards, and
+ * normalized character length/delta thresholds — zero intent keyword lists.
+ */
+export function shouldDispatchPartialSteer(params: {
+  text: string;
+  prevDispatchedText?: string;
+  actWhileSpeaking: boolean;
+  voiceAutoSend: boolean;
+  isStopPreview: boolean;
+  isNoise: boolean;
+  audioIncomplete?: boolean;
+}): boolean {
+  if (
+    !params.actWhileSpeaking ||
+    !params.voiceAutoSend ||
+    params.isStopPreview ||
+    params.isNoise ||
+    params.audioIncomplete
+  ) {
+    return false;
+  }
+  const norm = normalizePartialSteerText(params.text);
+  if (norm.length < MIN_PARTIAL_STEER_CHARS) {
+    return false;
+  }
+  if (params.prevDispatchedText !== undefined) {
+    const prevNorm = normalizePartialSteerText(params.prevDispatchedText);
+    if (norm === prevNorm) {
+      return false;
+    }
+    if (norm.startsWith(prevNorm)) {
+      if (norm.length - prevNorm.length < MIN_PARTIAL_STEER_DELTA_CHARS) {
+        return false;
+      }
+    } else {
+      let prefixLen = 0;
+      const minLen = Math.min(norm.length, prevNorm.length);
+      while (prefixLen < minLen && norm[prefixLen] === prevNorm[prefixLen]) {
+        prefixLen += 1;
+      }
+      let suffixLen = 0;
+      while (
+        suffixLen < minLen - prefixLen &&
+        norm[norm.length - 1 - suffixLen] === prevNorm[prevNorm.length - 1 - suffixLen]
+      ) {
+        suffixLen += 1;
+      }
+      const changedChars = Math.max(norm.length, prevNorm.length) - prefixLen - suffixLen;
+      if (changedChars < MIN_PARTIAL_STEER_DELTA_CHARS) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export type HudKeyAction =
   | "confirm_approve"
   | "confirm_reject"

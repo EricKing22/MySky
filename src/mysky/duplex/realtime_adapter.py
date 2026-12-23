@@ -361,6 +361,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
             await asyncio.gather(*pending, return_exceptions=True)
 
     def _is_persistent_eligible(self, ctx: TurnContext) -> bool:
+        if ctx.streaming_partial:
+            return False
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
 
@@ -419,6 +421,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
     def _resolve_turn_text(self, ctx: TurnContext) -> tuple[str, bool]:
         """Return `(effective_text, should_upload_audio)` using `UtteranceCache`."""
+        if ctx.streaming_partial:
+            return ctx.goal, False
         cached = self.utterance_cache.get(ctx.session_id, ctx.revision, ctx.utterance_id)
         if cached is not None:
             return cached, False
@@ -438,7 +442,35 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 passive_frame=ctx.passive_frame,
                 has_progress=_has_succeeded_mutating_history(ctx.history),
                 suppress_unchanged_warning=ctx.suppress_unchanged_warning,
+                streaming_partial=ctx.streaming_partial,
             )
+        if ctx.streaming_partial:
+            lines = [
+                f"Goal: {effective_goal}",
+                f"Step: {ctx.step}",
+                f"Foreground window: {ctx.frame.window_title or 'unknown'}",
+            ]
+            os_line = _format_target_os_line(ctx.platform_os)
+            if os_line:
+                lines.append(os_line)
+            if ctx.extra_instructions:
+                lines.append(f"Constraints: {ctx.extra_instructions}")
+            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=False)
+            if ax_block:
+                lines.append(ax_block)
+            if ctx.history:
+                lines.append(
+                    f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
+                )
+            lines.append(f"[Live streaming speech — user is STILL speaking]: {effective_goal}")
+            lines.append(
+                "The user has NOT finished speaking yet. If the spoken fragment is still "
+                "incomplete, ambiguous, or only a pause/negation without a concrete target, "
+                'emit {"action":"wait","duration_ms":500,"reason":"incomplete_speech"} to wait '
+                "and keep listening. ONLY if a clear, unambiguous, non-destructive target action "
+                "is already named in the partial speech, emit that single JSON action object now."
+            )
+            return "\n".join(lines)
         steering = ctx.steering_text.strip()
         is_passive_only = ctx.passive_frame and not steering
         lines = [
@@ -878,8 +910,10 @@ class RealtimeDuplexPlanner(VisionPlanner):
             if incremental
             else self._format_user_turn(ctx, effective_goal)
         )
-        if ctx.passive_frame and not has_steering and not has_speech:
+        if ctx.streaming_partial:
             effective_force_respond: bool | None = False
+        elif ctx.passive_frame and not has_steering and not has_speech:
+            effective_force_respond = False
         elif has_steering:
             effective_force_respond = True
         else:
@@ -936,6 +970,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 state=_TurnReceiveState(),
                 deadline=deadline,
             )
+        except asyncio.CancelledError:
+            raise
         except asyncio.TimeoutError as exc:
             raise PlannerError("Duplex realtime turn timed out") from exc
         except PlannerError:
@@ -944,7 +980,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
             raise PlannerError(f"Duplex realtime connection failed: {exc}") from exc
         finally:
             if ws is not None:
-                await _close_ws(ws)
+                try:
+                    await _close_ws(ws)
+                except asyncio.CancelledError:
+                    self._schedule_close(ws)
+                    raise
 
     async def _run_persistent_turn(
         self,
@@ -1029,6 +1069,14 @@ class RealtimeDuplexPlanner(VisionPlanner):
         """Execute one Realtime WS turn and return `(raw_text, asr_text)`."""
         effective_goal, upload_audio = self._resolve_turn_text(ctx)
         deadline = time.monotonic() + self.settings.turn_timeout_s
+        if ctx.streaming_partial:
+            return await self._run_ephemeral_turn(
+                ctx,
+                effective_goal=effective_goal,
+                upload_audio=False,
+                force_respond=False,
+                deadline=deadline,
+            )
         if self._is_persistent_eligible(ctx):
             return await self._run_persistent_turn(
                 ctx,
@@ -1176,6 +1224,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
     def _record_asr_and_goal(
         self, ctx: TurnContext, asr_text: str, latest_asr: str
     ) -> tuple[str, str | None, str]:
+        if ctx.streaming_partial:
+            return "", None, ctx.goal.strip()
         if asr_text:
             latest_asr = asr_text
             if ctx.utterance_id:
@@ -1414,7 +1464,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
-        max_parse_retries = max(0, self.settings.max_parse_retries)
+        max_parse_retries = 0 if ctx.streaming_partial else max(0, self.settings.max_parse_retries)
         steering = ctx.steering_text.strip()
         is_passive_only = bool(ctx.passive_frame and not steering)
         turn_ctx = ctx
@@ -1422,7 +1472,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         last_exc: ProtocolError | None = None
         parse_attempts = 0
         force_respond_override: bool | None = (
-            False if is_passive_only else (True if steering else None)
+            False if (is_passive_only or ctx.streaming_partial) else (True if steering else None)
         )
 
         while True:

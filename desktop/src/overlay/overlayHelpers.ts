@@ -167,19 +167,23 @@ export function extractOverlayActionFromTrace(ev: TraceEvent): OverlayEvent | nu
     ? action.keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
     : undefined;
 
+  const speculative = ev.speculative === true;
+  const formatLabel = (base: string): string => (speculative ? `边说边动 · ${base}` : base);
+
   if (POINTER_ACTION_KINDS.has(actionKind)) {
     if (x === undefined || y === undefined) return null;
     const scrollDir = actionKind === "scroll" ? inferScrollDirection(deltaX, deltaY) : undefined;
     return {
       type: "pointer.action",
       action: actionKind,
-      label: formatOverlayActionLabel(actionKind, { scrollDir }),
+      label: formatLabel(formatOverlayActionLabel(actionKind, { scrollDir })),
       x,
       y,
       endX: actionKind === "drag" ? endX : undefined,
       endY: actionKind === "drag" ? endY : undefined,
       scrollDir,
       step: typeof ev.step === "number" ? ev.step : undefined,
+      ...(speculative ? { speculative: true } : {}),
     };
   }
 
@@ -188,8 +192,9 @@ export function extractOverlayActionFromTrace(ev: TraceEvent): OverlayEvent | nu
   return {
     type: "pointer.action",
     action: actionKind,
-    label: formatOverlayActionLabel(actionKind, { keys }),
+    label: formatLabel(formatOverlayActionLabel(actionKind, { keys })),
     step: typeof ev.step === "number" ? ev.step : undefined,
+    ...(speculative ? { speculative: true } : {}),
   };
 }
 

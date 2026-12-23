@@ -29,6 +29,7 @@ class TurnContext:
     passive_frame: bool = False
     last_pointer_coord: NormCoord | None = None
     suppress_unchanged_warning: bool = False
+    streaming_partial: bool = False
 
 
 @dataclass(frozen=True)
