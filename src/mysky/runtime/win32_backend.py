@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import re
 import shutil
 import sys
+import time
 from typing import Any, Literal
 
 from PIL import Image
@@ -968,8 +970,142 @@ def resolve_windows_open_target(raw_target: str) -> str | None:
     return None
 
 
-def win32_open_target(target: str) -> None:
+_SHELL_IGNORE_CLASSES: frozenset[str] = frozenset(
+    {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"}
+)
+_SHELL_IGNORE_TITLES: frozenset[str] = frozenset(
+    {"program manager", "windows input experience", "microsoft text input application"}
+)
+
+
+def _list_visible_titled_windows() -> dict[int, tuple[str, str]]:
+    """Return {hwnd: (title_lower, exe_name_lower)} for visible top-level non-shell windows."""
+    if not win32_is_available():
+        return {}
+    user32 = _windll().user32
+    kernel32 = _windll().kernel32
+    out: dict[int, tuple[str, str]] = {}
+    enum_proc_t = _CTYPES_ANY.WINFUNCTYPE(
+        _CTYPES_ANY.c_bool, _CTYPES_ANY.c_void_p, _CTYPES_ANY.c_void_p
+    )
+
+    def _cb(hwnd: Any, _lp: Any) -> bool:
+        try:
+            if not hwnd or not user32.IsWindowVisible(hwnd):
+                return True
+            cls_buf = _CTYPES_ANY.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value.strip().lower() in _SHELL_IGNORE_CLASSES:
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            title_buf = _CTYPES_ANY.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title_low = title_buf.value.strip().lower()
+            if not title_low or title_low in _SHELL_IGNORE_TITLES:
+                return True
+            pid = _CTYPES_ANY.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, _CTYPES_ANY.byref(pid))
+            exe_low = ""
+            if pid.value:
+                hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+                if hproc:
+                    try:
+                        exe_buf = _CTYPES_ANY.create_unicode_buffer(512)
+                        exe_len = _CTYPES_ANY.c_ulong(512)
+                        if kernel32.QueryFullProcessImageNameW(
+                            hproc, 0, exe_buf, _CTYPES_ANY.byref(exe_len)
+                        ):
+                            exe_low = os.path.basename(exe_buf.value).lower()
+                    finally:
+                        kernel32.CloseHandle(hproc)
+            out[int(hwnd)] = (title_low, exe_low)
+        except Exception:
+            pass
+        return True
+
+    with contextlib.suppress(Exception):
+        user32.EnumWindows(enum_proc_t(_cb), 0)
+    return out
+
+
+def _force_foreground_hwnd(hwnd: int) -> bool:
+    """Activate `hwnd` reliably across Windows foreground lock timeouts."""
+    if not win32_is_available() or not hwnd:
+        return False
+    user32 = _windll().user32
+    kernel32 = _windll().kernel32
+    try:
+        h = _CTYPES_ANY.c_void_p(hwnd)
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, 9)  # SW_RESTORE
+        fg = user32.GetForegroundWindow()
+        if fg and int(fg) == int(hwnd):
+            return True
+        fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+        tgt_tid = int(user32.GetWindowThreadProcessId(h, None))
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+        if tgt_tid and tgt_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, tgt_tid, True)
+        try:
+            user32.BringWindowToTop(h)
+            user32.SetForegroundWindow(h)
+        finally:
+            if tgt_tid and tgt_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return int(user32.GetForegroundWindow() or 0) == int(hwnd)
+    except Exception:
+        return False
+
+
+def _target_stem_keywords(target: str) -> tuple[str, ...]:
+    stem = os.path.splitext(os.path.basename(target))[0].strip().lower()
+    if stem == "calc":
+        return ("calc", "calculator", "计算器")
+    if stem == "notepad":
+        return ("notepad", "记事本")
+    if stem == "explorer":
+        return ("explorer", "文件资源管理器", "file explorer")
+    if stem:
+        return (stem,)
+    return ()
+
+
+def win32_open_target(target: str, *, wait_focus_s: float = 1.8) -> None:
     startfile = getattr(os, "startfile", None)
     if not callable(startfile):
         raise RuntimeError("os.startfile is unavailable on this platform")
+    is_uri = target.strip().lower().startswith(("http://", "https://", "ms-settings:"))
+    can_focus = (not is_uri) and win32_is_available() and wait_focus_s > 0.0
+    before = _list_visible_titled_windows() if can_focus else {}
     startfile(target)
+    if not can_focus:
+        return
+    keywords = _target_stem_keywords(target)
+    deadline = time.monotonic() + wait_focus_s
+    fallback_after = time.monotonic() + min(0.65, wait_focus_s * 0.5)
+    while time.monotonic() < deadline:
+        time.sleep(0.06)
+        after = _list_visible_titled_windows()
+        for hwnd, (title_low, exe_low) in after.items():
+            if hwnd not in before and (
+                not keywords or any(k in title_low or k in exe_low for k in keywords)
+            ):
+                _force_foreground_hwnd(hwnd)
+                return
+        # Any brand-new titled window (e.g. launcher redirected to UWP host) after initial wait
+        for hwnd in after:
+            if hwnd not in before:
+                _force_foreground_hwnd(hwnd)
+                return
+        # Single-instance apps may reuse an existing window without spawning a new hwnd
+        if keywords and time.monotonic() >= fallback_after:
+            for hwnd, (title_low, exe_low) in after.items():
+                if any(k in title_low or k in exe_low for k in keywords):
+                    _force_foreground_hwnd(hwnd)
+                    return
