@@ -161,7 +161,7 @@
     </section>
 
     <!-- =========================================================
-         MODULE 4: UNIFORM 2x3 REAL-DEVICE VIDEO GALLERY
+         MODULE 4: UNIFORM 2x4 REAL-DEVICE VIDEO GALLERY + ACT-WHILE-SPEAKING SPOTLIGHT
          ========================================================= -->
     <section class="section" id="demo" aria-labelledby="demo-heading">
       <div class="container">
@@ -170,23 +170,105 @@
             <div class="kicker" data-i18n="demo.kicker">REAL-DEVICE DEMOS</div>
             <h2 id="demo-heading" class="section-title" data-i18n="demo.title">Unedited 1x desktop recordings.</h2>
             <p class="section-sub" data-i18n="demo.sub">
-              Six unedited 1x Apple Silicon macOS runs with on-device SenseVoice, live emerald cursor, and atomic trace.
+              Eight 1x Apple Silicon macOS runs with on-device SenseVoice, live emerald cursor, and atomic trace — led by real-time Act-While-Speaking speculative execution.
             </p>
           </div>
 
           <div class="demo-filters" role="tablist" aria-label="Filter real-device demonstrations">
-            <button type="button" class="demo-filter active" role="tab" aria-selected="true" data-demo-filter="all" data-i18n="demo.filterAll">All (6)</button>
+            <button type="button" class="demo-filter active" role="tab" aria-selected="true" data-demo-filter="all" data-i18n="demo.filterAll">All (8)</button>
+            <button type="button" class="demo-filter" role="tab" aria-selected="false" data-demo-filter="aws" data-i18n="demo.filterAws">Act-While-Speaking (2)</button>
             <button type="button" class="demo-filter" role="tab" aria-selected="false" data-demo-filter="steering" data-i18n="demo.filterSteer">Voice Steering (4)</button>
             <button type="button" class="demo-filter" role="tab" aria-selected="false" data-demo-filter="core" data-i18n="demo.filterCore">Autonomous &amp; Safety (2)</button>
           </div>
         </div>
 
+        <!-- ACT-WHILE-SPEAKING SPOTLIGHT BANNER -->
+        <div class="aws-spotlight" id="act-while-speaking">
+          <div class="aws-spot-left">
+            <span class="aws-spot-pill" data-i18n="demo.awsPill">NEW · ACT-WHILE-SPEAKING</span>
+            <h3 class="aws-spot-title" data-i18n="demo.awsTitle">Clicks before you even finish speaking.</h3>
+            <p class="aws-spot-desc" data-i18n="demo.awsDesc">
+              Streaming on-device SenseVoice partials trigger speculative actions mid-utterance — then seamlessly promote the full goal on final transcript with zero duplicate clicks.
+            </p>
+          </div>
+          <div class="aws-spot-metrics" aria-label="Act-While-Speaking verified metrics">
+            <div class="aws-stat">
+              <span class="aws-stat-val">+3.92s</span>
+              <span class="aws-stat-label" data-i18n="demo.awsM1">Mid-task head start</span>
+            </div>
+            <div class="aws-stat">
+              <span class="aws-stat-val">+1.91s</span>
+              <span class="aws-stat-label" data-i18n="demo.awsM2">Idle-start head start</span>
+            </div>
+            <div class="aws-stat">
+              <span class="aws-stat-val">0</span>
+              <span class="aws-stat-label" data-i18n="demo.awsM3">Duplicate clicks</span>
+            </div>
+          </div>
+        </div>
+
         <div class="demo-grid" id="demo-grid">
-          <!-- CARD 01: GITHUB ISSUE VOICE STEERING -->
-          <article class="demo-card" id="demo-github" data-demo-cat="steering">
+          <!-- CARD 01: ACT-WHILE-SPEAKING (MID-TASK BARGE-IN) -->
+          <article class="demo-card featured-aws" id="demo-aws-bargein" data-demo-cat="aws">
             <div class="dc-head">
               <div class="dc-head-left">
                 <span class="dc-num">01</span>
+                <span class="dc-tag aws" data-i18n="demo.a1Tag">ACT-WHILE-SPEAKING · BARGE-IN</span>
+              </div>
+              <span class="dc-stat aws" data-i18n="demo.a1Stat">1x · +3.92s early · 0 dup</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-act-while-speaking-bargein.mp4" poster="assets/demo-act-while-speaking-bargein-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.a1Title">Mid-Task Barge-In: Clicks 3.92s Before Speech Ends</h3>
+              <p class="dc-desc" data-i18n="demo.a1Desc">Interrupts an active GitHub Issues run and clicks #6 audio while the user is still speaking (+5.82s click vs +9.74s final transcript), then scrolls down with 0 duplicate clicks.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kVoice">Voice</dt>
+                  <dd class="dc-v" data-i18n="demo.a1Voice">"Wait, skip the top one — open the audio issue below, then scroll down to read details."</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kLead">Lead</dt>
+                  <dd class="dc-v" data-i18n="demo.a1Lead">Clicked #6 audio 3.92s early (even loads Issue #6 before speech ends) → 0 duplicate clicks</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <!-- CARD 02: ACT-WHILE-SPEAKING (IDLE START) -->
+          <article class="demo-card featured-aws" id="demo-aws-idle" data-demo-cat="aws">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">02</span>
+                <span class="dc-tag aws" data-i18n="demo.a2Tag">ACT-WHILE-SPEAKING · IDLE</span>
+              </div>
+              <span class="dc-stat aws" data-i18n="demo.a2Stat">1x · +1.91s early · 0 dup</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-act-while-speaking-idle.mp4" poster="assets/demo-act-while-speaking-idle-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.a2Title">From Idle: Clicks 1.91s Before Speech Ends</h3>
+              <p class="dc-desc" data-i18n="demo.a2Desc">Starting completely idle, MySky clicks #6 audio mid-sentence (+6.11s click vs +8.02s final transcript), promotes the full compound goal on speech end, and scrolls cleanly.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kVoice">Voice</dt>
+                  <dd class="dc-v" data-i18n="demo.a2Voice">"Open the audio issue below, and after opening it scroll down a page to view details."</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kLead">Lead</dt>
+                  <dd class="dc-v" data-i18n="demo.a2Lead">Idle → clicked #6 audio 1.91s before speech ended → seamless scroll, 0 duplicate clicks</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <!-- CARD 03: GITHUB ISSUE VOICE STEERING -->
+          <article class="demo-card" id="demo-github" data-demo-cat="steering">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">03</span>
                 <span class="dc-tag" data-i18n="demo.c1Tag">GITHUB ISSUE · STEER</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c1Stat">v2 · 4 steps · 370 ms</span>
@@ -210,11 +292,11 @@
             </div>
           </article>
 
-          <!-- CARD 02: BILIBILI MID-SCROLL VOICE INTERRUPTION -->
+          <!-- CARD 04: BILIBILI MID-SCROLL VOICE INTERRUPTION -->
           <article class="demo-card" id="demo-interrupt" data-demo-cat="steering">
             <div class="dc-head">
               <div class="dc-head-left">
-                <span class="dc-num">02</span>
+                <span class="dc-num">04</span>
                 <span class="dc-tag" data-i18n="demo.c2Tag">VOICE BARGE-IN</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c2Stat">1x · 9 steps · 316 ms</span>
@@ -238,11 +320,11 @@
             </div>
           </article>
 
-          <!-- CARD 03: MID-SEARCH FULL TOPIC & SORT PIVOT -->
+          <!-- CARD 05: MID-SEARCH FULL TOPIC & SORT PIVOT -->
           <article class="demo-card" id="demo-pivot" data-demo-cat="steering">
             <div class="dc-head">
               <div class="dc-head-left">
-                <span class="dc-num">03</span>
+                <span class="dc-num">05</span>
                 <span class="dc-tag" data-i18n="demo.c3Tag">FULL TOPIC PIVOT</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c3Stat">v2 · 11 steps · 431 ms</span>
@@ -266,11 +348,11 @@
             </div>
           </article>
 
-          <!-- CARD 04: 100-CHAR LONG-HORIZON + MID-TASK REDIRECT -->
+          <!-- CARD 06: 100-CHAR LONG-HORIZON + MID-TASK REDIRECT -->
           <article class="demo-card" id="demo-long-horizon" data-demo-cat="steering">
             <div class="dc-head">
               <div class="dc-head-left">
-                <span class="dc-num">04</span>
+                <span class="dc-num">06</span>
                 <span class="dc-tag" data-i18n="demo.c4Tag">LONG-HORIZON · STEER</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c4Stat">v2 · 11 steps · 425 ms</span>
@@ -294,11 +376,11 @@
             </div>
           </article>
 
-          <!-- CARD 05: AUTONOMOUS ATOMIC ACTIONS -->
+          <!-- CARD 07: AUTONOMOUS ATOMIC ACTIONS -->
           <article class="demo-card" id="demo-actions" data-demo-cat="core">
             <div class="dc-head">
               <div class="dc-head-left">
-                <span class="dc-num">05</span>
+                <span class="dc-num">07</span>
                 <span class="dc-tag neutral" data-i18n="demo.c5Tag">ATOMIC ACTIONS</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c5Stat">1x · 7 steps · 314 ms</span>
@@ -322,11 +404,11 @@
             </div>
           </article>
 
-          <!-- CARD 06: LOCAL SAFETYGUARD CONFIRMATION -->
+          <!-- CARD 08: LOCAL SAFETYGUARD CONFIRMATION -->
           <article class="demo-card" id="demo-safety" data-demo-cat="core">
             <div class="dc-head">
               <div class="dc-head-left">
-                <span class="dc-num">06</span>
+                <span class="dc-num">08</span>
                 <span class="dc-tag warn" data-i18n="demo.c6Tag">LOCAL SAFETYGUARD</span>
               </div>
               <span class="dc-stat" data-i18n="demo.c6Stat">v2 · 2 steps · 351 ms</span>
