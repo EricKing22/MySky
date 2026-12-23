@@ -12,11 +12,13 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import numpy as np
 import pytest
 import uvicorn
 import websockets
 from fastapi.testclient import TestClient
 
+from mysky.audio import MockASRBackend
 from mysky.client import MySkyController
 from mysky.config import (
     AppSettings,
@@ -1259,4 +1261,583 @@ async def test_ui_server_act_while_speaking_settings_ws_idle_handoff_and_discard
                 assert (await http.get("/api/status")).json()["active"] is False
     finally:
         await _stop_uvicorn(ui_srv, ui_task)
+        await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p1a_post_stop_invalidates_utterance_without_blocking_new_speech(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1-A: POST /api/stop invalidates ongoing utterances on both HUD WS and /ws/hud-audio."""
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    rt = _StaticScreenRuntime()
+    gw_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+
+    asr_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        audio=AudioSettings(partial_interval_ms=250),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+        gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+    )
+    mock_asr = MockASRBackend(
+        [
+            "先点确认按钮",
+            "先点确认按钮然后继续",
+            "先点确认按钮然后继续完成",
+            "新的一句话点确认",
+            "新的一句话点确认完成",
+        ]
+    )
+    ui_app = create_ui_app(
+        asr_cfg,
+        virtual_runtime=True,
+        runtime_factory=lambda: rt,
+        state_dir=tmp_path / "p1a",
+        local_asr=mock_asr,
+    )
+    ui_srv, ui_task, ui_port = await _start_uvicorn(ui_app)
+
+    try:
+        token = ui_app.state.mysky_ui_token
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ui_port}",
+            headers={UI_TOKEN_HEADER: token},
+            trust_env=False,
+        ) as http:
+            # 1. Idle partial_steer opens streaming_init run; POST /api/stop bumps stop_epoch
+            #    and invalidates the stopped utterance_id.
+            st0 = (await http.get("/api/status")).json()
+            assert st0["stop_epoch"] == 0
+
+            hud_ticket = (await http.post("/api/ws-ticket", json={"scope": "hud"})).json()["ticket"]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud",
+                subprotocols=["mysky.ui.v1", f"mysky-ticket.{hud_ticket}"],
+            ) as hud_ws:
+                _ = json.loads(await hud_ws.recv())  # snapshot
+                await hud_ws.send(
+                    json.dumps(
+                        {
+                            "type": "task.partial_steer",
+                            "text": "先点确认按钮",
+                            "utterance_id": "utt-stopped",
+                            "stop_epoch": 0,
+                        }
+                    )
+                )
+                for _ in range(40):
+                    if rt.buttons[0].clicked_count >= 1:
+                        break
+                    await asyncio.sleep(0.05)
+                assert rt.buttons[0].clicked_count == 1
+                st_active = (await http.get("/api/status")).json()
+                assert st_active["active"] is True
+                assert st_active["streaming_init"] is True
+
+                r_stop = await http.post("/api/stop")
+                assert r_stop.status_code == 200
+                stop_body = r_stop.json()
+                assert stop_body["stopped"] is True
+                assert stop_body["status"]["active"] is False
+                assert stop_body["status"]["stop_epoch"] == 1
+
+                # Re-sending the SAME utterance (with stale stop_epoch OR omitted stop_epoch)
+                # must NOT restart a run or click again!
+                for payload in (
+                    {
+                        "type": "task.partial_steer",
+                        "text": "先点确认按钮然后继续",
+                        "utterance_id": "utt-stopped",
+                        "stop_epoch": 0,
+                    },
+                    {
+                        "type": "task.partial_steer",
+                        "text": "先点确认按钮然后继续完成",
+                        "utterance_id": "utt-stopped",
+                    },
+                    {
+                        "type": "task.partial_steer",
+                        "text": "旧代次新语句",
+                        "utterance_id": "utt-stale-epoch",
+                        "stop_epoch": 0,
+                    },
+                ):
+                    await hud_ws.send(json.dumps(payload))
+                await asyncio.sleep(0.15)
+                st_after_stale = (await http.get("/api/status")).json()
+                assert st_after_stale["active"] is False
+                assert rt.buttons[0].clicked_count == 1
+
+                # 2. Local /ws/hud-audio drops post-stop partials of the old utterance and
+                #    suppresses its final, while allowing a fresh post-stop utterance.
+                audio_ticket = (await http.post("/api/ws-ticket", json={"scope": "audio"})).json()[
+                    "ticket"
+                ]
+                t = np.arange(int(16000 * 0.35), dtype=np.float32) / 16000.0
+                speech = (
+                    np.clip(0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0, -32768, 32767)
+                    .astype(np.int16)
+                    .tobytes()
+                )
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
+                    subprotocols=["mysky.ui.v1", f"mysky-ticket.{audio_ticket}"],
+                ) as audio_ws:
+                    ready = json.loads(await audio_ws.recv())
+                    assert ready["type"] == "audio.ready"
+                    await audio_ws.send(
+                        json.dumps({"type": "state", "active": False, "partial_interval_ms": 250})
+                    )
+                    await audio_ws.send(speech)
+                    saw_partial_1 = False
+                    for _ in range(10):
+                        ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=2.0))
+                        if ev["type"] == "transcript.partial":
+                            saw_partial_1 = True
+                            break
+                    assert saw_partial_1 is True
+
+                    # External POST /api/stop bumps stop_epoch to 2 mid-utterance.
+                    r_stop2 = await http.post("/api/stop")
+                    assert r_stop2.json()["status"]["stop_epoch"] == 2
+
+                    # Further PCM + flush of the SAME utterance yields ZERO partials and a
+                    # suppressed stale final.
+                    await audio_ws.send(speech)
+                    await audio_ws.send(json.dumps({"type": "flush", "ack": True}))
+                    post_stop_events: list[dict[str, Any]] = []
+                    for _ in range(15):
+                        ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=2.0))
+                        post_stop_events.append(ev)
+                        if ev["type"] == "audio.flushed":
+                            break
+                    assert not any(e["type"] == "transcript.partial" for e in post_stop_events)
+                    finals = [e for e in post_stop_events if e["type"] == "transcript.final"]
+                    assert len(finals) == 1
+                    assert finals[0]["suppressed"] is True
+                    assert finals[0]["text"] == ""
+                    assert finals[0]["stale_after_stop"] is True
+
+                    # A brand-new utterance AFTER stop works normally!
+                    await audio_ws.send(speech)
+                    await audio_ws.send(json.dumps({"type": "flush", "ack": True}))
+                    fresh_events: list[dict[str, Any]] = []
+                    for _ in range(15):
+                        ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=2.0))
+                        fresh_events.append(ev)
+                        if ev["type"] == "audio.flushed":
+                            break
+                    assert any(e["type"] == "transcript.partial" for e in fresh_events)
+                    fresh_finals = [e for e in fresh_events if e["type"] == "transcript.final"]
+                    assert len(fresh_finals) == 1
+                    assert fresh_finals[0].get("suppressed") is not True
+                    assert fresh_finals[0]["text"] != ""
+    finally:
+        await _stop_uvicorn(ui_srv, ui_task)
+        await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p1b_p1e_resume_newbarge_and_error_hold_abort_inflight_partial(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1-B & P1-E: resume, resume->barge_in, and error hold on streaming_init abort in-flight."""
+    for case in ("resume", "newbarge", "error_hold", "hold"):
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        cancelled_in_plan = asyncio.Event()
+
+        async def _plan(
+            ctx: TurnContext,
+            *,
+            _ready: asyncio.Event = ready,
+            _release: asyncio.Event = release,
+            _cancelled: asyncio.Event = cancelled_in_plan,
+        ) -> DesktopAction:
+            if ctx.streaming_partial:
+                _ready.set()
+                try:
+                    await asyncio.wait_for(_release.wait(), timeout=2.0)
+                except asyncio.CancelledError:
+                    _cancelled.set()
+                    raise
+                return DesktopAction(
+                    kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                )
+            return DesktopAction(kind=ActionKind.DONE, reason="final")
+
+        rt = _StaticScreenRuntime()
+        gw_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+        )
+        gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+        gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+        ui_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda _rt=rt: _rt,
+            state_dir=tmp_path / f"p1b_{case}",
+        )
+        ui_srv, ui_task, ui_port = await _start_uvicorn(ui_app)
+        try:
+            token = ui_app.state.mysky_ui_token
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{ui_port}",
+                headers={UI_TOKEN_HEADER: token},
+                trust_env=False,
+            ) as http:
+                ticket = (await http.post("/api/ws-ticket", json={"scope": "hud"})).json()["ticket"]
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{ui_port}/ws/hud",
+                    subprotocols=["mysky.ui.v1", f"mysky-ticket.{ticket}"],
+                ) as ws:
+                    _ = json.loads(await ws.recv())
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "task.partial_steer",
+                                "text": "点一下确认按钮",
+                                "utterance_id": "voice-1",
+                            }
+                        )
+                    )
+                    await asyncio.wait_for(ready.wait(), timeout=2.0)
+                    if case == "resume":
+                        await ws.send(json.dumps({"type": "task.resume"}))
+                    elif case == "newbarge":
+                        await ws.send(json.dumps({"type": "task.resume"}))
+                        await ws.send(json.dumps({"type": "task.barge_in"}))
+                    elif case == "error_hold":
+                        run_id = (await http.get("/api/status")).json()["run_id"]
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "task.barge_in_hold",
+                                    "run_id": run_id,
+                                    "reason": "error",
+                                }
+                            )
+                        )
+                    await asyncio.sleep(0.12)
+                    release.set()
+                    await asyncio.sleep(0.3)
+
+                    st = (await http.get("/api/status")).json()
+                    if case == "hold":
+                        assert rt.buttons[0].clicked_count == 1
+                        await ws.send(json.dumps({"type": "task.resume"}))
+                        await asyncio.sleep(0.15)
+                    else:
+                        assert rt.buttons[0].clicked_count == 0, f"case={case} leaked click"
+                        assert cancelled_in_plan.is_set(), f"case={case} did not cancel plan"
+                        if case in {"resume", "error_hold"}:
+                            assert st["active"] is False
+                        else:
+                            await ws.send(json.dumps({"type": "task.resume"}))
+                            await asyncio.sleep(0.15)
+        finally:
+            release.set()
+            await _stop_uvicorn(ui_srv, ui_task)
+            await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p1c_disabling_settings_cancels_queued_and_inflight_partials(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1-C: PUT /api/settings turning off act_while_speaking or voice_auto_send aborts queue."""
+    for setting_key in ("act_while_speaking", "voice_auto_send"):
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        seen_goals: list[str] = []
+
+        async def _plan(
+            ctx: TurnContext,
+            *,
+            _ready: asyncio.Event = ready,
+            _release: asyncio.Event = release,
+            _seen: list[str] = seen_goals,
+        ) -> DesktopAction:
+            if ctx.streaming_partial:
+                _seen.append(ctx.goal)
+                _ready.set()
+                await asyncio.wait_for(_release.wait(), timeout=2.0)
+                if ctx.goal == "请看看":
+                    return DesktopAction(kind=ActionKind.WAIT, duration_ms=500)
+                return DesktopAction(
+                    kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                )
+            return DesktopAction(kind=ActionKind.DONE, reason="final")
+
+        rt = _StaticScreenRuntime()
+        gw_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+        )
+        gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+        gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+        ui_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda _rt=rt: _rt,
+            state_dir=tmp_path / f"p1c_{setting_key}",
+        )
+        ui_srv, ui_task, ui_port = await _start_uvicorn(ui_app)
+        try:
+            token = ui_app.state.mysky_ui_token
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{ui_port}",
+                headers={UI_TOKEN_HEADER: token},
+                trust_env=False,
+            ) as http:
+                ticket = (await http.post("/api/ws-ticket", json={"scope": "hud"})).json()["ticket"]
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{ui_port}/ws/hud",
+                    subprotocols=["mysky.ui.v1", f"mysky-ticket.{ticket}"],
+                ) as ws:
+                    _ = json.loads(await ws.recv())
+                    # 1st partial enters slow plan; 2nd partial queues behind it.
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "task.partial_steer",
+                                "text": "请看看",
+                                "utterance_id": "voice-1",
+                            }
+                        )
+                    )
+                    await asyncio.wait_for(ready.wait(), timeout=2.0)
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "task.partial_steer",
+                                "text": "请看看然后点蓝色按钮",
+                                "utterance_id": "voice-1",
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.1)
+
+                    cur = (await http.get("/api/settings")).json()
+                    upd = await http.put(
+                        "/api/settings",
+                        json={"expected_revision": cur["revision"], setting_key: False},
+                    )
+                    assert upd.status_code == 200
+                    assert upd.json()[setting_key] is False
+
+                    release.set()
+                    await asyncio.sleep(0.3)
+                    assert rt.buttons[0].clicked_count == 0
+                    assert seen_goals == ["请看看"]
+                    await ws.send(json.dumps({"type": "task.resume"}))
+                    await asyncio.sleep(0.1)
+        finally:
+            release.set()
+            await _stop_uvicorn(ui_srv, ui_task)
+            await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p1d_non_barge_in_partial_rejected_and_does_not_fire_on_later_barge_in() -> None:
+    """P1-D: partial_steer while active without barge-in is rejected and never fires later."""
+    first_turn_seen = asyncio.Event()
+    partial_plans: list[str] = []
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            partial_plans.append(ctx.goal)
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        if not first_turn_seen.is_set():
+            first_turn_seen.set()
+            return DesktopAction(kind=ActionKind.WAIT, duration_ms=400)
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="autonomous", max_steps=6),
+    )
+    gw_app = create_gateway_app(cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, port = await _start_uvicorn(gw_app)
+    rt = _StaticScreenRuntime()
+    ctrl = MySkyController(rt, cfg)
+    try:
+        run_task = asyncio.create_task(
+            ctrl.run_goal("Main task", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+        )
+        await asyncio.wait_for(first_turn_seen.wait(), timeout=2.0)
+        # Not in barge-in: partial_steer MUST be rejected.
+        assert ctrl.partial_steer("点一下确认按钮", utterance_id="u-non-barge") is False
+        # Later barge-in ("停一下") MUST NOT execute any stale partial!
+        assert ctrl.barge_in() is True
+        await asyncio.sleep(0.2)
+        assert rt.buttons[0].clicked_count == 0
+        assert partial_plans == []
+        assert ctrl.resume_after_barge_in() is True
+        summary = await asyncio.wait_for(run_task, timeout=3.0)
+        assert summary.completed is True
+    finally:
+        await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p1e_p2_2_p2_3_streaming_init_timeout_promoted_goal_and_cancel_steps(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-E bounded idle timeout, P2-2 verbose promoted goal trace, P2-3 cancel step count."""
+    spec_done = asyncio.Event()
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="autonomous", max_steps=6),
+    )
+    gw_app = create_gateway_app(cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, port = await _start_uvicorn(gw_app)
+
+    try:
+        # 1. P1-E: abandoned streaming_init run auto-discards after bounded idle timeout.
+        monkeypatch.setattr(MySkyController, "_STREAMING_INIT_IDLE_TIMEOUT_S", 0.2)
+        ctrl_timeout = MySkyController(_StaticScreenRuntime(), cfg)
+        ctrl_timeout.arm_streaming_start()
+        summary_timeout = await asyncio.wait_for(
+            ctrl_timeout.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                start_in_barge_in=True,
+            ),
+            timeout=2.0,
+        )
+        assert summary_timeout.completed is False
+        assert summary_timeout.reason == "streaming_utterance_discarded"
+
+        # 2. P2-3: cancelling after a speculative click reports accurate steps == 1 (not 0).
+        monkeypatch.setattr(MySkyController, "_STREAMING_INIT_IDLE_TIMEOUT_S", 5.0)
+
+        def _on_trace_cancel(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.result" and ev.get("speculative") is True:
+                spec_done.set()
+
+        ctrl_cancel = MySkyController(_StaticScreenRuntime(), cfg, on_trace=_on_trace_cancel)
+        ctrl_cancel.arm_streaming_start()
+        assert ctrl_cancel.partial_steer("点一下确认按钮", utterance_id="u-step") is True
+        cancel_task = asyncio.create_task(
+            ctrl_cancel.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        await asyncio.wait_for(spec_done.wait(), timeout=2.0)
+        ctrl_cancel.cancel()
+        summary_cancel = await asyncio.wait_for(cancel_task, timeout=2.0)
+        assert summary_cancel.reason == "cancelled"
+        assert summary_cancel.steps == 1
+
+        # 3. P2-2: verbose trace emits `run.goal` when streaming_init is promoted.
+        ui_cfg = replace(cfg, gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            state_dir=tmp_path / "p2_2",
+            trace_verbose=True,
+        )
+        ui_srv, ui_task, _ui_port = await _start_uvicorn(ui_app)
+        try:
+            hub = ui_app.state.mysky_ui_hub
+            assert await hub.partial_steer("先点确认按钮", utterance_id="u-promote") is True
+            assert await hub.steer_goal("推广后的完整指令") is True
+            for _ in range(40):
+                if not hub.status_dict()["active"]:
+                    break
+                await asyncio.sleep(0.05)
+            events = hub.traces_list()
+            assert any(
+                e.get("kind") == "run.goal" and e.get("goal") == "推广后的完整指令" for e in events
+            )
+        finally:
+            await _stop_uvicorn(ui_srv, ui_task)
+    finally:
+        await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_p2_1_aba_bounded_digest_set_prevents_reclick() -> None:
+    """P2-1: revisiting frame A in A->B->A within the same utterance does NOT re-click A."""
+    expected_clicks = {"AAA": 1, "ABA": 2, "ABB": 2, "ABC": 3}
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+    )
+    gw_app = create_gateway_app(cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, port = await _start_uvicorn(gw_app)
+
+    try:
+        for pattern, want_clicks in expected_clicks.items():
+            q: asyncio.Queue[str] = asyncio.Queue()
+
+            def _trace(ev: dict[str, Any], _q: asyncio.Queue[str] = q) -> None:
+                if ev.get("kind") == "step.partial_hold":
+                    _q.put_nowait(str(ev.get("reason") or ""))
+                elif ev.get("kind") == "step.result" and ev.get("speculative") is True:
+                    _q.put_nowait("landed")
+
+            rt = _StaticScreenRuntime()
+            ctrl = MySkyController(rt, cfg, on_trace=_trace)
+            ctrl.arm_streaming_start()
+            job = asyncio.create_task(
+                ctrl.run_goal(
+                    "",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    start_in_barge_in=True,
+                )
+            )
+            outcomes: list[str] = []
+            try:
+                for idx, tag in enumerate(pattern):
+                    rt.alert_banner = "" if tag == "A" else f"notice: {tag}"
+                    assert ctrl.partial_steer(f"点蓝色按钮第{idx + 1}次", utterance_id="same-utt")
+                    outcomes.append(await asyncio.wait_for(q.get(), timeout=3.0))
+                assert ctrl.steer_goal("结束") is True
+                summary = await asyncio.wait_for(job, timeout=3.0)
+                assert summary.completed is True
+            finally:
+                if not job.done():
+                    ctrl.cancel()
+            assert rt.buttons[0].clicked_count == want_clicks, (pattern, outcomes)
+            if pattern == "ABA":
+                assert outcomes == ["landed", "landed", "duplicate_frame_digest"]
+    finally:
         await _stop_uvicorn(gw_srv, gw_task)

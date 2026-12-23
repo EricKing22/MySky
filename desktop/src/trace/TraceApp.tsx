@@ -80,6 +80,8 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
       if (ev.goal) run.goal = ev.goal;
       run.startedAt = ev.ts_ms;
       run.state = "running";
+    } else if (ev.kind === "run.goal") {
+      if (ev.goal) run.goal = ev.goal;
     } else if (ev.kind === "step.proposal") {
       const stepNum = ev.step ?? run.steps.length + 1;
       const actionId = ev.action_id || `step-${stepNum}`;
@@ -157,7 +159,11 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
       run.endReason = ev.reason;
       if (ev.completed) {
         run.state = "done";
-      } else if (ev.reason === "cancelled") {
+      } else if (
+        ev.reason === "cancelled" ||
+        ev.reason === "discarded" ||
+        ev.reason === "streaming_utterance_discarded"
+      ) {
         run.state = "cancelled";
       } else {
         run.state = "failed";

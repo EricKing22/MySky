@@ -510,6 +510,7 @@ export function HudApp() {
   const statusActive = Boolean(status?.active);
   const statusBargeIn = Boolean(status?.barge_in);
   const statusRunId = status?.run_id;
+  const statusStopEpoch = status?.stop_epoch;
   const isRunning = Boolean(status?.active && status?.state === "running");
   const voice = useHudVoice({
     clientRef,
@@ -520,6 +521,7 @@ export function HudApp() {
     statusActive,
     statusBargeIn,
     statusRunId,
+    statusStopEpoch,
     isRunning,
     ttsSpeaking,
     stopSpeech,

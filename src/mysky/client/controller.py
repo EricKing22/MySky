@@ -106,6 +106,7 @@ class _RunToken:
         *,
         guard: SafetyGuard | None = None,
         monitor: ScreenMonitor | None = None,
+        act_while_speaking_enabled: bool = True,
     ) -> None:
         self.revision = revision
         self.loop = loop
@@ -120,12 +121,15 @@ class _RunToken:
         self.native_steer_text: str | None = None
         self.steering_queue: list[str] = []
         self.partial_seq: int = 0
+        self.partial_epoch: int = 0
+        self.act_while_speaking_enabled: bool = bool(act_while_speaking_enabled)
         self.pending_partial: tuple[int, str, str] | None = None
         self.active_partial_utterance_id: str = ""
         self.steer_wakeup = asyncio.Event()
 
     def _invalidate_partials_locked(self) -> None:
         self.partial_seq += 1
+        self.partial_epoch += 1
         self.pending_partial = None
         self.active_partial_utterance_id = ""
 
@@ -166,6 +170,7 @@ class _RunToken:
                 return False
             if not self.barge_in_active:
                 self.barge_in_hold = False
+                self._invalidate_partials_locked()
             self.barge_in_active = True
         self._signal_steer_wakeup()
         return True
@@ -214,6 +219,25 @@ class _RunToken:
         self._signal_steer_wakeup()
         return True
 
+    def set_act_while_speaking_enabled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        should_wake = False
+        with self._state_lock:
+            self.act_while_speaking_enabled = val
+            if not val:
+                self._invalidate_partials_locked()
+                should_wake = True
+        if should_wake:
+            self._signal_steer_wakeup()
+
+    def is_act_while_speaking_enabled(self) -> bool:
+        with self._state_lock:
+            return self.act_while_speaking_enabled
+
+    def get_active_partial_utterance_id(self) -> str:
+        with self._state_lock:
+            return self.active_partial_utterance_id
+
     def enqueue_partial_steer(self, text: str, utterance_id: str) -> int:
         clean = (text or "").strip()
         uid = (utterance_id or "").strip()[:64]
@@ -222,6 +246,8 @@ class _RunToken:
         with self._state_lock:
             if (
                 self.flag.is_set()
+                or not self.barge_in_active
+                or not self.act_while_speaking_enabled
                 or bool(self.steering_queue)
                 or self.native_steer_text is not None
             ):
@@ -235,13 +261,41 @@ class _RunToken:
 
     def has_pending_partial(self) -> bool:
         with self._state_lock:
-            return self.pending_partial is not None
+            return (
+                self.pending_partial is not None
+                and self.barge_in_active
+                and self.act_while_speaking_enabled
+                and not self.flag.is_set()
+                and not self.steering_queue
+                and self.native_steer_text is None
+            )
 
-    def pop_pending_partial(self) -> tuple[int, str, str] | None:
+    def pop_pending_partial(self) -> tuple[int, int, str, str] | None:
         with self._state_lock:
             item = self.pending_partial
             self.pending_partial = None
-            return item
+            if (
+                item is None
+                or self.flag.is_set()
+                or not self.barge_in_active
+                or not self.act_while_speaking_enabled
+                or bool(self.steering_queue)
+                or self.native_steer_text is not None
+            ):
+                return None
+            seq, uid, clean = item
+            return seq, self.partial_epoch, uid, clean
+
+    def is_partial_aborted(self, expected_epoch: int) -> bool:
+        with self._state_lock:
+            return (
+                self.flag.is_set()
+                or not self.barge_in_active
+                or self.partial_epoch != expected_epoch
+                or not self.act_while_speaking_enabled
+                or bool(self.steering_queue)
+                or self.native_steer_text is not None
+            )
 
     def has_final_interrupt(self) -> bool:
         with self._state_lock:
@@ -330,7 +384,7 @@ class _GoalLoopState:
     supports_duplex_streaming: bool = False
     supports_native_audio_stream: bool = False
     streaming_init: bool = False
-    speculative_acted_digests: dict[str, str] = field(default_factory=dict)
+    speculative_acted_digests: dict[str, set[str]] = field(default_factory=dict)
     steps_done: int = 0
     action_format: str = "json"
     video_stream_fps: float = 0.0
@@ -489,6 +543,7 @@ class MySkyController:
         self.revision = 0
         self._lock = threading.Lock()
         self._ax_tree_enabled: bool = bool(settings.ax_tree.enabled)
+        self._act_while_speaking_enabled: bool = bool(settings.audio.act_while_speaking)
         self._active_token: _RunToken | None = None
         self._active_ws: Any = None
         self._active_state: _GoalLoopState | None = None
@@ -603,6 +658,26 @@ class MySkyController:
         """Toggle foreground AX tree capture live for the next captured step."""
         with self._lock:
             self._ax_tree_enabled = bool(enabled)
+
+    def set_act_while_speaking_enabled(self, enabled: bool) -> None:
+        """Enable or revoke streaming partial execution live, cancelling queued/in-flight work."""
+        val = bool(enabled)
+        with self._lock:
+            self._act_while_speaking_enabled = val
+            if not val:
+                self._prestart_partial = None
+            token = self._active_token
+        if token is not None:
+            token.set_act_while_speaking_enabled(val)
+
+    def active_partial_utterance_id(self) -> str:
+        """Return the utterance ID most recently queued for speculative partial execution."""
+        with self._lock:
+            token = self._active_token
+            pre_partial = self._prestart_partial
+        if token is not None:
+            return token.get_active_partial_utterance_id()
+        return pre_partial[1] if pre_partial is not None else ""
 
     def _new_guard(
         self, confirm_callback: Callable[[DesktopAction, str], bool] | None = None
@@ -722,6 +797,8 @@ class MySkyController:
         if not clean or not uid:
             return False
         with self._lock:
+            if not self._act_while_speaking_enabled:
+                return False
             token = self._active_token
             if token is None and self._prestart_armed:
                 if self._prestart_steers or self._prestart_resume:
@@ -1302,8 +1379,11 @@ class MySkyController:
         {"", "noop", "noop_settled", "done", "completed"}
     )
     _BARGE_IN_AUTO_RESUME_S = 20.0
+    _STREAMING_INIT_IDLE_TIMEOUT_S = 20.0
     _STEER_ACK_TIMEOUT_S = 5.0
     _PARTIAL_TURN_TIMEOUT_S = 10.0
+    _MAX_SPECULATIVE_UTTERANCES = 16
+    _MAX_SPECULATIVE_DIGESTS_PER_UTT = 32
     _MIN_PASSIVE_WAIT_BUDGET_S: float = 0.8
     _STALE_PREEMPT_WIRE_TYPES = frozenset(
         {
@@ -1322,9 +1402,9 @@ class MySkyController:
     )
 
     @staticmethod
-    def _is_dispatch_preempted(token: _RunToken, *, allow_during_barge_in: bool = False) -> bool:
-        if allow_during_barge_in:
-            return token.has_final_interrupt()
+    def _is_dispatch_preempted(token: _RunToken, *, partial_epoch: int | None = None) -> bool:
+        if partial_epoch is not None:
+            return token.is_partial_aborted(partial_epoch)
         return token.has_barge_in_or_steer()
 
     @staticmethod
@@ -1464,7 +1544,7 @@ class MySkyController:
         check_pointer: bool = False,
         prev_ptr: tuple[int, int] | None = None,
         last_ptr_out: list[tuple[int, int] | None] | None = None,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Wait briefly only while an auxiliary HUD yields OS focus to `expected_target`."""
         target_id, target_owner = expected_target
@@ -1473,7 +1553,7 @@ class MySkyController:
         def _evaluate(fg: WindowInfo) -> tuple[_DispatchOutcome, str] | None:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
             if self._window_is_protected(guard, fg) is not None:
                 return _DispatchOutcome.BLOCKED, self._PROTECTED_FOREGROUND
@@ -1524,19 +1604,19 @@ class MySkyController:
 
         deadline = time.monotonic() + self._FOCUS_HANDOFF_SETTLE_S
         while time.monotonic() < deadline and not token.is_cancelled():
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
             time.sleep(min(self._FOCUS_HANDOFF_POLL_S, max(0.0, deadline - time.monotonic())))
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
             res = _poll_once()
             if res is not None:
                 return res
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, "cancelled"
-        if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+        if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
             return _DispatchOutcome.PREEMPTED, "preempted"
         return _DispatchOutcome.BLOCKED, self._UNVERIFIED_FOREGROUND
 
@@ -1638,7 +1718,7 @@ class MySkyController:
         anchor_ptr: tuple[int, int] | None,
         ptr_before: tuple[int, int] | None,
         ptr_after: tuple[int, int] | None,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, str, tuple[int, int] | None]:
         """Wait for a verified transient HUD focus handoff back to `expected_window`."""
         expected_owner = expected_window.owner_name or expected_window.app_name
@@ -1661,7 +1741,7 @@ class MySkyController:
             check_pointer=True,
             prev_ptr=ptr_after,
             last_ptr_out=settle_last_ptr,
-            allow_during_barge_in=allow_during_barge_in,
+            partial_epoch=partial_epoch,
         )
         if settle_outcome is not _DispatchOutcome.DISPATCHED:
             return settle_outcome, settle_err, anchor_ptr
@@ -1680,7 +1760,7 @@ class MySkyController:
         sampled_ptr_out: list[tuple[int, int] | None] | None = None,
         anchor_ptr: tuple[int, int] | None = None,
         allow_focus_handoff_settle: bool = False,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Verify live pointer and foreground window identity within the staleness cap.
 
@@ -1695,26 +1775,26 @@ class MySkyController:
         while attempt < 1 + self._DISPATCH_STALE_RETRIES:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
 
             ptr_before = self.runtime.pointer_position()
             t_after_ptr1 = time.monotonic()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
 
             fg = self.runtime.foreground_window()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
 
             ptr_after = self.runtime.pointer_position()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, "preempted"
 
             win_err = self._validate_live_window(
@@ -1744,7 +1824,7 @@ class MySkyController:
                     anchor_ptr=anchor_ptr,
                     ptr_before=ptr_before,
                     ptr_after=ptr_after,
-                    allow_during_barge_in=allow_during_barge_in,
+                    partial_epoch=partial_epoch,
                 )
                 if settle_outcome is not _DispatchOutcome.DISPATCHED:
                     return settle_outcome, settle_err
@@ -1789,7 +1869,7 @@ class MySkyController:
         *,
         pre_ptr: tuple[int, int] | None,
         token: _RunToken,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[int, int] | None:
         """Read post-dispatch pointer, briefly waiting only while async OS events report `pre_ptr`."""
 
@@ -1804,7 +1884,7 @@ class MySkyController:
         post_ptr = self.runtime.pointer_position()
         if (
             token.is_cancelled()
-            or self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in)
+            or self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
             or post_ptr is None
             or pre_ptr is None
             or _is_settled_or_moved(post_ptr)
@@ -1815,11 +1895,11 @@ class MySkyController:
         while (
             time.monotonic() < deadline
             and not token.is_cancelled()
-            and not self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in)
+            and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
         ):
             time.sleep(min(self._POST_DISPATCH_POLL_S, max(0.0, deadline - time.monotonic())))
             if token.is_cancelled() or self._is_dispatch_preempted(
-                token, allow_during_barge_in=allow_during_barge_in
+                token, partial_epoch=partial_epoch
             ):
                 break
             next_ptr = self.runtime.pointer_position()
@@ -1836,14 +1916,14 @@ class MySkyController:
         exc: DispatchAborted,
         token: _RunToken,
         *,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, "cancelled"
         if (
             isinstance(exc, _DispatchPreempted)
             or exc.reason == "preempted"
-            or cls._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in)
+            or cls._is_dispatch_preempted(token, partial_epoch=partial_epoch)
         ):
             return _DispatchOutcome.PREEMPTED, "preempted"
         if exc.kind == "cancelled":
@@ -1856,7 +1936,7 @@ class MySkyController:
         token: _RunToken,
         bound_window: WindowInfo | None,
         *,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, tuple[int, int, int, int] | None, dict[str, Any], str]:
         """Resolve display bounds and run non-input action preparation before live checks."""
         try:
@@ -1871,7 +1951,7 @@ class MySkyController:
         cancel_prep: dict[str, Any] = {
             "_is_cancelled": lambda: (
                 token.is_cancelled()
-                or self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in)
+                or self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
             ),
             "_expected_window": bound_window,
         }
@@ -1879,9 +1959,7 @@ class MySkyController:
             with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(cancel_prep):
                 prep = self.runtime.prepare_action(action)
         except DispatchAborted as exc:
-            outcome, reason = self._classify_dispatch_abort(
-                exc, token, allow_during_barge_in=allow_during_barge_in
-            )
+            outcome, reason = self._classify_dispatch_abort(exc, token, partial_epoch=partial_epoch)
             return outcome, None, {}, reason
         except Exception as exc:
             return (
@@ -1901,13 +1979,13 @@ class MySkyController:
         *,
         expected_window: WindowInfo | None = None,
         allow_focus_handoff_settle: bool = False,
-        allow_during_barge_in: bool = False,
+        partial_epoch: int | None = None,
     ) -> tuple[_DispatchOutcome, ExecutionReceipt | None, str]:
         """Resolve display geometry first, verify fresh live invariants & cancel, then dispatch."""
         guard = token.guard or self.guard
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, None, "cancelled"
-        if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+        if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
             return _DispatchOutcome.PREEMPTED, None, "preempted"
 
         is_mutating = action.kind not in READ_ONLY_ACTIONS
@@ -1917,7 +1995,7 @@ class MySkyController:
         # Resolve display bounds & non-input preparation BEFORE final live safety checks so no
         # blocking query/subprocess executes between verification and the first OS input event.
         prep_outcome, bounds, pinned_prep, prep_err = self._prepare_action_sync(
-            action, token, bound_window, allow_during_barge_in=allow_during_barge_in
+            action, token, bound_window, partial_epoch=partial_epoch
         )
         if prep_outcome is not _DispatchOutcome.DISPATCHED:
             return prep_outcome, None, prep_err
@@ -1929,7 +2007,7 @@ class MySkyController:
                 raise DispatchAborted("cancelled", "cancelled")
             if expected_moved_ptr is not None:
                 guard.record_dispatched_pointer(expected_moved_ptr)
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 raise _DispatchPreempted("preempted")
             settled_anchor: tuple[int, int] | None = None
             if expected_moved_ptr is not None:
@@ -1937,11 +2015,11 @@ class MySkyController:
                     guard,
                     pre_ptr=last_pre_ptr[0],
                     token=token,
-                    allow_during_barge_in=allow_during_barge_in,
+                    partial_epoch=partial_epoch,
                 )
                 if token.is_cancelled():
                     raise DispatchAborted("cancelled", "cancelled")
-                if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+                if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                     raise _DispatchPreempted("preempted")
                 if guard.detect_human_takeover(settled_ptr):
                     raise DispatchAborted(
@@ -1955,12 +2033,12 @@ class MySkyController:
                 expected_window=bound_window,
                 require_window_id=require_wid,
                 anchor_ptr=settled_anchor,
-                allow_during_barge_in=allow_during_barge_in,
+                partial_epoch=partial_epoch,
             )
             if status is _DispatchOutcome.CANCELLED or token.is_cancelled():
                 raise DispatchAborted("cancelled", "cancelled" if token.is_cancelled() else detail)
             if status is _DispatchOutcome.PREEMPTED or self._is_dispatch_preempted(
-                token, allow_during_barge_in=allow_during_barge_in
+                token, partial_epoch=partial_epoch
             ):
                 raise _DispatchPreempted("preempted")
             if status is _DispatchOutcome.DISPATCHED:
@@ -1971,8 +2049,7 @@ class MySkyController:
 
         pinned_prep["_recheck"] = _recheck_mid_dispatch
         pinned_prep["_is_cancelled"] = lambda: (
-            token.is_cancelled()
-            or self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in)
+            token.is_cancelled() or self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
         )
 
         with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(pinned_prep):
@@ -1989,13 +2066,13 @@ class MySkyController:
                 require_window_id=require_wid,
                 sampled_ptr_out=sampled_ptr,
                 allow_focus_handoff_settle=allow_focus_handoff_settle,
-                allow_during_barge_in=allow_during_barge_in,
+                partial_epoch=partial_epoch,
             )
             if status is not _DispatchOutcome.DISPATCHED:
                 return status, None, detail
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, None, "preempted"
             last_pre_ptr[0] = sampled_ptr[-1] if sampled_ptr else None
 
@@ -2003,14 +2080,14 @@ class MySkyController:
                 receipt = self.runtime.dispatch(action, action_id)
             except DispatchAborted as exc:
                 outcome, reason = self._classify_dispatch_abort(
-                    exc, token, allow_during_barge_in=allow_during_barge_in
+                    exc, token, partial_epoch=partial_epoch
                 )
                 return outcome, None, reason
 
         if not receipt.ok:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
-            if self._is_dispatch_preempted(token, allow_during_barge_in=allow_during_barge_in):
+            if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
                 return _DispatchOutcome.PREEMPTED, None, "preempted"
 
         # Update only this run's isolated baseline using the deterministic dispatched target —
@@ -2021,13 +2098,11 @@ class MySkyController:
                 guard,
                 pre_ptr=last_pre_ptr[0],
                 token=token,
-                allow_during_barge_in=allow_during_barge_in,
+                partial_epoch=partial_epoch,
             )
             if (
                 not token.is_cancelled()
-                and not self._is_dispatch_preempted(
-                    token, allow_during_barge_in=allow_during_barge_in
-                )
+                and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                 and guard.detect_human_takeover(post_ptr)
             ):
                 return (
@@ -2042,7 +2117,13 @@ class MySkyController:
         with self._lock:
             prev_token = self._active_token
             self.revision += 1
-            token = _RunToken(self.revision, loop, guard=None, monitor=run_monitor)
+            token = _RunToken(
+                self.revision,
+                loop,
+                guard=None,
+                monitor=run_monitor,
+                act_while_speaking_enabled=self._act_while_speaking_enabled,
+            )
             base_confirm = self._confirm_callback
             if base_confirm is not None:
 
@@ -2440,22 +2521,23 @@ class MySkyController:
         *,
         expected_types: frozenset[str],
         frame_seq: int,
+        partial_epoch: int,
         partial_seq: int | None = None,
         ws: Any = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Receive one partial-steer wire frame, preempting ONLY on cancel or final steer."""
+        """Receive one partial-steer wire frame, aborting on cancel, resume, steer, or epoch bump."""
         token = state.token
         deadline = asyncio.get_running_loop().time() + self._PARTIAL_TURN_TIMEOUT_S
         while True:
             if token.is_cancelled():
                 return None, "cancelled"
-            if token.has_final_interrupt():
+            if token.is_partial_aborted(partial_epoch):
                 state.drain_stale_wire = True
                 return None, "preempted"
             token.steer_wakeup.clear()
             if token.is_cancelled():
                 return None, "cancelled"
-            if token.has_final_interrupt():
+            if token.is_partial_aborted(partial_epoch):
                 state.drain_stale_wire = True
                 return None, "preempted"
             remaining = deadline - asyncio.get_running_loop().time()
@@ -2468,14 +2550,14 @@ class MySkyController:
             )
             if kind == "cancelled" or token.is_cancelled():
                 return None, "cancelled"
-            if token.has_final_interrupt():
+            if token.is_partial_aborted(partial_epoch):
                 state.drain_stale_wire = True
                 return None, "preempted"
             if kind == "timeout":
                 state.drain_stale_wire = True
                 return None, "timeout"
             if kind == "steer":
-                # Newer partial arrived while this ~200ms turn is finishing; let it complete.
+                # Newer partial arrived within the same valid epoch; let this ~200ms turn finish.
                 continue
             assert raw_msg is not None
             try:
@@ -2545,10 +2627,25 @@ class MySkyController:
         item = state.token.pop_pending_partial()
         if item is None:
             return None
-        p_seq, uid, p_text = item
+        p_seq, expected_epoch, uid, p_text = item
+        sent_partial_to_gw = False
+
+        async def _abort_in_flight_partial() -> None:
+            state.drain_stale_wire = True
+            if (
+                sent_partial_to_gw
+                and state.supports_live_steering
+                and not state.token.is_cancelled()
+                and state.token.is_barge_in_active()
+            ):
+                with contextlib.suppress(Exception):
+                    await self._ws_send_json(
+                        ws, state, {"type": "goal.barge_in", "revision": state.revision}
+                    )
+
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if state.token.has_final_interrupt():
+        if state.token.is_partial_aborted(expected_epoch):
             return None
         if state.steps_done >= self.settings.safety.max_steps:
             return None
@@ -2560,7 +2657,7 @@ class MySkyController:
             return None
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if state.token.has_final_interrupt():
+        if state.token.is_partial_aborted(expected_epoch):
             return None
         if not frame.window_stable or self._frame_window_violation(state.guard, frame) is not None:
             self._emit_trace(
@@ -2571,7 +2668,7 @@ class MySkyController:
                 }
             )
             return None
-        if frame.digest and state.speculative_acted_digests.get(uid) == frame.digest:
+        if frame.digest and frame.digest in state.speculative_acted_digests.get(uid, ()):
             self._emit_trace(
                 {
                     "kind": "step.partial_hold",
@@ -2584,23 +2681,27 @@ class MySkyController:
             ax_tree = await asyncio.to_thread(self._capture_ax_tree_safe, state.guard, frame)
             if state.token.is_cancelled():
                 return await self._cancel_run(ws, state, state.steps_done)
-            if state.token.has_final_interrupt():
+            if state.token.is_partial_aborted(expected_epoch):
                 return None
             frame.ax_tree = ax_tree if self.ax_tree_enabled else ""
 
+        if state.token.is_partial_aborted(expected_epoch):
+            return None
         state.last_pushed_digest = frame.digest
         await self._ws_send_json(ws, state, self._build_frame_push_payload(frame, trigger="active"))
         _fack, ack_status = await self._recv_partial_wire_msg(
             state,
             expected_types=frozenset({"frame.ack"}),
             frame_seq=frame.frame_seq,
+            partial_epoch=expected_epoch,
             ws=ws,
         )
         if ack_status == "cancelled":
             return await self._cancel_run(ws, state, state.steps_done)
-        if ack_status != "ok":
+        if ack_status != "ok" or state.token.is_partial_aborted(expected_epoch):
             return None
 
+        sent_partial_to_gw = True
         await self._ws_send_json(
             ws,
             state,
@@ -2618,12 +2719,14 @@ class MySkyController:
             state,
             expected_types=frozenset({"partial.hold", "partial.ignored", "action.proposal"}),
             frame_seq=frame.frame_seq,
+            partial_epoch=expected_epoch,
             partial_seq=p_seq,
             ws=ws,
         )
         if reply_status == "cancelled":
             return await self._cancel_run(ws, state, state.steps_done)
-        if reply_status != "ok" or reply is None:
+        if reply_status != "ok" or reply is None or state.token.is_partial_aborted(expected_epoch):
+            await _abort_in_flight_partial()
             return None
 
         mtype = str(reply.get("type") or "")
@@ -2647,7 +2750,8 @@ class MySkyController:
 
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if state.token.has_final_interrupt():
+        if state.token.is_partial_aborted(expected_epoch):
+            await _abort_in_flight_partial()
             return None
 
         spec_step = state.steps_done + 1
@@ -2674,7 +2778,8 @@ class MySkyController:
         live_fg = await asyncio.to_thread(self.runtime.foreground_window)
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if state.token.has_final_interrupt():
+        if state.token.is_partial_aborted(expected_epoch):
+            await _abort_in_flight_partial()
             return None
         require_wid = self.runtime.requires_stable_window_id()
         live_err = self._validate_live_window(state.guard, live_fg, require_window_id=require_wid)
@@ -2708,8 +2813,9 @@ class MySkyController:
         )
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if state.token.has_final_interrupt():
+        if state.token.is_partial_aborted(expected_epoch):
             state.guard.restore_loop_state(loop_snapshot)
+            await _abort_in_flight_partial()
             return None
         if not verdict.allowed or verdict.requires_confirmation:
             state.guard.restore_loop_state(loop_snapshot)
@@ -2740,7 +2846,7 @@ class MySkyController:
                 live_title,
                 state.token,
                 expected_window=live_fg,
-                allow_during_barge_in=True,
+                partial_epoch=expected_epoch,
             )
         )
         try:
@@ -2800,9 +2906,13 @@ class MySkyController:
             state.guard.rollback_failed_dispatch(action, loop_snapshot)
         state.steps_done = spec_step
         if frame.digest:
-            state.speculative_acted_digests.pop(uid, None)
-            state.speculative_acted_digests[uid] = frame.digest
-            while len(state.speculative_acted_digests) > 64:
+            seen_digests = state.speculative_acted_digests.pop(uid, None)
+            if seen_digests is None:
+                seen_digests = set()
+            if len(seen_digests) < self._MAX_SPECULATIVE_DIGESTS_PER_UTT:
+                seen_digests.add(frame.digest)
+            state.speculative_acted_digests[uid] = seen_digests
+            while len(state.speculative_acted_digests) > self._MAX_SPECULATIVE_UTTERANCES:
                 state.speculative_acted_digests.pop(next(iter(state.speculative_acted_digests)))
         await self._record_step_receipt(
             ws,
@@ -2883,9 +2993,12 @@ class MySkyController:
                 await self._push_initial_context_frame_if_safe(ws, state, None)
 
             while True:
-                outcome, err_detail = await self._wait_during_barge_in(
-                    state, self._BARGE_IN_AUTO_RESUME_S, ws=ws
+                wait_s = (
+                    self._STREAMING_INIT_IDLE_TIMEOUT_S
+                    if (state.streaming_init and not state.goal.strip())
+                    else self._BARGE_IN_AUTO_RESUME_S
                 )
+                outcome, err_detail = await self._wait_during_barge_in(state, wait_s, ws=ws)
                 if outcome == "partial_steer":
                     partial_summary = await self._handle_partial_steer_once(ws, state)
                     if partial_summary is not None:
@@ -3027,7 +3140,7 @@ class MySkyController:
                     return err_summary
                 continue
             return None
-        return await self._cancel_run(ws, state, steps_done)
+        return await self._cancel_run(ws, state, max(steps_done, state.steps_done))
 
     async def _handshake_gateway(
         self, ws: Any, state: _GoalLoopState
@@ -4000,7 +4113,6 @@ class MySkyController:
             self._prestart_resume = False
         if start_in_barge_in:
             token.request_barge_in()
-            token.hold_barge_in()
         if prestart_steers:
             for steer in prestart_steers:
                 token.enqueue_steer(steer)

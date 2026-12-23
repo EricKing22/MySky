@@ -48,6 +48,7 @@ import {
   HUD_MOTION_TIMINGS,
   isConflictingStopPreviewFinal,
   isPointInHudRegions,
+  isUnpromotedStreamingInitStatus,
   joinUtteranceParts,
   mergeUtteranceChunk,
   MIN_PARTIAL_STEER_CHARS,
@@ -5588,6 +5589,67 @@ test("shouldDispatchPartialSteer enforces pure length/delta and safety guards wi
     shouldDispatchPartialSteer({ ...base, text: "打开网络页面", prevDispatchedText: "打开设置页面" }),
     true,
   );
+
+  // P1-A: mismatched stop_epoch suppresses stale partial; matching epoch passes.
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, utteranceStopEpoch: 0, currentStopEpoch: 1 }),
+    false,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, utteranceStopEpoch: 1, currentStopEpoch: 1 }),
+    true,
+  );
+
+  // P1-D: active non-barge-in task rejects partial steer; barge-in or idle-streaming allows.
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, statusActive: true, bargeInActive: false }),
+    false,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({ ...base, statusActive: true, bargeInActive: true }),
+    true,
+  );
+  assert.equal(
+    shouldDispatchPartialSteer({
+      ...base,
+      statusActive: true,
+      bargeInActive: false,
+      isIdleStreamingRun: true,
+    }),
+    true,
+  );
+});
+
+test("isUnpromotedStreamingInitStatus distinguishes empty speculative runs from real tasks", () => {
+  assert.equal(
+    isUnpromotedStreamingInitStatus({
+      active: true,
+      barge_in: true,
+      goal: "",
+      streaming_init: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isUnpromotedStreamingInitStatus({ active: true, barge_in: true, goal: "" }),
+    true,
+  );
+  assert.equal(
+    isUnpromotedStreamingInitStatus({ active: false, barge_in: false, goal: "" }, true),
+    true,
+  );
+  assert.equal(
+    isUnpromotedStreamingInitStatus(
+      { active: true, barge_in: true, goal: "打开设置", streaming_init: false },
+      true,
+    ),
+    false,
+  );
+  assert.equal(
+    isUnpromotedStreamingInitStatus({ active: true, barge_in: true, goal: "原任务" }),
+    false,
+  );
+  assert.equal(isUnpromotedStreamingInitStatus(null, false), false);
 });
 
 test("MySkyHudClient.partialSteer sends exact task.partial_steer wire payload", () => {
@@ -5639,9 +5701,13 @@ test("MySkyHudClient.partialSteer sends exact task.partial_steer wire payload", 
     assert.equal(client.partialSteer("   ", "utt-1"), false);
     assert.equal(client.partialSteer("  点击搜索框  ", "utt-1"), true);
     assert.equal(client.partialSteer("点击确认"), true);
+    assert.equal(client.partialSteer("带代次点击", "utt-2", 3), true);
+    assert.equal(client.partialSteer("非法代次忽略", "utt-3", -1), true);
     assert.deepEqual(sent, [
       { type: "task.partial_steer", text: "点击搜索框", utterance_id: "utt-1" },
       { type: "task.partial_steer", text: "点击确认" },
+      { type: "task.partial_steer", text: "带代次点击", utterance_id: "utt-2", stop_epoch: 3 },
+      { type: "task.partial_steer", text: "非法代次忽略", utterance_id: "utt-3" },
     ]);
     client.disconnect();
   } finally {
@@ -5726,7 +5792,7 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
     "边说边动 · 点击「CONFIRM」(500, 500)",
   );
 
-  // Source wiring checks for useHudVoice and SettingsApp.
+  // Source wiring checks for useHudVoice, HudApp, SettingsApp, and TraceApp.
   const hookSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
     "utf8",
@@ -5734,6 +5800,17 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   assert.match(hookSrc, /shouldDispatchPartialSteer\(/);
   assert.match(hookSrc, /clientRef\.current\?\.partialSteer\(/);
   assert.match(hookSrc, /partialSteerStartedIdleRunRef/);
+  assert.match(hookSrc, /utteranceStopEpochRef/);
+  assert.match(hookSrc, /isUnpromotedStreamingInit\(/);
+  assert.match(hookSrc, /discardUnpromotedStreamingInit\(/);
+  assert.match(hookSrc, /activeAnonPartialUidRef/);
+  assert.match(hookSrc, /stopEpochIncreased/);
+
+  const hudAppSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.match(hudAppSrc, /statusStopEpoch/);
 
   const settingsSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
@@ -5741,4 +5818,12 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   );
   assert.match(settingsSrc, /边说边动（实验）/);
   assert.match(settingsSrc, /act_while_speaking/);
+
+  const traceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/trace/TraceApp.tsx"),
+    "utf8",
+  );
+  assert.match(traceSrc, /ev\.kind === "run\.goal"/);
+  assert.match(traceSrc, /ev\.reason === "discarded"/);
+  assert.match(traceSrc, /ev\.reason === "streaming_utterance_discarded"/);
 });

@@ -705,12 +705,15 @@ export class MySkyHudClient {
     return this.sendJson({ type: "task.steer", text: clean });
   }
 
-  partialSteer(text: string, utteranceId?: string): boolean {
+  partialSteer(text: string, utteranceId?: string, stopEpoch?: number): boolean {
     const clean = text.trim();
     if (!clean) return false;
     const uid = (utteranceId || "").trim();
     const payload: Record<string, unknown> = { type: "task.partial_steer", text: clean };
     if (uid) payload.utterance_id = uid;
+    if (typeof stopEpoch === "number" && Number.isInteger(stopEpoch) && stopEpoch >= 0) {
+      payload.stop_epoch = stopEpoch;
+    }
     return this.sendJson(payload);
   }
 

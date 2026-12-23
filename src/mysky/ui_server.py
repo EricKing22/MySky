@@ -992,9 +992,12 @@ class UiControlHub:
         self._goal: str = ""
         self._step: int = 0
         self._run_id: int = 0
+        self._stop_epoch: int = 0
         self._status_seq: int = 0
         self._active_client_req_id: str | None = None
         self._cancelled_req_ids: collections.deque[str] = collections.deque(maxlen=64)
+        self._invalidated_utterance_ids: collections.deque[str] = collections.deque(maxlen=128)
+        self._active_partial_utterance_ids: set[str] = set()
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
         self._audio_clients: dict[Any, _AudioClientState] = {}
@@ -1027,6 +1030,15 @@ class UiControlHub:
     @property
     def latest_trace_path(self) -> pathlib.Path:
         return self._latest_trace_path
+
+    @property
+    def stop_epoch(self) -> int:
+        return self._stop_epoch
+
+    def _invalidate_utterance_id(self, uid: str) -> None:
+        clean = (uid or "").strip()[:64]
+        if clean and clean not in self._invalidated_utterance_ids:
+            self._invalidated_utterance_ids.append(clean)
 
     @contextlib.contextmanager
     def _trace_file_lock(self) -> Iterator[int | None]:
@@ -1443,6 +1455,8 @@ class UiControlHub:
             "state": self._state,
             "active": self._state in {"running", "waiting_user"},
             "barge_in": self._barge_in,
+            "streaming_init": bool(self._state != "idle" and self._barge_in and not self._goal),
+            "stop_epoch": self._stop_epoch,
             "goal": self._goal,
             "step": self._step,
             "runtime": "virtual" if self._virtual_runtime else "desktop",
@@ -1532,11 +1546,21 @@ class UiControlHub:
         for ws in dead:
             self.unregister(ws)
 
+    def sync_act_while_speaking_policy(self, settings: UiSettings | None = None) -> None:
+        """Synchronize live partial-execution authorization onto any active controller."""
+        cfg = settings if settings is not None else self._store.get()
+        ctrl = self._controller
+        if ctrl is not None and hasattr(ctrl, "set_act_while_speaking_enabled"):
+            ctrl.set_act_while_speaking_enabled(
+                bool(cfg.act_while_speaking and cfg.voice_auto_send)
+            )
+
     def apply_live_settings(self, settings: UiSettings) -> None:
         """Apply hot-switchable settings immediately to any active controller."""
         ctrl = self._controller
         if ctrl is not None:
             ctrl.set_ax_tree_enabled(settings.use_ax_tree)
+        self.sync_act_while_speaking_policy(settings)
 
     async def broadcast_settings(self) -> None:
         await self.broadcast(
@@ -1577,6 +1601,7 @@ class UiControlHub:
         self._goal = ""
         self._step = 0
         self._active_client_req_id = None
+        self._active_partial_utterance_ids.clear()
         self._bump_status_seq()
         if active_rec is not None and (task is None or task.done()):
             rec_run_id, rec = active_rec
@@ -1911,6 +1936,10 @@ class UiControlHub:
             on_capabilities_change=_on_capabilities_change,
             on_trace=_on_trace,
         )
+        if hasattr(controller, "set_act_while_speaking_enabled"):
+            controller.set_act_while_speaking_enabled(
+                bool(ui_cfg.act_while_speaking and ui_cfg.voice_auto_send)
+            )
         if start_in_barge_in:
             controller.arm_streaming_start()
         ready_event = asyncio.Event()
@@ -1990,6 +2019,16 @@ class UiControlHub:
                 self._cancelled_req_ids.append(clean_cancel_id)
             if self._active_client_req_id != clean_cancel_id:
                 return False
+        self._stop_epoch += 1
+        active_uids = set(self._active_partial_utterance_ids)
+        self._active_partial_utterance_ids.clear()
+        ctrl = self._controller
+        if ctrl is not None and hasattr(ctrl, "active_partial_utterance_id"):
+            ctrl_uid = ctrl.active_partial_utterance_id()
+            if ctrl_uid:
+                active_uids.add(ctrl_uid)
+        for uid in active_uids:
+            self._invalidate_utterance_id(uid)
         task, had_active, denied_req = self._invalidate_active_sync()
         if task is not None:
             with contextlib.suppress(BaseException):
@@ -2041,6 +2080,10 @@ class UiControlHub:
             return False
         if run_id is not None and run_id != self._run_id:
             return False
+        if not self._goal:
+            # Never wedge an unpromoted empty `streaming_init` run in held barge-in.
+            await self.resume_after_barge_in()
+            return False
         return bool(ctrl.hold_barge_in())
 
     async def resume_after_barge_in(self) -> bool:
@@ -2054,22 +2097,50 @@ class UiControlHub:
         await self._broadcast_status()
         return resumed
 
-    async def partial_steer(self, text: str, *, utterance_id: str) -> bool:
+    async def partial_steer(
+        self,
+        text: str,
+        *,
+        utterance_id: str,
+        stop_epoch: int | None = None,
+    ) -> bool:
         """Forward a live streaming partial utterance for speculative execution (active or idle)."""
         clean = (text or "").strip()
         uid = (utterance_id or "").strip()[:64]
         if not clean or not uid:
+            return False
+        if uid in self._invalidated_utterance_ids:
+            return False
+        if stop_epoch is not None and stop_epoch != self._stop_epoch:
             return False
         ui_cfg = self._store.get()
         if not ui_cfg.act_while_speaking or not ui_cfg.voice_auto_send:
             return False
         ctrl = self._controller
         if ctrl is not None and self._state != "idle":
-            return ctrl.partial_steer(clean, utterance_id=uid)
+            if not self._barge_in:
+                return False
+            accepted = ctrl.partial_steer(clean, utterance_id=uid)
+            if accepted:
+                self._active_partial_utterance_ids.add(uid)
+            return accepted
+        epoch_before = self._stop_epoch
         started = await self.start_goal("", start_in_barge_in=True)
-        if not started or self._controller is None:
+        if (
+            not started
+            or self._controller is None
+            or self._stop_epoch != epoch_before
+            or uid in self._invalidated_utterance_ids
+        ):
             return False
-        return self._controller.partial_steer(clean, utterance_id=uid)
+        live_cfg = self._store.get()
+        if not live_cfg.act_while_speaking or not live_cfg.voice_auto_send:
+            await self.resume_after_barge_in()
+            return False
+        accepted = self._controller.partial_steer(clean, utterance_id=uid)
+        if accepted:
+            self._active_partial_utterance_ids.add(uid)
+        return accepted
 
     async def steer_goal(self, text: str) -> bool:
         """Live-steer the active task in-place, seamlessly falling back to `start_goal()` if idle."""
@@ -2085,6 +2156,11 @@ class UiControlHub:
         if self._state == "waiting_user":
             self._state = "running"
         self._goal = clean
+        if was_streaming_init and self._trace_verbose:
+            self.record_trace_sync(
+                {"kind": "run.goal", "run_id": self._run_id, "goal": clean},
+                loop=asyncio.get_running_loop(),
+            )
         if self._active_recorder is not None:
             rec_run_id, rec = self._active_recorder
             if rec_run_id == self._run_id:
@@ -2139,6 +2215,7 @@ class UiControlHub:
         self._state = "idle"
         self._barge_in = False
         self._active_client_req_id = None
+        self._active_partial_utterance_ids.clear()
         self._controller = None
         self._task = None
         self._ready_event = None
@@ -2195,6 +2272,11 @@ class UiControlHub:
             await ready_event.wait()
             if run_id != self._run_id or self._controller is not controller:
                 return
+            live_cfg = self._store.get()
+            if hasattr(controller, "set_act_while_speaking_enabled"):
+                controller.set_act_while_speaking_enabled(
+                    bool(live_cfg.act_while_speaking and live_cfg.voice_auto_send)
+                )
             if start_in_barge_in:
                 summary = await controller.run_goal(
                     goal,
@@ -2605,8 +2687,14 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
             if isinstance(raw_uid, str | int) and not isinstance(raw_uid, bool)
             else ""
         )
+        raw_stop_epoch = msg.get("stop_epoch")
+        stop_epoch = (
+            raw_stop_epoch
+            if isinstance(raw_stop_epoch, int) and not isinstance(raw_stop_epoch, bool)
+            else None
+        )
         if text and uid:
-            await ctx.hub.partial_steer(text, utterance_id=uid)
+            await ctx.hub.partial_steer(text, utterance_id=uid, stop_epoch=stop_epoch)
     elif mtype == "confirm.reply":
         ctx.hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
     elif mtype == "recording.set":
@@ -2725,25 +2813,69 @@ def _remember_utt_origin_run(
         origins.pop(next(iter(origins)))
 
 
+def _remember_utt_stop_epoch(epochs: dict[str, int], utt_id: Any, stop_epoch: int) -> None:
+    if utt_id is None:
+        return
+    key = str(utt_id).strip()
+    if not key or key in epochs:
+        return
+    epochs[key] = stop_epoch
+    while len(epochs) > _MAX_AUDIO_ORIGIN_TRACKED:
+        epochs.pop(next(iter(epochs)))
+
+
+def _is_utt_stale(
+    utt_id: Any,
+    origins: dict[str, int | None],
+    current_active_run_id: int | None,
+    *,
+    stop_epochs: dict[str, int] | None = None,
+    current_stop_epoch: int | None = None,
+) -> bool:
+    key = str(utt_id).strip() if utt_id is not None else ""
+    if not key:
+        return False
+    origin_run = origins.get(key)
+    if origin_run is not None and current_active_run_id != origin_run:
+        return True
+    if stop_epochs is not None and current_stop_epoch is not None:
+        utt_epoch = stop_epochs.get(key)
+        if utt_epoch is not None and utt_epoch != current_stop_epoch:
+            return True
+    return False
+
+
 def _apply_stale_run_guard(
     payload: dict[str, Any],
     origins: dict[str, int | None],
     current_active_run_id: int | None,
+    *,
+    stop_epochs: dict[str, int] | None = None,
+    current_stop_epoch: int | None = None,
 ) -> None:
-    """Attach `origin_run_id` and suppress stale mid-task finals after the origin run ends."""
+    """Attach `origin_run_id` and suppress stale finals after origin run ends or stop bumps."""
     raw_uid = payload.get("utterance_id")
     key = str(raw_uid).strip() if raw_uid is not None else ""
     if not key:
         return
     chunk_truncated = bool(payload.get("chunk_truncated"))
     origin_run = origins.get(key) if chunk_truncated else origins.pop(key, None)
-    if origin_run is None:
-        return
-    payload["origin_run_id"] = origin_run
-    if not payload.get("is_stop") and current_active_run_id != origin_run:
+    utt_epoch = (
+        (stop_epochs.get(key) if chunk_truncated else stop_epochs.pop(key, None))
+        if stop_epochs is not None
+        else None
+    )
+    if origin_run is not None:
+        payload["origin_run_id"] = origin_run
+    stale_run = origin_run is not None and current_active_run_id != origin_run
+    stale_stop = (
+        utt_epoch is not None and current_stop_epoch is not None and utt_epoch != current_stop_epoch
+    )
+    if not payload.get("is_stop") and (stale_run or stale_stop):
         payload["text"] = ""
         payload["suppressed"] = True
         payload["stale_after_stop"] = True
+        payload["stale_from_ended_run"] = True
 
 
 async def _emit_audio_handover(
@@ -3119,10 +3251,12 @@ async def _relay_audio_streams(
     )
     upstream_open_uids: set[str] = set()
     utt_origin_run: dict[str, int | None] = {}
+    utt_stop_epoch: dict[str, int] = {}
     upstream_gate_speech_run: int | None = None
+    upstream_gate_stop_epoch: int | None = None
 
     def _feed_upstream_gate_pcm(pcm: bytes) -> None:
-        nonlocal upstream_gate, upstream_gate_speech_run
+        nonlocal upstream_gate, upstream_gate_speech_run, upstream_gate_stop_epoch
         if upstream_gate is None:
             upstream_gate = AudioGatePipeline(settings=audio_cfg)
             if last_state_ctrl is not None:
@@ -3130,12 +3264,15 @@ async def _relay_audio_streams(
         for ev in upstream_gate.push_pcm16(pcm):
             if ev.kind in {"speech_start", "barge_in"}:
                 upstream_gate_speech_run = ctx.hub.active_run_id()
+                upstream_gate_stop_epoch = ctx.hub.stop_epoch
 
     def _feed_upstream_gate_ctrl(ctrl: dict[str, Any]) -> None:
-        nonlocal upstream_gate_speech_run
+        nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
         if ctrl.get("type") == "reset":
             upstream_open_uids.clear()
+            utt_stop_epoch.clear()
             upstream_gate_speech_run = None
+            upstream_gate_stop_epoch = None
         if upstream_gate is not None:
             _apply_local_audio_control(upstream_gate, ctrl)
 
@@ -3332,7 +3469,7 @@ async def _relay_audio_streams(
                     upstream_state_synced = True
 
     async def _upstream_to_client() -> None:
-        nonlocal upstream_gate_speech_run
+        nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
         async for raw_msg in upstream:
             if isinstance(raw_msg, bytes):
                 continue
@@ -3351,9 +3488,24 @@ async def _relay_audio_streams(
                 cur_run = ctx.hub.active_run_id()
                 origin = cur_run if cur_run is not None else upstream_gate_speech_run
                 _remember_utt_origin_run(utt_origin_run, raw_uid, origin)
-                if mtype == "transcript.partial" and is_asr_hallucination(
-                    str(parsed.get("text") or ""),
-                    prompt_hints=audio_cfg.asr_suppress_prompts,
+                epoch_val = (
+                    upstream_gate_stop_epoch
+                    if upstream_gate_stop_epoch is not None
+                    else ctx.hub.stop_epoch
+                )
+                _remember_utt_stop_epoch(utt_stop_epoch, raw_uid, epoch_val)
+                if mtype == "transcript.partial" and (
+                    is_asr_hallucination(
+                        str(parsed.get("text") or ""),
+                        prompt_hints=audio_cfg.asr_suppress_prompts,
+                    )
+                    or _is_utt_stale(
+                        raw_uid,
+                        utt_origin_run,
+                        cur_run,
+                        stop_epochs=utt_stop_epoch,
+                        current_stop_epoch=ctx.hub.stop_epoch,
+                    )
                 ):
                     continue
             elif mtype == "transcript.final":
@@ -3363,6 +3515,7 @@ async def _relay_audio_streams(
                         upstream_gate is None or not upstream_gate.has_active_speech
                     ):
                         upstream_gate_speech_run = None
+                        upstream_gate_stop_epoch = None
                 if not parsed.get("suppressed") and is_asr_hallucination(
                     str(parsed.get("text") or ""),
                     prompt_hints=audio_cfg.asr_suppress_prompts,
@@ -3370,16 +3523,25 @@ async def _relay_audio_streams(
                     parsed["text"] = ""
                     parsed["suppressed"] = True
                     parsed["is_stop"] = False
-                _apply_stale_run_guard(parsed, utt_origin_run, ctx.hub.active_run_id())
+                _apply_stale_run_guard(
+                    parsed,
+                    utt_origin_run,
+                    ctx.hub.active_run_id(),
+                    stop_epochs=utt_stop_epoch,
+                    current_stop_epoch=ctx.hub.stop_epoch,
+                )
             elif mtype == "transcript.error":
                 if uid_key:
                     upstream_open_uids.discard(uid_key)
                     utt_origin_run.pop(uid_key, None)
+                    utt_stop_epoch.pop(uid_key, None)
                 if not upstream_open_uids:
                     upstream_gate_speech_run = None
+                    upstream_gate_stop_epoch = None
             elif mtype == "audio.flushed":
                 upstream_open_uids.clear()
                 upstream_gate_speech_run = None
+                upstream_gate_stop_epoch = None
             await _send_audio_json(ws, send_lock, parsed)
 
     t_up = asyncio.create_task(_client_to_upstream())
@@ -3410,16 +3572,42 @@ async def _run_local_asr_loop(
 
     gate = AudioGatePipeline(settings=audio_cfg)
     utt_origin_run: dict[str, int | None] = {}
+    utt_stop_epoch: dict[str, int] = {}
 
     async def _send_locked(payload: dict[str, Any]) -> None:
         mtype = payload.get("type")
         if mtype == "transcript.error":
             raw_uid = payload.get("utterance_id")
+            stale_err = _is_utt_stale(
+                raw_uid,
+                utt_origin_run,
+                ctx.hub.active_run_id(),
+                stop_epochs=utt_stop_epoch,
+                current_stop_epoch=ctx.hub.stop_epoch,
+            )
             if raw_uid is not None:
-                utt_origin_run.pop(str(raw_uid).strip(), None)
-            await ctx.hub.hold_barge_in(reason="error")
+                uid_clean = str(raw_uid).strip()
+                utt_origin_run.pop(uid_clean, None)
+                utt_stop_epoch.pop(uid_clean, None)
+            if not stale_err:
+                await ctx.hub.hold_barge_in(reason="error")
+        elif mtype == "transcript.partial":
+            if _is_utt_stale(
+                payload.get("utterance_id"),
+                utt_origin_run,
+                ctx.hub.active_run_id(),
+                stop_epochs=utt_stop_epoch,
+                current_stop_epoch=ctx.hub.stop_epoch,
+            ):
+                return
         elif mtype == "transcript.final":
-            _apply_stale_run_guard(payload, utt_origin_run, ctx.hub.active_run_id())
+            _apply_stale_run_guard(
+                payload,
+                utt_origin_run,
+                ctx.hub.active_run_id(),
+                stop_epochs=utt_stop_epoch,
+                current_stop_epoch=ctx.hub.stop_epoch,
+            )
         await _send_audio_json(ws, send_lock, payload)
 
     runner = AudioStreamSession(
@@ -3455,6 +3643,7 @@ async def _run_local_asr_loop(
                     if ctrl.get("type") == "reset":
                         runner.on_reset()
                         utt_origin_run.clear()
+                        utt_stop_epoch.clear()
                     flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
                     events = _apply_local_audio_control(gate, ctrl)
             elif pkt.get("bytes") is not None:
@@ -3464,6 +3653,7 @@ async def _run_local_asr_loop(
                     _remember_utt_origin_run(
                         utt_origin_run, ev.utterance_id, ctx.hub.active_run_id()
                     )
+                    _remember_utt_stop_epoch(utt_stop_epoch, ev.utterance_id, ctx.hub.stop_epoch)
                 await runner.emit(ev, active=gate.active)
             if flush_ack:
                 await runner.emit_flushed()

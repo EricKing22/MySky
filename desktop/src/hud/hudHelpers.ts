@@ -123,9 +123,25 @@ function normalizePartialSteerText(raw: string): string {
 }
 
 /**
+ * Detect whether the current run is an unpromoted empty-goal `streaming_init` session
+ * created solely by idle `act_while_speaking` partials (and therefore must be silently
+ * discarded on error/conflict/draft rather than held in barge-in like a real task).
+ */
+export function isUnpromotedStreamingInitStatus(
+  status: Pick<HudStatus, "active" | "barge_in" | "goal" | "streaming_init"> | null | undefined,
+  startedIdleStreamingRun = false,
+): boolean {
+  if (status?.streaming_init === true) return true;
+  const hasGoal = Boolean((status?.goal || "").trim());
+  if (status?.active && status?.barge_in && !hasGoal) return true;
+  if (startedIdleStreamingRun && !hasGoal) return true;
+  return false;
+}
+
+/**
  * Pure throttling gate for streaming partial-speech speculative dispatch.
- * Enforces ONLY deterministic configuration, stop-preview/noise/audio guards, and
- * normalized character length/delta thresholds — zero intent keyword lists.
+ * Enforces ONLY deterministic configuration, stop-epoch/barge-in/stop-preview/noise/audio
+ * guards, and normalized character length/delta thresholds — zero intent keyword lists.
  */
 export function shouldDispatchPartialSteer(params: {
   text: string;
@@ -135,6 +151,11 @@ export function shouldDispatchPartialSteer(params: {
   isStopPreview: boolean;
   isNoise: boolean;
   audioIncomplete?: boolean;
+  statusActive?: boolean;
+  bargeInActive?: boolean;
+  isIdleStreamingRun?: boolean;
+  utteranceStopEpoch?: number;
+  currentStopEpoch?: number;
 }): boolean {
   if (
     !params.actWhileSpeaking ||
@@ -143,6 +164,16 @@ export function shouldDispatchPartialSteer(params: {
     params.isNoise ||
     params.audioIncomplete
   ) {
+    return false;
+  }
+  if (
+    typeof params.utteranceStopEpoch === "number" &&
+    typeof params.currentStopEpoch === "number" &&
+    params.utteranceStopEpoch !== params.currentStopEpoch
+  ) {
+    return false;
+  }
+  if (params.statusActive && !params.bargeInActive && !params.isIdleStreamingRun) {
     return false;
   }
   const norm = normalizePartialSteerText(params.text);

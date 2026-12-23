@@ -19,6 +19,8 @@ export interface HudStatus {
   gateway_url: string;
   work_mode: WorkMode;
   barge_in?: boolean;
+  streaming_init?: boolean;
+  stop_epoch?: number;
   confirmation: ConfirmRequest | null;
   run_id?: number;
   status_seq?: number;
@@ -117,6 +119,7 @@ export interface TraceEvent {
   ts_ms: number;
   kind:
     | "run.start"
+    | "run.goal"
     | "step.proposal"
     | "step.result"
     | "step.error"
