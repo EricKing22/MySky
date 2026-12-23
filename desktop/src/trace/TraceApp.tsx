@@ -171,7 +171,17 @@ function buildRunViews(events: TraceEvent[]): RunView[] {
     }
   }
 
-  return order.map((rid) => byRun.get(rid)!).filter(Boolean);
+  return order
+    .map((rid) => byRun.get(rid)!)
+    .filter(
+      (run) =>
+        Boolean(run) &&
+        !(
+          run.state === "cancelled" &&
+          run.endReason === "streaming_utterance_discarded" &&
+          run.steps.length === 0
+        ),
+    );
 }
 
 function actionKindClass(kind: string): string {

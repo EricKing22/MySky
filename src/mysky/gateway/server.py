@@ -1119,8 +1119,8 @@ async def _handle_goal_partial_steer(
     if not isinstance(raw_uid, str) or not raw_uid.strip():
         raise ProtocolError("Wire field 'utterance_id' must be a non-empty string")
     utterance_id = raw_uid.strip()
-    if len(utterance_id) > 64:
-        raise ProtocolError("Wire field 'utterance_id' exceeds maximum length (64)")
+    if len(utterance_id) > 130:
+        raise ProtocolError("Wire field 'utterance_id' exceeds maximum length (130)")
     raw_text = msg.get("text")
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise ProtocolError("Wire field 'text' must be a non-empty string")

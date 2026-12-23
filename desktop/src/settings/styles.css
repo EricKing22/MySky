@@ -294,6 +294,13 @@ label.pref-row:hover {
   gap: 2px;
 }
 
+.pref-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 .pref-title {
   font-size: 13px;
   font-weight: 500;
@@ -313,6 +320,14 @@ label.pref-row:hover {
   border: 1px solid rgba(52, 211, 153, 0.28);
   color: #a7f3d0;
   flex-shrink: 0;
+}
+
+.pref-badge-rec {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
 }
 
 .pref-select {

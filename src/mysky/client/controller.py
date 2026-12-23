@@ -242,7 +242,7 @@ class _RunToken:
 
     def enqueue_partial_steer(self, text: str, utterance_id: str) -> int:
         clean = (text or "").strip()
-        uid = (utterance_id or "").strip()[:64]
+        uid = (utterance_id or "").strip()[:130]
         if not clean or not uid:
             return 0
         with self._state_lock:
@@ -797,7 +797,7 @@ class MySkyController:
     def partial_steer(self, text: str, *, utterance_id: str) -> bool:
         """Queue a latest-only streaming partial utterance for speculative execution."""
         clean = (text or "").strip()
-        uid = (utterance_id or "").strip()[:64]
+        uid = (utterance_id or "").strip()[:130]
         if not clean or not uid:
             return False
         with self._lock:

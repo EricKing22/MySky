@@ -1076,7 +1076,10 @@ class UiControlHub:
         if ctrl is not None and hasattr(ctrl, "active_partial_utterance_id"):
             ctrl_uid = ctrl.active_partial_utterance_id()
             if ctrl_uid:
-                already_scoped = any(raw_uid == ctrl_uid for _, _, raw_uid in active_keys)
+                already_scoped = any(
+                    existing_skey == ctrl_uid or raw_uid == ctrl_uid
+                    for _, existing_skey, raw_uid in active_keys
+                )
                 if include_legacy_uid or not already_scoped:
                     self._invalidate_partial_key(epoch, ctrl_uid, legacy_uid=ctrl_uid)
         clean_uid = (utterance_id or "").strip()[:64]
@@ -2199,7 +2202,7 @@ class UiControlHub:
         if ctrl is not None and self._state != "idle":
             if not self._barge_in:
                 return False
-            accepted = ctrl.partial_steer(clean, utterance_id=uid)
+            accepted = ctrl.partial_steer(clean, utterance_id=skey)
             if accepted:
                 self._active_partial_keys.add((self._stop_epoch, skey, uid))
             return accepted
@@ -2216,7 +2219,7 @@ class UiControlHub:
         if not live_cfg.act_while_speaking or not live_cfg.voice_auto_send:
             await self.resume_after_barge_in()
             return False
-        accepted = self._controller.partial_steer(clean, utterance_id=uid)
+        accepted = self._controller.partial_steer(clean, utterance_id=skey)
         if accepted:
             self._active_partial_keys.add((self._stop_epoch, skey, uid))
         return accepted

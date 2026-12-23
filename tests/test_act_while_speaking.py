@@ -2098,3 +2098,92 @@ async def test_rev3_p2_mic_reopen_after_stop_accepts_reused_utterance_id_1(
     finally:
         await _stop_uvicorn(ui_srv, ui_task)
         await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_scoped_utterance_id_avoids_same_run_digest_collision_after_mic_reopen(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Reopening /ws/hud-audio mid-run with reused utterance_id='1' is scoped per audio_session_id."""
+    seen_uids: list[str] = []
+    block_main = asyncio.Event()
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            seen_uids.append(ctx.utterance_id)
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        await block_main.wait()
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    rt = _StaticScreenRuntime()
+    gw_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+    ui_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+        gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+    )
+    ui_app = create_ui_app(
+        ui_cfg,
+        virtual_runtime=True,
+        runtime_factory=lambda: rt,
+        state_dir=tmp_path / "scoped_uid",
+        local_asr=MockASRBackend(["第一句", "第二句"]),
+    )
+    ui_srv, ui_task, _ui_port = await _start_uvicorn(ui_app)
+    try:
+        hub = ui_app.state.mysky_ui_hub
+        assert await hub.start_goal("持续监控页面", start_in_barge_in=True) is True
+        # First audio session uses uid='1' -> clicks CONFIRM once on static frame digest.
+        assert (
+            await hub.partial_steer(
+                "点确认按钮", utterance_id="1", stop_epoch=0, audio_session_id="as-sess-one"
+            )
+            is True
+        )
+        for _ in range(40):
+            if rt.buttons[0].clicked_count >= 1:
+                break
+            await asyncio.sleep(0.05)
+        assert rt.buttons[0].clicked_count == 1
+        assert seen_uids[-1] == "as-sess-one:1"
+
+        # Same audio session + same uid='1' on unchanged static screen is deduplicated (no 2nd click).
+        assert (
+            await hub.partial_steer(
+                "点确认按钮然后继续",
+                utterance_id="1",
+                stop_epoch=0,
+                audio_session_id="as-sess-one",
+            )
+            is True
+        )
+        await asyncio.sleep(0.2)
+        assert rt.buttons[0].clicked_count == 1
+
+        # Reopened mic produces new audio_session_id='as-sess-two' with reused bare uid='1':
+        # must NOT collide in controller.speculative_acted_digests or gateway.partial_utterance_id.
+        assert (
+            await hub.partial_steer(
+                "再点一次确认按钮",
+                utterance_id="1",
+                stop_epoch=0,
+                audio_session_id="as-sess-two",
+            )
+            is True
+        )
+        for _ in range(40):
+            if rt.buttons[0].clicked_count >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert rt.buttons[0].clicked_count == 2
+        assert seen_uids[-1] == "as-sess-two:1"
+    finally:
+        block_main.set()
+        await hub.stop_goal()
+        await _stop_uvicorn(ui_srv, ui_task)
+        await _stop_uvicorn(gw_srv, gw_task)

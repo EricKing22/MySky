@@ -5864,8 +5864,35 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
     path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
     "utf8",
   );
-  assert.match(settingsSrc, /边说边动（实验）/);
+  assert.match(settingsSrc, /title="边说边干"/);
+  assert.match(settingsSrc, /badge="★ 推荐"/);
   assert.match(settingsSrc, /act_while_speaking/);
+
+  // Stale optimistic idle-partial bargeInActive clears when a new non-barge-in run starts.
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      prevStatusActive: false,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: false,
+      bargeInRunId: null,
+      currentRunId: 9,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldClearLocalBargeInOnStatus({
+      bargeInActive: true,
+      prevStatusActive: false,
+      statusActive: true,
+      prevBackendBargeIn: false,
+      backendBargeIn: true,
+      bargeInRunId: null,
+      currentRunId: 9,
+    }),
+    false,
+  );
 
   const traceSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/trace/TraceApp.tsx"),
@@ -5874,4 +5901,5 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   assert.match(traceSrc, /ev\.kind === "run\.goal"/);
   assert.match(traceSrc, /ev\.reason === "discarded"/);
   assert.match(traceSrc, /ev\.reason === "streaming_utterance_discarded"/);
+  assert.match(traceSrc, /run\.steps\.length === 0/);
 });

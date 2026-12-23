@@ -542,6 +542,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     if (
       shouldClearLocalBargeInOnStatus({
         bargeInActive: bargeInActiveRef.current,
+        prevStatusActive: prevActive,
         statusActive,
         prevBackendBargeIn,
         backendBargeIn: statusBargeIn,
@@ -549,6 +550,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         currentRunId: statusRunId,
       })
     ) {
+      if (!prevActive && statusActive && !statusBargeIn && bargeInRunIdRef.current === null) {
+        partialSteerStartedIdleRunRef.current.clear();
+        lastPartialSteerTextRef.current.clear();
+      }
       clearBargeInState();
     }
   }, [

@@ -16,8 +16,6 @@ import {
   type SettingsDraft,
 } from "./settingsHelpers";
 
-export { normalizeGatewayOrigin };
-
 type Notice = { ok: boolean; text: string };
 
 function BrandMark() {
@@ -52,12 +50,14 @@ function ChevronGlyph() {
 
 function SwitchRow({
   title,
+  badge,
   desc,
   checked,
   onChange,
   className,
 }: {
   title: string;
+  badge?: string;
   desc?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
@@ -66,7 +66,10 @@ function SwitchRow({
   return (
     <label className={`pref-row${className ? ` ${className}` : ""}`}>
       <span className="pref-copy">
-        <span className="pref-title">{title}</span>
+        <span className="pref-title-row">
+          <span className="pref-title">{title}</span>
+          {badge && <span className="pref-badge pref-badge-rec">{badge}</span>}
+        </span>
         {desc && <span className="pref-desc">{desc}</span>}
       </span>
       <span className="ios-switch">
@@ -394,8 +397,9 @@ function SettingsEditor({
               {voiceEnabled && draft.voice_auto_send && (
                 <SwitchRow
                   className="conditional"
-                  title="边说边动（实验）"
-                  desc="说话过程中实时基于流式字幕触发安全动作抢跑（高危操作仍需说完确认）"
+                  title="边说边干"
+                  badge="★ 推荐"
+                  desc="说话过程中实时基于流式字幕抢先执行安全动作（高危操作仍需说完确认）；默认开启，可随时关闭"
                   checked={draft.act_while_speaking}
                   onChange={(act_while_speaking) => update({ act_while_speaking })}
                 />

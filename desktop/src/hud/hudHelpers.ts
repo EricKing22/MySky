@@ -479,6 +479,7 @@ export function shouldResumeBargeInOnTeardown(params: {
  */
 export function shouldClearLocalBargeInOnStatus(params: {
   bargeInActive: boolean;
+  prevStatusActive?: boolean;
   statusActive: boolean;
   prevBackendBargeIn: boolean;
   backendBargeIn: boolean;
@@ -487,6 +488,13 @@ export function shouldClearLocalBargeInOnStatus(params: {
 }): boolean {
   if (!params.bargeInActive) return false;
   if (!params.statusActive) return true;
+  if (
+    params.prevStatusActive === false &&
+    !params.backendBargeIn &&
+    params.bargeInRunId == null
+  ) {
+    return true;
+  }
   if (!isMatchingBargeInRun(params.bargeInRunId, params.currentRunId)) return true;
   return Boolean(params.prevBackendBargeIn && !params.backendBargeIn);
 }
