@@ -42,8 +42,8 @@
       'metrics.m3Sub': '1,600+ long-horizon tasks',
       'metrics.m4Label': 'Cloud Screen Upload',
       'metrics.m4Sub': 'Frames stay on your host',
-      'metrics.thesisLead': 'Base model adaptation, not API tricks.',
-      'metrics.thesisBody': '22 of top 25 open Skydive repos (88%) wrap cloud APIs. MySky adapts a 9B backbone natively.',
+      'metrics.thesisLead': 'Adapted 9B backbone, not an API wrapper.',
+      'metrics.thesisBody': '88% of top 25 open desktop repos wrap cloud APIs — MySky runs native full-duplex locally.',
 
       'demo.kicker': 'REAL-DEVICE DEMOS',
       'demo.title': 'Unedited 1x desktop recordings.',
@@ -246,8 +246,8 @@
       'metrics.m3Sub': '含 1,600+ 长程任务',
       'metrics.m4Label': '画面公网上传',
       'metrics.m4Sub': '截图始终不出本机',
-      'metrics.thesisLead': '基模改造，不是套 API 壳子。',
-      'metrics.thesisBody': '前 25 个开源桌面仓中 22 个（88%）在套云端 API，MySky 直接改造 9B 基模实现本地真全双工。',
+      'metrics.thesisLead': '原生改造 9B 基模，告别 API 套壳。',
+      'metrics.thesisBody': 'Top 25 开源桌面项目中 88% 仍依赖云端 API，MySky 本地直出真全双工。',
 
       'demo.kicker': '真机实录演示',
       'demo.title': '1x 原速真机演示。',
