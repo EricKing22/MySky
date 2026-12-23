@@ -14,7 +14,6 @@ import websockets
 
 from mysky.config import AppSettings, DuplexSettings, ModelSettings, SafetySettings
 from mysky.duplex import RealtimeDuplexPlanner
-from mysky.duplex.realtime_adapter import _SKYDIVE_SILENT_RETRY_NOTE
 from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, FrameRecord, NormCoord, ProtocolError
 from mysky.providers import PlannerError, TurnContext
@@ -34,16 +33,18 @@ async def test_realtime_adapter_forwards_last_pointer_coord_for_plan_and_audio()
         (None, "<|respond|>click"),
         ("Click now", "<|respond|>click"),
         ("Right click after prose", "<|respond|>Sure, clicking now!"),
-        (None, "<|respond|>click right"),
     ]
+    commit_count = 0
 
     async def _handler(ws: Any) -> None:
+        nonlocal commit_count
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
+                commit_count += 1
                 transcript, delta = scripted_outputs.pop(0)
                 if transcript is not None:
                     await ws.send(
@@ -117,7 +118,8 @@ async def test_realtime_adapter_forwards_last_pointer_coord_for_plan_and_audio()
                     TurnContext("s-ptr-none", 1, 1, "Bare click", frame, last_pointer_coord=None)
                 )
 
-            # stream_audio_turn direct parse AND parse-retry both forward last_pointer_coord.
+            # stream_audio_turn direct parse forwards last_pointer_coord; prose returns
+            # (transcript, None) directly in 1 WS turn with no second retry turn.
             t1, a1 = await planner.stream_audio_turn(
                 TurnContext("s-ptr-aud", 1, 2, "Click now", frame, last_pointer_coord=origin),
                 pcm16=pcm16,
@@ -126,6 +128,7 @@ async def test_realtime_adapter_forwards_last_pointer_coord_for_plan_and_audio()
             assert a1 is not None and a1.action.kind is ActionKind.CLICK
             assert a1.action.target == origin
 
+            commits_before_prose = commit_count
             t2, a2 = await planner.stream_audio_turn(
                 TurnContext(
                     "s-ptr-aud", 1, 3, "Right click after prose", frame, last_pointer_coord=origin
@@ -133,8 +136,9 @@ async def test_realtime_adapter_forwards_last_pointer_coord_for_plan_and_audio()
                 pcm16=pcm16,
             )
             assert t2 == "Right click after prose"
-            assert a2 is not None and a2.action.kind is ActionKind.RIGHT_CLICK
-            assert a2.action.target == origin
+            assert a2 is None
+            assert commit_count == commits_before_prose + 1
+            assert scripted_outputs == []
         finally:
             await planner.close()
 
@@ -236,61 +240,37 @@ async def test_stream_audio_turn_silent_does_not_pollute_last_goal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_plan_evicts_persistent_ws_before_silent_retry_and_recovers() -> None:
-    """R3-P1-2: `plan()` evicts polluted persistent WS before silent retry so fresh WS emits action."""
+async def test_plan_returns_silent_noop_directly_without_evicting_or_retrying() -> None:
+    """`<|silent|>` / `response.listen` returns NOOP(duplex_silent_gate) in 1 turn without WS eviction."""
     ws_connections = 0
     disconnects = 0
-    per_ws_updates: list[list[dict[str, Any]]] = []
+    commit_count = 0
+    seen_updates: list[dict[str, Any]] = []
 
     async def _handler(ws: Any) -> None:
-        nonlocal ws_connections, disconnects
+        nonlocal ws_connections, disconnects, commit_count
         ws_connections += 1
-        conn_id = ws_connections
-        conn_updates: list[dict[str, Any]] = []
-        per_ws_updates.append(conn_updates)
-        conn_saw_silent = False
-        last_user_text = ""
         try:
             async for raw in ws:
                 msg = json.loads(raw)
                 mtype = msg.get("type")
                 if mtype == "session.update":
                     eb = msg["session"].get("extra_body") or {}
-                    conn_updates.append(eb)
-                    last_user_text = str(eb.get("aura_user_text") or "")
+                    seen_updates.append(eb)
                     await ws.send(
                         json.dumps({"type": "session.updated", "session": msg["session"]})
                     )
                 elif mtype == "input_audio_buffer.commit":
-                    # Simulate AURA KV-cache contamination: once a WS connection emits silence,
-                    # any subsequent turn on that SAME WS stays stuck returning silence!
-                    if conn_saw_silent:
+                    commit_count += 1
+                    if commit_count in (1, 2):
                         await ws.send(json.dumps({"type": "response.listen"}))
                         continue
-                    if conn_id == 1:
-                        # Step 1 explicit goal initially returns <|silent|> on WS #1.
-                        conn_saw_silent = True
-                        await ws.send(json.dumps({"type": "response.listen"}))
-                        continue
-                    if conn_id == 2 and len(conn_updates) == 1:
-                        # Fresh WS #2 retry succeeds with move 420,310!
-                        assert "aura_system_prompt" in conn_updates[0]
-                        assert "Previous turn returned silence" in last_user_text
-                        delta = "<|respond|>move 420,310"
-                    elif conn_id == 2 and len(conn_updates) == 2:
-                        # Steered turn on reused WS #2 initially emits <|silent|>.
-                        conn_saw_silent = True
-                        await ws.send(json.dumps({"type": "response.listen"}))
-                        continue
-                    else:
-                        # Fresh WS #3 retry for steering succeeds with bare click!
-                        assert conn_id == 3
-                        assert "aura_system_prompt" in conn_updates[0]
-                        assert "has NOT been executed yet" in last_user_text
-                        delta = "<|respond|>click"
                     await ws.send(
                         json.dumps(
-                            {"type": "response.output_audio_transcript.delta", "delta": delta}
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "delta": "<|respond|>click",
+                            }
                         )
                     )
                     await ws.send(
@@ -313,21 +293,20 @@ async def test_plan_evicts_persistent_ws_before_silent_retry_and_recovers() -> N
             )
         )
         try:
-            # 1) Step 1 explicit goal gets silence on WS #1 -> evicts WS #1 -> fresh WS #2 succeeds.
-            r1 = await planner.plan(TurnContext("s-evict", 1, 1, "Move to Save", frame))
-            assert r1.action.kind is ActionKind.MOVE
-            assert r1.action.target == NormCoord(420, 310)
-            assert ws_connections == 2
-            for _ in range(40):
-                if disconnects >= 1:
-                    break
-                await asyncio.sleep(0.02)
-            assert disconnects >= 1
+            # 1) Step 1 explicit goal receiving silence returns NOOP directly in 1 turn (no eviction).
+            r1 = await planner.plan(TurnContext("s-no-evict", 1, 1, "Move to Save", frame))
+            assert r1.action.kind is ActionKind.NOOP
+            assert r1.action.reason == "duplex_silent_gate"
+            assert ws_connections == 1
+            assert disconnects == 0
+            assert commit_count == 1
+            assert "aura_system_prompt" in seen_updates[0]
 
-            # 2) Mid-task steer gets silence on WS #2 -> evicts WS #2 -> fresh WS #3 succeeds with bare click.
+            # 2) Mid-task steer receiving silence sets aura_force_respond=True and still returns
+            #    NOOP directly in 1 turn without evicting or retrying on the persistent WS.
             r2 = await planner.plan(
                 TurnContext(
-                    "s-evict",
+                    "s-no-evict",
                     1,
                     2,
                     "Move to Save | Click it now",
@@ -337,31 +316,46 @@ async def test_plan_evicts_persistent_ws_before_silent_retry_and_recovers() -> N
                     last_pointer_coord=NormCoord(420, 310),
                 )
             )
-            assert r2.action.kind is ActionKind.CLICK
-            assert r2.action.target == NormCoord(420, 310)
-            assert ws_connections == 3
-            assert per_ws_updates[1][0]["aura_force_respond"] is True
-            assert per_ws_updates[2][0]["aura_force_respond"] is True
+            assert r2.action.kind is ActionKind.NOOP
+            assert r2.action.reason == "duplex_silent_gate"
+            assert ws_connections == 1
+            assert disconnects == 0
+            assert commit_count == 2
+            assert seen_updates[1]["aura_force_respond"] is True
+            assert "aura_system_prompt" not in seen_updates[1]
+
+            # 3) Next turn reuses the exact same persistent WS #1 and resolves bare click cleanly.
+            r3 = await planner.plan(
+                TurnContext(
+                    "s-no-evict",
+                    1,
+                    3,
+                    "Move to Save | Click it now",
+                    frame,
+                    history=({"action": {"kind": "move", "x": 420, "y": 310}, "ok": True},),
+                    steering_text="Click it now",
+                    last_pointer_coord=NormCoord(420, 310),
+                )
+            )
+            assert r3.action.kind is ActionKind.CLICK
+            assert r3.action.target == NormCoord(420, 310)
+            assert ws_connections == 1
+            assert disconnects == 0
+            assert commit_count == 3
         finally:
             await planner.close()
 
 
 @pytest.mark.asyncio
-async def test_issue19_skydive_silent_retry_note_distinguishes_websites_vs_native_apps() -> None:
-    """Issue #19: `_SKYDIVE_SILENT_RETRY_NOTE` steers foreground browser websites away from Spotlight."""
-    assert "{" not in _SKYDIVE_SILENT_RETRY_NOTE and "}" not in _SKYDIVE_SILENT_RETRY_NOTE
-    assert "`hold cmd\\npress t\\nrelease`" in _SKYDIVE_SILENT_RETRY_NOTE
-    assert "address bar for a website in a foreground browser" in _SKYDIVE_SILENT_RETRY_NOTE
-    assert (
-        "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter` ONLY for a native desktop app"
-        in _SKYDIVE_SILENT_RETRY_NOTE
-    )
-
+async def test_issue19_skydive_prompt_distinguishes_websites_and_silent_returns_noop() -> None:
+    """Issue #19: Skydive user prompt keeps website guidance while silence returns NOOP in 1 turn."""
     seen_updates: list[dict[str, Any]] = []
+    ws_connections = 0
     attempt = 0
 
     async def _handler(ws: Any) -> None:
-        nonlocal attempt
+        nonlocal ws_connections, attempt
+        ws_connections += 1
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
@@ -401,24 +395,33 @@ async def test_issue19_skydive_silent_retry_note_distinguishes_websites_vs_nativ
             )
         )
         try:
-            res = await planner.plan(
+            r1 = await planner.plan(
                 TurnContext("s-issue19", 1, 1, "打开小红书", frame, platform_os="Darwin")
             )
-            assert res.action.kind is ActionKind.HOTKEY
-            assert res.action.keys == ("cmd", "l")
+            assert r1.action.kind is ActionKind.NOOP
+            assert r1.action.reason == "duplex_silent_gate"
+            assert len(seen_updates) == 1
+            assert ws_connections == 1
+
+            r2 = await planner.plan(
+                TurnContext("s-issue19", 1, 2, "打开小红书", frame, platform_os="Darwin")
+            )
+            assert r2.action.kind is ActionKind.HOTKEY
+            assert r2.action.keys == ("cmd", "l")
+            assert ws_connections == 1
         finally:
             await planner.close()
 
     assert len(seen_updates) == 2
     assert "NEVER search a website in Spotlight" in seen_updates[0]["aura_user_text"]
-    assert "address bar for a website in a foreground browser" in seen_updates[1]["aura_user_text"]
-    assert "ONLY for a native desktop app" in seen_updates[1]["aura_user_text"]
+    assert "{" not in seen_updates[0]["aura_user_text"]
+    assert "}" not in seen_updates[0]["aura_user_text"]
     assert "{" not in seen_updates[1]["aura_user_text"]
     assert "}" not in seen_updates[1]["aura_user_text"]
 
 
 @pytest.mark.asyncio
-async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_retry_prefix_and_fail_closed() -> None:
+async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_noop_prefix_and_fail_closed() -> None:
     """R4-P0-2a: `<N seconds>` strips as silent/prefix while malformed tags fail closed."""
     scripted_deltas: list[str] = [
         # 1) Task with prior progress: `<0 seconds>`, `<1 second>`, `<2.5 seconds>`,
@@ -427,7 +430,8 @@ async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_retry_prefix_and_fail_c
         "<1 second>",
         "<2.5 seconds>",
         "<|respond|><0 seconds></|respond|>",
-        # 2) Zero-progress Step 1: `<0 seconds>` triggers silent retry; retry returns prefixed click.
+        # 2) Zero-progress Step 1: `<0 seconds>` returns NOOP directly in 1 turn without eviction;
+        #    subsequent turn on the same WS parses prefixed `<0 seconds>\nmove 500,500\nclick`.
         "<0 seconds>",
         "<0 seconds>\nmove 500,500\nclick",
         # 3) Gateway passive frame: `<0 seconds>` returns wire `turn.silent`.
@@ -492,13 +496,19 @@ async def test_r4_p0_2a_aura_timestamp_tag_gating_silent_retry_prefix_and_fail_c
                 assert res.action.kind is ActionKind.NOOP
                 assert res.action.reason == "duplex_silent_gate"
 
-            # 2) Zero-progress Step 1 retries on `<0 seconds>` and parses prefixed `<0 seconds>\nmove...`.
-            ws_before_retry = ws_connections
-            r_retry = await planner.plan(TurnContext("s-ts-retry", 1, 1, "Click CONFIRM", frame))
-            assert r_retry.action.kind is ActionKind.CLICK
-            assert r_retry.action.target == NormCoord(500, 500)
-            assert ws_connections == ws_before_retry + 2
-            assert seen_updates[-1]["aura_force_respond"] is True
+            # 2) Zero-progress Step 1 returns NOOP on `<0 seconds>` without evicting WS;
+            #    next turn on same WS parses prefixed `<0 seconds>\nmove...`.
+            ws_before = ws_connections
+            r_silent = await planner.plan(TurnContext("s-ts-retry", 1, 1, "Click CONFIRM", frame))
+            assert r_silent.action.kind is ActionKind.NOOP
+            assert r_silent.action.reason == "duplex_silent_gate"
+            assert ws_connections == ws_before + 1
+
+            r_prefixed = await planner.plan(TurnContext("s-ts-retry", 1, 2, "Click CONFIRM", frame))
+            assert r_prefixed.action.kind is ActionKind.CLICK
+            assert r_prefixed.action.target == NormCoord(500, 500)
+            assert ws_connections == ws_before + 1
+            assert "aura_system_prompt" not in seen_updates[-1]
 
             # 3) Passive frame through gateway emits `turn.silent` when model returns `<0 seconds>`.
             gw_cfg = AppSettings(
@@ -950,14 +960,16 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
         )
         try:
             skydive_note = skydive_planner._parse_retry_note(ProtocolError("bad"))
-            assert skydive_note.endswith(
-                "If the goal is already completed on the current screen, output ONLY `stop`."
+            assert skydive_note == (
+                "Previous output failed Skydive-17 validation (bad). "
+                "Output ONLY valid Skydive-17 command line(s) (or `stop` if done)."
             )
             assert "{" not in skydive_note and "}" not in skydive_note
 
             json_note = json_planner._parse_retry_note(ProtocolError("bad"))
-            assert json_note.endswith(
-                'If the goal is already completed on the current screen, output {"action": "done"}.'
+            assert json_note == (
+                "Previous output failed schema validation (bad). "
+                "Output ONLY one valid mysky.v1 JSON action object."
             )
 
             r_url = await skydive_planner.plan(
@@ -966,7 +978,7 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
             assert r_url.action.kind is ActionKind.DONE
             assert r_url.action.reason == "skydive_stop"
             assert (
-                "If the goal is already completed on the current screen, output ONLY `stop`."
+                "Output ONLY valid Skydive-17 command line(s) (or `stop` if done)."
                 in seen_updates[-1]["aura_user_text"]
             )
 
@@ -977,7 +989,7 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
             r_json = await json_planner.plan(TurnContext("s-r5-json", 1, 2, "打开 Bilibili", frame))
             assert r_json.action.kind is ActionKind.DONE
             assert (
-                'If the goal is already completed on the current screen, output {"action": "done"}.'
+                "Output ONLY one valid mysky.v1 JSON action object."
                 in seen_updates[-1]["aura_user_text"]
             )
         finally:
@@ -985,3 +997,90 @@ async def test_r5_p2_2_parse_retry_note_guides_completed_goal_to_stop_and_done()
             await json_planner.close()
 
     assert scripted_deltas == []
+
+
+@pytest.mark.asyncio
+async def test_duplex_parse_retry_default_zero_fails_fast_and_opt_in_retries_once() -> None:
+    """Default `max_parse_retries=0` fails fast in 1 turn; opt-in `1` retries once; audio never retries."""
+    assert DuplexSettings().max_parse_retries == 0
+    assert ModelSettings().max_parse_retries == 1
+
+    scripted_turns: list[tuple[str | None, str]] = [
+        # 1) Default max_parse_retries=0: fails fast in 1 WS turn with PlannerError.
+        (None, "<|respond|>Sure, clicking now!"),
+        # 2) Explicit max_parse_retries=1: retries once and succeeds.
+        (None, "<|respond|>Sure, clicking now!"),
+        (None, "<|respond|>move 500,500\nclick"),
+        # 3) stream_audio_turn on invalid action output: returns (transcript, None) in 1 WS turn
+        #    even when max_parse_retries=1.
+        ("Open Settings", "<|respond|>Sure, opening Settings!"),
+    ]
+    commit_count = 0
+
+    async def _handler(ws: Any) -> None:
+        nonlocal commit_count
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
+            elif mtype == "input_audio_buffer.commit":
+                commit_count += 1
+                transcript, delta = scripted_turns.pop(0)
+                if transcript is not None:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": transcript,
+                            }
+                        )
+                    )
+                await ws.send(
+                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
+                )
+                await ws.send(
+                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                )
+
+    frame = VirtualDesktopRuntime().capture_frame(1)
+    async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
+        bport = backend.sockets[0].getsockname()[1]
+        default_planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                action_format="skydive_17",
+            )
+        )
+        opt_in_planner = RealtimeDuplexPlanner(
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+                action_format="skydive_17",
+                max_parse_retries=1,
+            )
+        )
+        try:
+            with pytest.raises(PlannerError, match="invalid Skydive-17 action"):
+                await default_planner.plan(TurnContext("s-fail-fast", 1, 1, "Click CONFIRM", frame))
+            assert commit_count == 1
+
+            r_opt = await opt_in_planner.plan(TurnContext("s-opt-in", 1, 1, "Click CONFIRM", frame))
+            assert r_opt.action.kind is ActionKind.CLICK
+            assert r_opt.action.target == NormCoord(500, 500)
+            assert commit_count == 3
+
+            t_aud, r_aud = await opt_in_planner.stream_audio_turn(
+                TurnContext("s-opt-in", 1, 2, "Click CONFIRM", frame),
+                pcm16=b"\x01\x02" * 640,
+            )
+            assert t_aud == "Open Settings"
+            assert r_aud is None
+            assert commit_count == 4
+            assert opt_in_planner._sessions["s-opt-in"].last_goal == "Click CONFIRM"
+        finally:
+            await default_planner.close()
+            await opt_in_planner.close()
+
+    assert scripted_turns == []

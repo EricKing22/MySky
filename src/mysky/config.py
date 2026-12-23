@@ -363,7 +363,7 @@ class DuplexSettings:
     force_respond: bool = True
     connect_timeout_s: float = 10.0
     turn_timeout_s: float = 15.0
-    max_parse_retries: int = 1
+    max_parse_retries: int = 0
     persistent_session: bool = True
     max_session_turns: int = 20
     action_format: ActionFormat = "skydive_17"
@@ -396,7 +396,7 @@ class DuplexSettings:
             force_respond=_env_bool("MYSKY_DUPLEX_FORCE_RESPOND", True),
             connect_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_CONNECT_TIMEOUT_S", 10.0)),
             turn_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_TURN_TIMEOUT_S", 15.0)),
-            max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 1))),
+            max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 0))),
             persistent_session=_env_bool("MYSKY_DUPLEX_PERSISTENT_SESSION", True),
             max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
             action_format=action_format,

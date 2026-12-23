@@ -905,11 +905,8 @@ async def test_issue21_static_wait_convergence_and_default_takeover_disabled(
         srv.should_exit = True
         await srv_task
 
-    # 3. Static-screen consecutive WAITs settle cleanly (with progress -> wait_settled; without -> wait_without_progress).
-    for has_mutating, expected_ok, expected_reason in (
-        (True, True, "wait_settled"),
-        (False, False, "wait_without_progress"),
-    ):
+    # 3. Static-screen consecutive WAITs halt honestly with completed=False (even after prior mutations).
+    for has_mutating in (True, False):
         actions = (
             [DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))]
             if has_mutating
@@ -924,12 +921,15 @@ async def test_issue21_static_wait_convergence_and_default_takeover_disabled(
             await asyncio.sleep(0.02)
         try:
             port_w = srv_w.servers[0].sockets[0].getsockname()[1]
-            res_w = await MySkyController(VirtualDesktopRuntime(), cfg_auto).run_goal(
+            rt_w = VirtualDesktopRuntime()
+            res_w = await MySkyController(rt_w, cfg_auto).run_goal(
                 "Wait loop", gateway_url=f"ws://127.0.0.1:{port_w}/ws/session"
             )
-            assert res_w.completed is expected_ok
-            assert res_w.reason == expected_reason
+            assert res_w.completed is False
+            assert res_w.reason == "wait_without_progress"
             assert res_w.steps == (4 if has_mutating else 3)
+            if has_mutating:
+                assert rt_w.buttons[0].clicked_count == 1
         finally:
             srv_w.should_exit = True
             await task_w
@@ -1023,12 +1023,22 @@ async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> No
     )
     assert st_stream.consecutive_static_waits == 0
 
-    # 1c) Same-digest heartbeat WAIT prefetch STILL settles at step 3 (no infinite static loop).
+    # 1c) Same-digest heartbeat WAIT prefetch STILL halts at step 3 (honest incomplete cap).
     st_hb = _state_after_two_waits()
     st_hb.prefetched_proposal = (f1, "a-4", wait_act)
     settled = ctrl._handle_noop_outcome(st_hb, 3, wait_act, ok_receipt, frame_digest=f1.digest)
     assert settled is not None
+    assert settled.completed is False
     assert settled.reason == "wait_without_progress"
+    for removed_attr in (
+        "succeeded_mutating_steps",
+        "last_mutating_frame_digest",
+        "last_mutating_window_key",
+        "observed_visual_progress",
+    ):
+        assert not hasattr(st_hb, removed_attr)
+    assert not hasattr(MySkyController, "_frame_progress_key")
+    assert not hasattr(MySkyController, "_update_visual_progress")
 
     # 2. Pure barge_in() -> resume_after_barge_in() without steer resets static-WAIT counter.
     rt_b = VirtualDesktopRuntime()
@@ -1216,13 +1226,15 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
         await srv_task
 
     # 5. Slow-launch recovery: if a mutating action initially shows unchanged screen on step 2,
-    #    then screen updates on step 3, gateway clears screen_changed=False and controller marks progress.
+    #    then screen + window title update on step 3, gateway clears screen_changed=False, while
+    #    subsequent static WAITs still halt honestly with completed=False (never wait_settled).
     seen_slow: list[tuple[dict[str, Any], ...]] = []
     rt_slow = VirtualDesktopRuntime(window_title="WorkspaceApp")
 
     class _SlowLaunchPlanner(VisionPlanner):
-        def __init__(self) -> None:
+        def __init__(self, *, finish_with_stop: bool = False) -> None:
             self._calls = 0
+            self._finish_with_stop = finish_with_stop
 
         async def plan(self, ctx: TurnContext) -> PlannerResult:
             self._calls += 1
@@ -1242,6 +1254,12 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
                     model="mock",
                     latency_ms=1.0,
                 )
+            if self._finish_with_stop:
+                return PlannerResult(
+                    action=DesktopAction(kind=ActionKind.DONE, reason="skydive_stop"),
+                    model="mock",
+                    latency_ms=1.0,
+                )
             return PlannerResult(
                 action=DesktopAction(kind=ActionKind.WAIT, duration_ms=15),
                 model="mock",
@@ -1258,15 +1276,38 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
         res_s = await MySkyController(rt_slow, cfg).run_goal(
             "chrome打开小红书", gateway_url=f"ws://127.0.0.1:{port_s}/ws/session"
         )
-        assert res_s.completed is True
-        assert res_s.reason == "wait_settled"
+        assert res_s.completed is False
+        assert res_s.reason == "wait_without_progress"
+        assert res_s.steps == 5
         assert seen_slow[1][0].get("screen_changed") is False
         assert "screen_changed" not in seen_slow[2][0]
     finally:
         srv_s.should_exit = True
         await task_s
 
-    # 6. Multi-step visual progress resets on each new mutating action, and NOOP shares visual progress.
+    # Explicit `stop` (ActionKind.DONE) after slow-launch recovery still completes cleanly.
+    seen_slow.clear()
+    rt_slow = VirtualDesktopRuntime(window_title="WorkspaceApp")
+    app_d = create_gateway_app(cfg, planner=_SlowLaunchPlanner(finish_with_stop=True))
+    srv_d = uvicorn.Server(uvicorn.Config(app_d, host="127.0.0.1", port=0, log_level="error"))
+    task_d = asyncio.create_task(srv_d.serve())
+    while not srv_d.started:
+        await asyncio.sleep(0.02)
+    try:
+        port_d = srv_d.servers[0].sockets[0].getsockname()[1]
+        res_d = await MySkyController(rt_slow, cfg).run_goal(
+            "chrome打开小红书", gateway_url=f"ws://127.0.0.1:{port_d}/ws/session"
+        )
+        assert res_d.completed is True
+        assert res_d.reason == "skydive_stop"
+        assert res_d.steps == 3
+        assert seen_slow[1][0].get("screen_changed") is False
+        assert "screen_changed" not in seen_slow[2][0]
+    finally:
+        srv_d.should_exit = True
+        await task_d
+
+    # 6. Multi-step click + hotkey followed by static WAIT or NOOP halts honestly as incomplete.
     class _ClickThenMisfirePlanner(VisionPlanner):
         def __init__(self, settle_kind: ActionKind) -> None:
             self._calls = 0

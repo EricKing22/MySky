@@ -280,11 +280,12 @@ async def test_controller_settles_after_consecutive_noops_and_records_structured
         rt = VirtualDesktopRuntime()
         ctrl = MySkyController(rt, cfg)
         summary = await ctrl.run_goal(
-            "Click CONFIRM and settle", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+            "Click CONFIRM and stop on consecutive noops",
+            gateway_url=f"ws://127.0.0.1:{port}/ws/session",
         )
-        assert summary.completed is True
+        assert summary.completed is False
         assert summary.steps == 3
-        assert summary.reason == "duplex_silent_gate"
+        assert summary.reason == "duplex_silent_no_progress"
         assert rt.buttons[0].clicked_count == 1
         # Turn 2 must receive structured action summary from Turn 1 receipt plus platform_os.
         assert observed_contexts[1].platform_os
@@ -293,6 +294,118 @@ async def test_controller_settles_after_consecutive_noops_and_records_structured
     finally:
         server.should_exit = True
         await task
+
+
+@pytest.mark.asyncio
+async def test_controller_post_mutation_noop_and_wait_never_fake_complete() -> None:
+    """After mutating steps change pixels and window title, NOOP/WAIT caps stay completed=False."""
+    from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt, NormCoord
+    from mysky.providers import ScriptedPlanner
+
+    class _TitleChangingClickRt(VirtualDesktopRuntime):
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            rec = super().dispatch(action, action_id)
+            if action.kind is ActionKind.CLICK and rec.ok:
+                self.window_title = "Confirmed Window"
+                self.alert_banner = "Button clicked"
+            return rec
+
+    cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=10, noop_settle_limit=2),
+    )
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+
+    cases: list[tuple[list[DesktopAction], bool, str, int]] = [
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+            ],
+            False,
+            "duplex_silent_no_progress",
+            3,
+        ),
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.NOOP, reason=""),
+                DesktopAction(kind=ActionKind.NOOP, reason=""),
+            ],
+            False,
+            "noop_without_progress",
+            3,
+        ),
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.NOOP, reason="noop_settled"),
+                DesktopAction(kind=ActionKind.NOOP, reason="noop_settled"),
+            ],
+            False,
+            "noop_without_progress",
+            3,
+        ),
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.NOOP, reason="done"),
+                DesktopAction(kind=ActionKind.NOOP, reason="done"),
+            ],
+            False,
+            "noop_without_progress",
+            3,
+        ),
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.NOOP, reason="custom_idle"),
+                DesktopAction(kind=ActionKind.NOOP, reason="custom_idle"),
+            ],
+            False,
+            "custom_idle",
+            3,
+        ),
+        (
+            [
+                click_act,
+                DesktopAction(kind=ActionKind.WAIT, duration_ms=10),
+                DesktopAction(kind=ActionKind.WAIT, duration_ms=10),
+                DesktopAction(kind=ActionKind.WAIT, duration_ms=10),
+                DesktopAction(kind=ActionKind.WAIT, duration_ms=10),
+            ],
+            False,
+            "wait_without_progress",
+            4,
+        ),
+        (
+            [click_act, DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")],
+            True,
+            "skydive_stop",
+            2,
+        ),
+    ]
+    for actions, expected_completed, expected_reason, expected_steps in cases:
+        app = create_gateway_app(cfg, planner=ScriptedPlanner(actions=actions))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.02)
+        try:
+            port = server.servers[0].sockets[0].getsockname()[1]
+            rt = _TitleChangingClickRt()
+            summary = await MySkyController(rt, cfg).run_goal(
+                "Click CONFIRM", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+            )
+            assert summary.completed is expected_completed
+            assert summary.reason == expected_reason
+            assert summary.steps == expected_steps
+            assert rt.buttons[0].clicked_count == 1
+            assert rt.window_title == "Confirmed Window"
+        finally:
+            server.should_exit = True
+            await task
 
 
 @pytest.mark.asyncio

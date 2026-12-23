@@ -102,14 +102,24 @@ def test_duplex_settings_reject_invalid_profile_and_confirm_main_defaults(
     monkeypatch.delenv("MYSKY_MODEL_PROVIDER", raising=False)
     monkeypatch.delenv("MYSKY_DUPLEX_PROFILE", raising=False)
     monkeypatch.delenv("MYSKY_DUPLEX_ACTION_FORMAT", raising=False)
+    monkeypatch.delenv("MYSKY_DUPLEX_MAX_PARSE_RETRIES", raising=False)
+    monkeypatch.delenv("MYSKY_MODEL_MAX_PARSE_RETRIES", raising=False)
 
-    # Default main configuration uses full-duplex AURA + Skydive-17.
+    # Default main configuration uses full-duplex AURA + Skydive-17 with zero parse retries.
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
+    assert default_cfg.model.max_parse_retries == 1
     assert default_cfg.duplex.profile == "aura_silent"
     assert default_cfg.duplex.action_format == "skydive_17"
+    assert default_cfg.duplex.max_parse_retries == 0
     assert ModelSettings.from_env().provider == "duplex"
+    assert ModelSettings.from_env().max_parse_retries == 1
+    assert DuplexSettings.from_env().max_parse_retries == 0
     assert isinstance(create_gateway_app(default_cfg).state.mysky.planner, RealtimeDuplexPlanner)
+
+    monkeypatch.setenv("MYSKY_DUPLEX_MAX_PARSE_RETRIES", "1")
+    assert DuplexSettings.from_env().max_parse_retries == 1
+    monkeypatch.delenv("MYSKY_DUPLEX_MAX_PARSE_RETRIES")
 
     # Explicit non-duplex providers remain supported via MYSKY_MODEL_PROVIDER.
     monkeypatch.setenv("MYSKY_MODEL_PROVIDER", "openai_compat")
@@ -1061,11 +1071,15 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
 
 
 @pytest.mark.asyncio
-async def test_issue12_explicit_active_goal_guards_silent_gate() -> None:
-    """Issue #12: explicit active goals never stall on Step-1 silence while passive/empty turns gate."""
+async def test_silent_output_returns_noop_directly_without_retry_or_eviction() -> None:
+    """`<|silent|>` / `response.listen` returns NOOP directly in 1 turn without retry or WS eviction."""
     seen_updates: list[dict[str, Any]] = []
+    ws_connections = 0
+    commit_count = 0
 
-    async def _silent_on_first_handler(ws: Any) -> None:
+    async def _silent_then_action_handler(ws: Any) -> None:
+        nonlocal ws_connections, commit_count
+        ws_connections += 1
         user_text = ""
         async for raw in ws:
             msg = json.loads(raw)
@@ -1076,7 +1090,8 @@ async def test_issue12_explicit_active_goal_guards_silent_gate() -> None:
                 user_text = str(extra.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
-                if "Previous turn returned silence" in user_text:
+                commit_count += 1
+                if "Step: 2" in user_text:
                     delta = '<|respond|>{"action":"open_app","text":"https://www.xiaohongshu.com"}'
                     await ws.send(
                         json.dumps(
@@ -1090,11 +1105,9 @@ async def test_issue12_explicit_active_goal_guards_silent_gate() -> None:
                     await ws.send(json.dumps({"type": "response.listen"}))
 
     frame = VirtualDesktopRuntime().capture_frame(1)
-    async with websockets.serve(_silent_on_first_handler, "127.0.0.1", 0) as backend:
+    async with websockets.serve(_silent_then_action_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
 
-        # 1) Step 1 explicit goal: retries once with force_respond=True + non-silent
-        #    guidance and recovers open_app instead of returning NOOP(duplex_silent_gate).
         single_planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
@@ -1104,27 +1117,40 @@ async def test_issue12_explicit_active_goal_guards_silent_gate() -> None:
                 max_parse_retries=0,
             )
         )
-        r_single = await single_planner.plan(
+        # 1) Step 1 explicit goal returning silence settles to NOOP in 1 turn without WS eviction.
+        r_silent = await single_planner.plan(
             TurnContext(session_id="s12-single", revision=1, step=1, goal="打开小红书", frame=frame)
         )
-        assert r_single.action.kind is ActionKind.OPEN_APP
-        assert r_single.action.text == "https://www.xiaohongshu.com"
-        assert len(seen_updates) == 2
+        assert r_silent.action.kind is ActionKind.NOOP
+        assert r_silent.action.reason == "duplex_silent_gate"
+        assert commit_count == 1
+        assert ws_connections == 1
+        assert len(seen_updates) == 1
         assert "Do NOT output <|silent|>" in seen_updates[0]["extra_body"]["aura_user_text"]
-        assert seen_updates[1]["extra_body"]["aura_force_respond"] is True
 
-        # 2) Passive step=0 or empty-goal noise still short-circuits to NOOP without retry.
+        # Follow-up Step 2 reuses the exact same persistent WS and executes open_app.
+        r_next = await single_planner.plan(
+            TurnContext(session_id="s12-single", revision=1, step=2, goal="打开小红书", frame=frame)
+        )
+        assert r_next.action.kind is ActionKind.OPEN_APP
+        assert r_next.action.text == "https://www.xiaohongshu.com"
+        assert commit_count == 2
+        assert ws_connections == 1
+
+        # 2) Passive step=0 and empty-goal noise also short-circuit to NOOP in 1 turn without retry.
         r_passive = await single_planner.plan(
             TurnContext("s12-passive", 1, 0, "SILENT_CHECK", frame)
         )
         assert r_passive.action.kind is ActionKind.NOOP
         assert r_passive.action.reason == "duplex_silent_gate"
+        assert commit_count == 3
 
         r_empty = await single_planner.plan(
             TurnContext(session_id="s12-empty", revision=1, step=1, goal="", frame=frame)
         )
         assert r_empty.action.kind is ActionKind.NOOP
         assert r_empty.action.reason == "duplex_silent_gate"
+        assert commit_count == 4
         await single_planner.close()
 
 
@@ -1665,10 +1691,12 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
     rt = VirtualDesktopRuntime()
     frame = rt.capture_frame(1)
     seen_updates: list[dict[str, Any]] = []
+    ws_connections = 0
     commit_count = 0
 
     async def _handler(ws: Any) -> None:
-        nonlocal commit_count
+        nonlocal ws_connections, commit_count
+        ws_connections += 1
         user_text = ""
         force_resp = False
         async for raw in ws:
@@ -1682,7 +1710,7 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
                 commit_count += 1
-                if "Previous turn returned silence" in user_text and force_resp:
+                if "[Live user steering]: Click Cancel instead" in user_text and force_resp:
                     reply = '{"action":"click","x":123,"y":456,"label":"Cancel"}'
                     await ws.send(
                         json.dumps(
@@ -1716,6 +1744,7 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
         assert p1.action.kind is ActionKind.NOOP
         assert p1.action.reason == "duplex_silent_gate"
         assert commit_count == 1
+        assert ws_connections == 1
         assert seen_updates[0]["aura_force_respond"] is False
         assert "Do NOT output <|silent|>" not in seen_updates[0]["aura_user_text"]
 
@@ -1726,10 +1755,11 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
         assert p2.action.kind is ActionKind.NOOP
         assert p2.action.reason == "duplex_silent_gate"
         assert commit_count == 2
+        assert ws_connections == 1
         assert seen_updates[1]["aura_user_text"] == ""
         assert seen_updates[1]["aura_force_respond"] is False
 
-        # 3) Live steering_text overrides passive silence even when has_progress=True and passive_frame=True!
+        # 3) Live steering_text overrides passive_frame=True with aura_force_respond=True on Turn 1.
         done_receipt = ({"action": {"kind": "click", "x": 500, "y": 500}, "ok": True},)
         steered = await planner.plan(
             TurnContext(
@@ -1746,8 +1776,28 @@ async def test_passive_frame_allows_native_silent_gate_without_retry_and_steerin
         assert steered.action.kind is ActionKind.CLICK
         assert steered.action.target is not None
         assert steered.action.target.x == 123
-        assert commit_count == 4  # 1st silent + 1 retry with force_respond=True
+        assert commit_count == 3
+        assert ws_connections == 1
         assert "[Live user steering]: Click Cancel instead" in seen_updates[2]["aura_user_text"]
+        assert seen_updates[2]["aura_force_respond"] is True
+
+        # 4) Steered turn emitting silence returns NOOP in 1 turn without retrying or evicting WS.
+        steered_silent = await planner.plan(
+            TurnContext(
+                "s-pass",
+                1,
+                4,
+                "Wait for page load",
+                frame,
+                history=done_receipt,
+                steering_text="Keep waiting quietly",
+                passive_frame=True,
+            )
+        )
+        assert steered_silent.action.kind is ActionKind.NOOP
+        assert steered_silent.action.reason == "duplex_silent_gate"
+        assert commit_count == 4
+        assert ws_connections == 1
         assert seen_updates[3]["aura_force_respond"] is True
         await planner.close()
 
@@ -2909,7 +2959,7 @@ async def test_push_video_frame_two_frame_ring_dedup_lru_and_cleanup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry() -> None:
+async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_no_retry() -> None:
     from mysky.protocol import FrameRecord
 
     ws_connections = 0
@@ -2921,15 +2971,11 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
     async def _audio_handler(ws: Any) -> None:
         nonlocal ws_connections
         ws_connections += 1
-        retry_seen = False
-        last_user_text = ""
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
                 update_msgs.append(msg["session"])
-                eb = msg["session"].get("extra_body") or {}
-                last_user_text = str(eb.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.append":
                 # Mirror real AURA_2 requirement: every append chunk MUST carry video_frames!
@@ -2996,73 +3042,31 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
                             }
                         )
                     )
-                elif mode == "prose_then_retry_ok":
-                    if not retry_seen and msg.get("is_speech") is True:
-                        retry_seen = True
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "conversation.item.input_audio_transcription.completed",
-                                    "transcript": "Click the save button",
-                                }
-                            )
-                        )
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "response.output_audio_transcript.delta",
-                                    "response_id": "resp-prose",
-                                    "delta": "<|respond|>Sure, I will click the save button for you!",
-                                }
-                            )
-                        )
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "response.done",
-                                    "response": {"id": "resp-prose", "status": "completed"},
-                                }
-                            )
-                        )
-                    else:
-                        assert "Goal: Click the save button" in last_user_text
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "response.output_audio_transcript.delta",
-                                    "response_id": "resp-fixed",
-                                    "delta": "<|respond|>move 640.0,120.0\nclick",
-                                }
-                            )
-                        )
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "response.done",
-                                    "response": {"id": "resp-fixed", "status": "completed"},
-                                }
-                            )
-                        )
-                elif mode == "prose_always":
-                    if msg.get("is_speech") is True:
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "conversation.item.input_audio_transcription.completed",
-                                    "transcript": "Say hi",
-                                }
-                            )
-                        )
+                elif mode == "prose_unparseable":
                     await ws.send(
                         json.dumps(
                             {
-                                "type": "response.output_audio_transcript.delta",
-                                "delta": "<|respond|>Hello there!",
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "Click the save button",
                             }
                         )
                     )
                     await ws.send(
-                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
+                        json.dumps(
+                            {
+                                "type": "response.output_audio_transcript.delta",
+                                "response_id": "resp-prose",
+                                "delta": "<|respond|>Sure, I will click the save button for you!",
+                            }
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.done",
+                                "response": {"id": "resp-prose", "status": "completed"},
+                            }
+                        )
                     )
                 elif mode == "audio_leak":
                     await ws.send(
@@ -3158,35 +3162,29 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
         assert r_sil.action.reason == "duplex_silent_gate"
         assert ws_connections == 1
 
-        # 4) Stage-1 natural-language prose -> 1 automatic retry on SAME persistent WS -> CLICK(640, 120)
-        scenario[0] = "prose_then_retry_ok"
-        t_fix, r_fix = await planner.stream_audio_turn(
-            TurnContext("s-aud", 1, 4, "", frame_now), pcm16=b"\x01\x02" * 600
-        )
-        assert t_fix == "Click the save button"
-        assert r_fix is not None and r_fix.action.kind is ActionKind.CLICK
-        assert r_fix.action.target is not None
-        assert (r_fix.action.target.x, r_fix.action.target.y) == (640, 120)
-        assert ws_connections == 1
-
-        # 5) Stage-1 prose still unparseable after retry -> preserves transcript and returns None
-        scenario[0] = "prose_always"
+        # 4) Stage-1 unparseable prose -> returns (transcript, None) in 1 WS turn (no 2nd retry turn)
+        commits_before_prose = len(commit_msgs)
+        scenario[0] = "prose_unparseable"
         t_prose, r_prose = await planner.stream_audio_turn(
-            TurnContext("s-aud", 1, 5, "", frame_now), pcm16=b"\x01\x02" * 600
+            TurnContext("s-aud", 1, 4, "", frame_now, utterance_id="utt-prose"),
+            pcm16=b"\x01\x02" * 600,
         )
-        assert t_prose == "Say hi"
+        assert t_prose == "Click the save button"
         assert r_prose is None
+        assert len(commit_msgs) == commits_before_prose + 1
+        assert planner.utterance_cache.get("s-aud", 1, "utt-prose") == "Click the save button"
+        assert planner._sessions["s-aud"].last_goal == "Open Safari"
         assert ws_connections == 1
 
-        # 6) Runtime zero-audio output guard still fails closed in stream_audio_turn
+        # 5) Runtime zero-audio output guard still fails closed in stream_audio_turn
         scenario[0] = "audio_leak"
         with pytest.raises(PlannerError, match="unexpected audio"):
             await planner.stream_audio_turn(
-                TurnContext("s-aud", 1, 6, "", frame_now), pcm16=b"\x01\x02" * 600
+                TurnContext("s-aud", 1, 5, "", frame_now), pcm16=b"\x01\x02" * 600
             )
         await planner.close()
 
-        # 7) Backward-compatible action_format="json" in stream_audio_turn
+        # 6) Backward-compatible action_format="json" in stream_audio_turn
         json_planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
@@ -3204,32 +3202,31 @@ async def test_stream_audio_turn_chunking_video_frames_stage0_stage1_and_retry()
 
 
 @pytest.mark.asyncio
-async def test_p1_1_single_mode_steering_forces_respond_and_retries_silent_with_history() -> None:
-    """P1-1: live steering with prior mutating history forces aura_force_respond=True and retries silence."""
+async def test_steering_forces_respond_and_silent_returns_noop_without_retry() -> None:
+    """Live steering forces aura_force_respond=True, while silence returns NOOP in 1 turn without eviction."""
     seen_updates: list[dict[str, Any]] = []
+    ws_connections = 0
     commit_count = 0
 
     async def _steer_handler(ws: Any) -> None:
-        nonlocal commit_count
-        last_user_text = ""
+        nonlocal ws_connections, commit_count
+        ws_connections += 1
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
             if mtype == "session.update":
                 eb = msg["session"].get("extra_body") or {}
                 seen_updates.append(eb)
-                last_user_text = str(eb.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
             elif mtype == "input_audio_buffer.commit":
                 commit_count += 1
                 if commit_count == 1:
                     delta = "<|respond|>move 500,500\nclick"
                 elif commit_count == 2:
-                    # Simulate model erroneously emitting silence on steered turn despite progress
+                    # Steered turn returns silence: must return NOOP directly without retry/eviction.
                     await ws.send(json.dumps({"type": "response.listen"}))
                     continue
                 else:
-                    assert "has NOT been executed yet" in last_user_text
                     delta = "<|respond|>press enter\ntext 第二行测试内容"
                 await ws.send(
                     json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
@@ -3257,7 +3254,8 @@ async def test_p1_1_single_mode_steering_forces_respond_and_retries_silent_with_
         assert r1.action.kind is ActionKind.CLICK
 
         # Mid-task live steering with existing mutating progress and settings.force_respond=False:
-        # must force aura_force_respond=True, include Action required in delta prompt, and retry silence.
+        # forces aura_force_respond=True, includes Action required in delta prompt, and returns
+        # NOOP(duplex_silent_gate) directly in 1 turn if model emits silence (no eviction/retry).
         r2 = await planner.plan(
             TurnContext(
                 "s-steer-p1",
@@ -3269,15 +3267,32 @@ async def test_p1_1_single_mode_steering_forces_respond_and_retries_silent_with_
                 steering_text="换行并继续输入 第二行测试内容",
             )
         )
-        assert r2.action.kind is ActionKind.HOTKEY
-        assert r2.action.keys == ("enter",)
+        assert r2.action.kind is ActionKind.NOOP
+        assert r2.action.reason == "duplex_silent_gate"
+        assert commit_count == 2
+        assert ws_connections == 1
+
+        # Next steered turn reuses the exact same persistent WS and executes cleanly.
+        r3 = await planner.plan(
+            TurnContext(
+                "s-steer-p1",
+                1,
+                3,
+                "Write line 1 | 换行并继续输入 第二行测试内容",
+                frame,
+                history=prior_receipt,
+                steering_text="换行并继续输入 第二行测试内容",
+            )
+        )
+        assert r3.action.kind is ActionKind.HOTKEY
+        assert r3.action.keys == ("enter",)
         await planner.close()
 
     assert commit_count == 3
+    assert ws_connections == 1
     assert seen_updates[1]["aura_force_respond"] is True
     assert "Do NOT output <|silent|>" in seen_updates[1]["aura_user_text"]
     assert seen_updates[2]["aura_force_respond"] is True
-    assert "has NOT been executed yet" in seen_updates[2]["aura_user_text"]
 
 
 @pytest.mark.asyncio

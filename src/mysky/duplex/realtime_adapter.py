@@ -99,34 +99,6 @@ _RESPONSE_BOUND_EVENTS: frozenset[str] = (
     | _FAILED_EVENTS
 )
 
-_SILENT_RETRY_NOTE = (
-    "Previous turn returned silence while this explicit user goal still has "
-    "zero completed actions. Do NOT output <|silent|>. Output exactly one "
-    "valid mysky.v1 JSON action now (use open_app with a canonical app name "
-    "or https://... URL if the target is not visible, or ask if impossible)."
-)
-
-_SKYDIVE_SILENT_RETRY_NOTE = (
-    "Previous turn returned silence while this explicit user goal still has "
-    "zero completed actions. Do NOT output <|silent|>. Output valid Skydive-17 "
-    "command line(s) only (e.g. `move 420,310\\nclick`, `hold cmd\\npress t\\nrelease` "
-    "or address bar for a website in a foreground browser, or "
-    "`hotkey spotlight\\nsleep 300\\ntext <app>\\npress enter` ONLY for a native "
-    "desktop app), with no JSON."
-)
-
-_STEER_SILENT_RETRY_NOTE = (
-    "Previous turn returned silence while a new [Live user steering] instruction "
-    "has NOT been executed yet. Do NOT output <|silent|>. Output exactly one "
-    "valid mysky.v1 JSON action now to execute the latest steering instruction."
-)
-
-_SKYDIVE_STEER_SILENT_RETRY_NOTE = (
-    "Previous turn returned silence while a new [Live user steering] instruction "
-    "has NOT been executed yet. Do NOT output <|silent|>. Execute the latest "
-    "steering instruction now using valid Skydive-17 command line(s) only, with no JSON."
-)
-
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
 
 
@@ -1245,15 +1217,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if self._uses_skydive_17():
             return (
                 f"Previous output failed Skydive-17 validation ({exc}). "
-                "Output ONLY valid Skydive-17 command line(s) with integer coordinates in "
-                "[0, 1000] (always `move X,Y` before `click`/`drag`), zero JSON and zero prose. "
-                "If the goal is already completed on the current screen, output ONLY `stop`."
+                "Output ONLY valid Skydive-17 command line(s) (or `stop` if done)."
             )
         return (
             f"Previous output failed schema validation ({exc}). "
-            "Respond with ONLY one valid mysky.v1 JSON action object using integer "
-            "coordinates in [0, 1000]. "
-            'If the goal is already completed on the current screen, output {"action": "done"}.'
+            "Output ONLY one valid mysky.v1 JSON action object."
         )
 
     async def _execute_audio_stream_ws_turn(
@@ -1420,11 +1388,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
         if ctx.utterance_id:
             self.utterance_cache.put(ctx.session_id, ctx.revision, ctx.utterance_id, transcript)
 
-        def _mark_goal_sent() -> None:
-            cur_sess = self._sessions.get(sid)
-            if cur_sess is not None and not cur_sess.closed:
-                cur_sess.last_goal = transcript
-
         cleaned_text = strip_duplex_control_tags(raw_text)
         if is_silent_output(cleaned_text):
             return (
@@ -1442,84 +1405,22 @@ class RealtimeDuplexPlanner(VisionPlanner):
                 platform_os=ctx.platform_os,
                 initial_pos=ctx.last_pointer_coord,
             )
-            _mark_goal_sent()
-            return transcript, self._make_result(action, t0=t0, raw_text=raw_text)
-        except ProtocolError as exc:
-            retry_note = self._parse_retry_note(exc)
-            retry_ctx = _build_retry_ctx(
-                ctx,
-                retry_note=retry_note,
-                effective_goal=transcript,
-                drop_audio=True,
-            )
-            retry_raw, _ = await self._run_realtime_turn(retry_ctx, force_respond=True)
-            retry_cleaned = strip_duplex_control_tags(retry_raw)
-            if is_silent_output(retry_cleaned):
-                return (
-                    transcript,
-                    self._make_result(
-                        DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
-                        t0=t0,
-                        raw_text=retry_raw,
-                    ),
-                )
-            try:
-                retry_action = self._parse_single_action(
-                    retry_cleaned,
-                    platform_os=ctx.platform_os,
-                    initial_pos=ctx.last_pointer_coord,
-                )
-            except ProtocolError:
-                return transcript, None
-            return transcript, self._make_result(retry_action, t0=t0, raw_text=retry_raw)
-
-    def _resolve_silent_turn(
-        self,
-        ctx: TurnContext,
-        *,
-        effective_goal: str,
-        steering: str,
-        is_passive_only: bool,
-        has_progress: bool,
-        has_asr: bool,
-        silent_retried: bool,
-    ) -> TurnContext | None:
-        """Return a retry `TurnContext` when an explicit active turn silenced unexpectedly, else None."""
-        if is_passive_only:
-            return None
-        explicit_active_goal = bool(steering) or (ctx.step >= 1 and bool(effective_goal))
-        if not explicit_active_goal:
-            return None
-        if (not has_progress or bool(steering)) and not silent_retried:
-            if steering:
-                retry_note = (
-                    _SKYDIVE_STEER_SILENT_RETRY_NOTE
-                    if self._uses_skydive_17()
-                    else _STEER_SILENT_RETRY_NOTE
-                )
-            else:
-                retry_note = (
-                    _SKYDIVE_SILENT_RETRY_NOTE if self._uses_skydive_17() else _SILENT_RETRY_NOTE
-                )
-            return _build_retry_ctx(
-                ctx,
-                retry_note=retry_note,
-                effective_goal=effective_goal,
-                drop_audio=has_asr,
-            )
-        return None
+        except ProtocolError:
+            return transcript, None
+        cur_sess = self._sessions.get(sid)
+        if cur_sess is not None and not cur_sess.closed:
+            cur_sess.last_goal = transcript
+        return transcript, self._make_result(action, t0=t0, raw_text=raw_text)
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
         max_parse_retries = max(0, self.settings.max_parse_retries)
         steering = ctx.steering_text.strip()
         is_passive_only = bool(ctx.passive_frame and not steering)
-        has_progress = _has_succeeded_mutating_history(ctx.history)
         turn_ctx = ctx
         latest_asr = ""
         last_exc: ProtocolError | None = None
         parse_attempts = 0
-        silent_retried = False
         force_respond_override: bool | None = (
             False if is_passive_only else (True if steering else None)
         )
@@ -1535,21 +1436,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
 
             cleaned_text = strip_duplex_control_tags(raw_text)
             if is_silent_output(cleaned_text):
-                retry_ctx = self._resolve_silent_turn(
-                    ctx,
-                    effective_goal=effective_goal,
-                    steering=steering,
-                    is_passive_only=is_passive_only,
-                    has_progress=has_progress,
-                    has_asr=has_asr,
-                    silent_retried=silent_retried,
-                )
-                if retry_ctx is not None:
-                    self._evict_session_sync(ctx.session_id)
-                    silent_retried = True
-                    force_respond_override = True
-                    turn_ctx = retry_ctx
-                    continue
                 return self._make_result(
                     DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
                     t0=t0,

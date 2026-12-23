@@ -279,10 +279,6 @@ class _GoalLoopState:
     consecutive_static_waits: int = 0
     last_static_wait_digest: str = ""
     wait_screen_changed: bool = False
-    succeeded_mutating_steps: int = 0
-    last_mutating_frame_digest: str = ""
-    last_mutating_window_key: tuple[str, str, str, str] | None = None
-    observed_visual_progress: bool = False
     title_reobserve_count: int = 0
     force_reobserve: bool = False
     post_open_app_settle: bool = False
@@ -2150,9 +2146,6 @@ class MySkyController:
         state.consecutive_noops = 0
         state.consecutive_static_waits = 0
         state.last_static_wait_digest = ""
-        state.last_mutating_frame_digest = ""
-        state.last_mutating_window_key = None
-        state.observed_visual_progress = False
         state.title_reobserve_count = 0
         state.reobserve_identity = None
         state.force_reobserve = True
@@ -2384,9 +2377,6 @@ class MySkyController:
         state.consecutive_noops = 0
         state.consecutive_static_waits = 0
         state.last_static_wait_digest = ""
-        state.last_mutating_frame_digest = ""
-        state.last_mutating_window_key = None
-        state.observed_visual_progress = False
         state.title_reobserve_count = 0
         state.reobserve_identity = None
         state.force_reobserve = True
@@ -2701,7 +2691,6 @@ class MySkyController:
                     continue
                 state.last_pushed_digest = frame.digest
                 state.wait_screen_changed = True
-                self._update_visual_progress(state, frame)
                 await self._ws_send_json(
                     ws,
                     state,
@@ -2996,7 +2985,6 @@ class MySkyController:
 
             if wait_start_digest and frame.digest != wait_start_digest:
                 state.wait_screen_changed = True
-            self._update_visual_progress(state, frame)
 
             if (deadline - asyncio.get_running_loop().time()) < self._MIN_PASSIVE_WAIT_BUDGET_S:
                 continue
@@ -3282,21 +3270,6 @@ class MySkyController:
                 },
             )
 
-    @staticmethod
-    def _frame_progress_key(frame: FrameRecord) -> tuple[str, str, str, str]:
-        return (frame.window_id, frame.window_app, frame.window_owner, frame.window_title)
-
-    @classmethod
-    def _update_visual_progress(cls, state: _GoalLoopState, frame: FrameRecord) -> None:
-        """Mark visual progress once a post-action frame changes pixels or foreground window."""
-        if state.observed_visual_progress or not state.last_mutating_frame_digest:
-            return
-        if (frame.digest and frame.digest != state.last_mutating_frame_digest) or (
-            state.last_mutating_window_key is not None
-            and cls._frame_progress_key(frame) != state.last_mutating_window_key
-        ):
-            state.observed_visual_progress = True
-
     def _handle_noop_outcome(
         self,
         state: _GoalLoopState,
@@ -3305,9 +3278,8 @@ class MySkyController:
         receipt: ExecutionReceipt,
         *,
         frame_digest: str = "",
-        frame_window_key: tuple[str, str, str, str] | None = None,
     ) -> ControllerRunSummary | None:
-        """Update consecutive-NOOP / static-WAIT / progress counters and settle cleanly."""
+        """Update consecutive-NOOP / static-WAIT safety caps and stop honestly on stall."""
         if action.kind is ActionKind.WAIT:
             state.consecutive_noops = 0
             prefetched = state.prefetched_proposal
@@ -3334,15 +3306,12 @@ class MySkyController:
                     state.last_static_wait_digest = frame_digest
                     state.consecutive_static_waits = 1
                 if state.consecutive_static_waits >= self._STATIC_WAIT_SETTLE_LIMIT:
-                    made_progress = (
-                        state.succeeded_mutating_steps > 0 and state.observed_visual_progress
-                    )
                     return ControllerRunSummary(
                         goal=state.goal,
-                        completed=made_progress,
+                        completed=False,
                         steps=step,
                         revision=state.revision,
-                        reason="wait_settled" if made_progress else "wait_without_progress",
+                        reason="wait_without_progress",
                         receipts=state.receipts,
                     )
             else:
@@ -3354,12 +3323,6 @@ class MySkyController:
             state.consecutive_noops = 0
             state.consecutive_static_waits = 0
             state.last_static_wait_digest = ""
-            if receipt.ok and action.kind is not ActionKind.ANNOTATE:
-                state.succeeded_mutating_steps += 1
-                if frame_digest:
-                    state.last_mutating_frame_digest = frame_digest
-                    state.last_mutating_window_key = frame_window_key
-                    state.observed_visual_progress = False
             return None
 
         state.consecutive_static_waits = 0
@@ -3368,12 +3331,9 @@ class MySkyController:
         if state.consecutive_noops < self.settings.safety.noop_settle_limit:
             return None
 
-        made_progress = state.succeeded_mutating_steps > 0 and state.observed_visual_progress
         raw_reason = (action.reason or "").strip()
         norm_reason = raw_reason.lower()
-        if made_progress:
-            final_reason = raw_reason or "noop_settled"
-        elif norm_reason == "duplex_silent_gate":
+        if norm_reason == "duplex_silent_gate":
             final_reason = "duplex_silent_no_progress"
         elif norm_reason in self._ZERO_PROGRESS_GENERIC_NOOP_REASONS:
             final_reason = "noop_without_progress"
@@ -3381,7 +3341,7 @@ class MySkyController:
             final_reason = raw_reason
         return ControllerRunSummary(
             goal=state.goal,
-            completed=made_progress,
+            completed=False,
             steps=step,
             revision=state.revision,
             reason=final_reason,
@@ -3449,7 +3409,6 @@ class MySkyController:
                             frame, action_id, action = state.prefetched_proposal
                             state.prefetched_proposal = None
                             state.wait_screen_changed = False
-                            self._update_visual_progress(state, frame)
                         else:
                             (
                                 obs_frame,
@@ -3463,7 +3422,6 @@ class MySkyController:
                             assert obs_frame is not None
                             frame = obs_frame
                             state.wait_screen_changed = False
-                            self._update_visual_progress(state, frame)
 
                             (
                                 proposal,
@@ -3523,7 +3481,6 @@ class MySkyController:
                             action,
                             dispatched.receipt,
                             frame_digest=frame.digest,
-                            frame_window_key=self._frame_progress_key(frame),
                         )
                         if noop_summary is not None:
                             if (

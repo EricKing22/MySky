@@ -4560,8 +4560,8 @@ async def test_realtime_duplex_planner_ax_tree_persistent_and_isolation() -> Non
             )
             assert res4.action.kind == ActionKind.DONE
 
-            # Turn 5: native audio stream keeps aura_user_text == "" to preserve live ASR,
-            # while parse-retry turn includes AX tree for exact grounding.
+            # Turn 5: native audio stream keeps aura_user_text == "" to preserve live ASR;
+            # invalid action output returns (transcript, None) in 1 WS turn without a hidden retry.
             pcm_speech = (b"\x00\x20\x00\xe0") * 400
             transcript, res5 = await planner.stream_audio_turn(
                 TurnContext(
@@ -4576,7 +4576,22 @@ async def test_realtime_duplex_planner_ax_tree_persistent_and_isolation() -> Non
                 sample_rate_hz=16000,
             )
             assert transcript == "Click Confirm"
-            assert res5 is not None and res5.action.target == NormCoord(610, 410)
+            assert res5 is None
+            assert len(seen_updates) == 5
+
+            # Turn 6: subsequent plan() turn with ax_audio includes the AX tree and grounds cleanly.
+            res6 = await planner.plan(
+                TurnContext(
+                    session_id="s-ax-1",
+                    revision=1,
+                    step=6,
+                    goal=transcript,
+                    frame=replace(base_frame, frame_seq=5, digest="f5", ax_tree=ax_audio),
+                    platform_os="macos",
+                )
+            )
+            assert res6.action.kind == ActionKind.CLICK
+            assert res6.action.target == NormCoord(610, 410)
         finally:
             await planner.close()
 
@@ -4781,7 +4796,7 @@ async def test_controller_gateway_realtime_duplex_ax_tree_e2e_and_server_toggle(
 
 
 @pytest.mark.asyncio
-async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_sanitization() -> None:
+async def test_stream_frame_supersedes_stale_active_ax_on_voice_turn_and_sanitization() -> None:
     import websockets
 
     from mysky.config import DuplexSettings
@@ -4802,11 +4817,13 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
         build_skydive_user_prompt(goal="Click", step=1, ax_tree="")
     )
 
-    # 2) Gateway: newer stream frame supersedes stale active frame & AX on audio.commit parse retry;
-    #    subsequent fresh active frame restores fresh AX.
+    # 2) Gateway: newer stream frame supersedes stale active frame & AX on audio.commit (no hidden
+    #    parse retry on invalid output); subsequent fresh active frame restores fresh AX on both
+    #    audio.commit and follow-up turn.request.
     seen_texts: list[str] = []
+    speech_outputs = iter(["stop", "INVALID_COMMAND", "INVALID_COMMAND"])
 
-    async def _fake_aura_retry(ws: Any) -> None:
+    async def _fake_aura_voice(ws: Any) -> None:
         async for raw in ws:
             msg = json.loads(raw)
             mtype = msg.get("type")
@@ -4834,7 +4851,7 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                             }
                         )
                     )
-                    out = "INVALID_COMMAND"
+                    out = next(speech_outputs)
                 else:
                     out = "stop"
                 await ws.send(json.dumps({"type": "response.text.delta", "delta": out}))
@@ -4842,7 +4859,7 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                     json.dumps({"type": "response.done", "response": {"status": "completed"}})
                 )
 
-    async with websockets.serve(_fake_aura_retry, "127.0.0.1", 0) as aura_srv:
+    async with websockets.serve(_fake_aura_voice, "127.0.0.1", 0) as aura_srv:
         aura_port = aura_srv.sockets[0].getsockname()[1]
         d_cfg = DuplexSettings(
             ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
@@ -4853,6 +4870,19 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
             force_respond=True,
         )
         planner = RealtimeDuplexPlanner(d_cfg)
+        captured_audio_ctxs: list[TurnContext] = []
+        orig_stream_audio = planner.stream_audio_turn
+
+        async def _spy_stream_audio(
+            ctx: TurnContext,
+            *,
+            pcm16: bytes,
+            sample_rate_hz: int = 16000,
+        ) -> tuple[str, PlannerResult | None]:
+            captured_audio_ctxs.append(ctx)
+            return await orig_stream_audio(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
+
+        planner.stream_audio_turn = _spy_stream_audio  # type: ignore[method-assign]
         app = create_gateway_app(
             AppSettings(ax_tree=AxTreeSettings(enabled=True), duplex=d_cfg), planner=planner
         )
@@ -4913,7 +4943,7 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                 ack2 = json.loads(await ws.recv())
                 assert ack2["type"] == "frame.ack" and not ack2.get("dropped")
 
-                # Voice barge-in with parse retry must pick seq=2 stream frame and emit ZERO OLD_TAG_114.
+                # Voice barge-in with direct action picks seq=2 stream frame (zero OLD_TAG_114).
                 await ws.send(json.dumps({"type": "goal.barge_in", "revision": 1}))
                 assert json.loads(await ws.recv())["type"] == "goal.barge_in.ack"
                 await ws.send(
@@ -4940,13 +4970,47 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                 )
                 tf1 = json.loads(await ws.recv())
                 prop1 = json.loads(await ws.recv())
-                assert tf1["type"] == "transcript.final" and prop1["type"] == "action.proposal"
-                assert prop1["frame_seq"] == 2
-                assert len(seen_texts) == 2 and seen_texts[0] == ""
-                assert "OLD_TAG_114" not in seen_texts[1]
-                assert "Foreground window: Browser" in seen_texts[1]
+                assert tf1["type"] == "transcript.final" and tf1["applied_steer"] is True
+                assert prop1["type"] == "action.proposal" and prop1["frame_seq"] == 2
+                assert seen_texts == [""]
+                assert captured_audio_ctxs[0].frame.frame_seq == 2
+                assert captured_audio_ctxs[0].frame.window_title == "Browser"
+                assert captured_audio_ctxs[0].frame.ax_tree == ""
+                assert "OLD_TAG_114" not in captured_audio_ctxs[0].frame.ax_tree
 
-                # Subsequent fresh active Browser frame (seq=3) restores fresh NEW_TAG_772 AX.
+                # Unparseable voice output returns transcript.final in 1 WS turn (no hidden retry).
+                seen_texts.clear()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "audio.chunk",
+                            "revision": 1,
+                            "pcm16_b64": base64.b64encode(b"\x11\x22" * 4000).decode("ascii"),
+                            "sample_rate": 16000,
+                            "utterance_id": "u2",
+                        }
+                    )
+                )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "audio.commit",
+                            "revision": 1,
+                            "auto_plan": True,
+                            "auto_steer": True,
+                            "utterance_id": "u2",
+                        }
+                    )
+                )
+                tf2 = json.loads(await ws.recv())
+                assert tf2["type"] == "transcript.final" and tf2["applied_steer"] is True
+                assert seen_texts == [""]
+                assert captured_audio_ctxs[1].frame.frame_seq == 2
+                assert captured_audio_ctxs[1].frame.window_title == "Browser"
+                assert captured_audio_ctxs[1].frame.ax_tree == ""
+
+                # Subsequent fresh active Browser frame (seq=3) restores fresh NEW_TAG_772 AX on
+                # both audio.commit (1 WS turn, no hidden retry) and the follow-up turn.request.
                 seen_texts.clear()
                 await ws.send(
                     json.dumps(
@@ -4973,7 +5037,7 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                             "revision": 1,
                             "pcm16_b64": base64.b64encode(b"\x11\x22" * 4000).decode("ascii"),
                             "sample_rate": 16000,
-                            "utterance_id": "u2",
+                            "utterance_id": "u3",
                         }
                     )
                 )
@@ -4984,15 +5048,22 @@ async def test_stream_frame_supersedes_stale_active_ax_on_voice_retry_and_saniti
                             "revision": 1,
                             "auto_plan": True,
                             "auto_steer": True,
-                            "utterance_id": "u2",
+                            "utterance_id": "u3",
                         }
                     )
                 )
-                tf2 = json.loads(await ws.recv())
+                tf3 = json.loads(await ws.recv())
+                assert tf3["type"] == "transcript.final" and tf3["applied_steer"] is True
+                assert seen_texts == [""]
+                assert captured_audio_ctxs[2].frame.frame_seq == 3
+                assert "NEW_TAG_772" in captured_audio_ctxs[2].frame.ax_tree
+                assert "OLD_TAG_114" not in captured_audio_ctxs[2].frame.ax_tree
+
+                await ws.send(json.dumps({"type": "turn.request", "revision": 1, "frame_seq": 3}))
                 prop2 = json.loads(await ws.recv())
-                assert tf2["type"] == "transcript.final" and prop2["type"] == "action.proposal"
-                assert prop2["frame_seq"] == 3
+                assert prop2["type"] == "action.proposal" and prop2["frame_seq"] == 3
                 assert len(seen_texts) == 2 and seen_texts[0] == ""
+                assert "Foreground window: Browser" in seen_texts[1]
                 assert "NEW_TAG_772" in seen_texts[1] and "OLD_TAG_114" not in seen_texts[1]
         finally:
             srv.should_exit = True
