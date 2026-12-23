@@ -60,6 +60,7 @@ _MACOS_MODERN_MAJOR_VERSION = 15
 _MACOS_MSS_SLOW_FALLBACK_S = 2.0
 _MACOS_SCREENCAPTURE_TIMEOUT_S = 5
 _MACOS_FLOATING_OVERLAY_MIN_LAYER = 1000
+_MACOS_CURSOR_WINDOW_MIN_LAYER = 2147483630
 _CG_BITMAP_BYTE_ORDER_MASK = 0x7000
 _CG_BITMAP_BYTE_ORDER_DEFAULT = 0x0000
 _CG_BITMAP_BYTE_ORDER_32_LITTLE = 0x2000
@@ -265,6 +266,24 @@ def _macos_cgimage_raw_rgb_mode(bitmap_info: int, bpc: int, bpp: int) -> str | N
         if alpha in _CG_ALPHA_LAST_MODES:
             return "RGBX"
     return None
+
+
+def _macos_cursor_window_level(quartz_mod: Any) -> int:
+    """Return macOS Window Server cursor layer (`kCGCursorWindowLevelKey`, fallback `2147483630`)."""
+    level_fn = getattr(quartz_mod, "CGWindowLevelForKey", None)
+    cursor_key = getattr(quartz_mod, "kCGCursorWindowLevelKey", None)
+    if callable(level_fn) and cursor_key is not None and not isinstance(cursor_key, bool):
+        try:
+            level = level_fn(cursor_key)
+        except Exception:
+            return _MACOS_CURSOR_WINDOW_MIN_LAYER
+        if (
+            not isinstance(level, bool)
+            and isinstance(level, int)
+            and level > _MACOS_FLOATING_OVERLAY_MIN_LAYER
+        ):
+            return level
+    return _MACOS_CURSOR_WINDOW_MIN_LAYER
 
 
 def _should_avoid_macos_appkit() -> bool:
@@ -1074,6 +1093,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             if not raw_windows:
                 return None, "unavailable"
 
+            cursor_level = _macos_cursor_window_level(Quartz)
             keep_wids: list[int] = []
             excluded_count = 0
             for entry in raw_windows:
@@ -1092,6 +1112,10 @@ class LocalDesktopRuntime(DesktopRuntime):
                     and layer_int >= _MACOS_FLOATING_OVERLAY_MIN_LAYER
                 ):
                     excluded_count += 1
+                    continue
+                # Omit macOS Window Server cursor sprites so model frames match cursor-free
+                # `screencapture -x` captures without counting them as MySky overlays.
+                if layer_int >= cursor_level:
                     continue
                 keep_wids.append(wid)
 

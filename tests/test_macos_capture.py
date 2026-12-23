@@ -1305,6 +1305,18 @@ def test_macos_capture_excludes_mysky_overlays_via_quartz_and_falls_back_cleanly
 
     window_list: list[dict[str, Any]] = [
         {
+            "kCGWindowNumber": 6,
+            "kCGWindowOwnerPID": 1,
+            "kCGWindowOwnerName": "Window Server",
+            "kCGWindowLayer": 2147483630,
+        },  # System cursor sprite (omit without incrementing excluded_count!)
+        {
+            "kCGWindowNumber": 27960,
+            "kCGWindowOwnerPID": 1,
+            "kCGWindowOwnerName": "Window Server",
+            "kCGWindowLayer": 2147483631,
+        },  # Max cursor plane sprite (omit!)
+        {
             "kCGWindowNumber": 1001,
             "kCGWindowOwnerPID": 777,
             "kCGWindowLayer": 1001,
@@ -1337,6 +1349,8 @@ def test_macos_capture_excludes_mysky_overlays_via_quartz_and_falls_back_cleanly
         kCGWindowListOptionOnScreenOnly=1,
         kCGNullWindowID=0,
         kCGWindowImageDefault=0,
+        kCGCursorWindowLevelKey=19,
+        CGWindowLevelForKey=lambda key: 2147483630 if key == 19 else 0,
         CGGetActiveDisplayList=lambda _n, _d, _c: (0, [42], 1),
         CGMainDisplayID=lambda: 42,
         CGDisplayBounds=lambda did: display_rect if did == 42 else None,
@@ -1440,3 +1454,51 @@ def test_macos_capture_env_exclude_pid_prunes_dead_pid(monkeypatch: pytest.Monke
     monkeypatch.setattr(desktop_mod, "_pid_is_alive", lambda _pid: False)
     assert rt._active_macos_capture_exclusions() == (frozenset(), frozenset())
     assert rt._env_exclude_pid is None
+
+
+def test_macos_cursor_window_level_resolution_and_fallbacks() -> None:
+    fallback = desktop_mod._MACOS_CURSOR_WINDOW_MIN_LAYER
+    assert fallback == 2147483630
+
+    # Dynamic CoreGraphics cursor level (> floating overlay threshold) is honored.
+    assert (
+        desktop_mod._macos_cursor_window_level(
+            SimpleNamespace(
+                kCGCursorWindowLevelKey=19,
+                CGWindowLevelForKey=lambda key: 2147483620 if key == 19 else 0,
+            )
+        )
+        == 2147483620
+    )
+
+    # Missing symbols, exceptions, booleans, or too-low values safely fall back to 2147483630.
+    assert desktop_mod._macos_cursor_window_level(SimpleNamespace()) == fallback
+    assert (
+        desktop_mod._macos_cursor_window_level(
+            SimpleNamespace(
+                kCGCursorWindowLevelKey=True,
+                CGWindowLevelForKey=lambda _k: 2147483600,
+            )
+        )
+        == fallback
+    )
+    for bad_level in (True, 0, -5, 1000, "2147483630", None):
+        assert (
+            desktop_mod._macos_cursor_window_level(
+                SimpleNamespace(
+                    kCGCursorWindowLevelKey=19,
+                    CGWindowLevelForKey=lambda _k, val=bad_level: val,
+                )
+            )
+            == fallback
+        )
+
+    def _boom(_k: Any) -> int:
+        raise RuntimeError("quartz lookup failed")
+
+    assert (
+        desktop_mod._macos_cursor_window_level(
+            SimpleNamespace(kCGCursorWindowLevelKey=19, CGWindowLevelForKey=_boom)
+        )
+        == fallback
+    )
