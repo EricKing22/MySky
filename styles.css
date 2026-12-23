@@ -225,7 +225,7 @@ code, pre, kbd {
 .hero {
   position: relative;
   overflow: hidden;
-  padding: 24px 0 36px;
+  padding: 18px 0 32px;
   background: linear-gradient(180deg, #f3faf8 0%, #f8fbfc 36%, #fafbfc 100%);
 }
 
@@ -278,7 +278,7 @@ code, pre, kbd {
 
 .hero-title {
   font-family: var(--font-display);
-  font-size: clamp(2.4rem, 4.4vw, 3.4rem);
+  font-size: clamp(2.25rem, 4vw, 3.1rem);
   font-weight: 900;
   letter-spacing: -0.04em;
   line-height: 1.04;
@@ -288,12 +288,12 @@ code, pre, kbd {
 
 .hero-tagline {
   font-family: var(--font-display);
-  font-size: clamp(1.08rem, 1.85vw, 1.42rem);
+  font-size: clamp(1.02rem, 1.65vw, 1.3rem);
   font-weight: 700;
   letter-spacing: -0.02em;
-  line-height: 1.35;
+  line-height: 1.32;
   color: var(--ink);
-  margin-top: 8px;
+  margin-top: 6px;
 }
 
 .tagline-line {
@@ -316,11 +316,41 @@ code, pre, kbd {
 }
 
 .hero-actions {
-  margin-top: 16px;
+  margin-top: 12px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 10px;
+}
+
+.hero-video-sub {
+  margin: 14px auto 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+.hero-video-sub strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.hero-video-sub-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--emerald-bright);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  flex-shrink: 0;
+}
+
+.hero-video-sub-sep {
+  color: var(--ink-3);
 }
 
 .btn {
@@ -404,8 +434,8 @@ code, pre, kbd {
 
 /* Clean 16:9 Video Stage (Hero & Demo Tabs) */
 .video-shell {
-  margin: 22px auto 0;
-  max-width: 960px;
+  margin: 10px auto 0;
+  max-width: 900px;
   border-radius: 20px;
   background: var(--obsidian);
   border: 1px solid rgba(52, 211, 153, 0.22);

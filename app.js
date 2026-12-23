@@ -19,7 +19,10 @@
       'nav.setup': 'Quick Start',
       'nav.github': 'GitHub',
 
-      'hero.taglineLead': 'Local full-duplex desktop AI — clicks before you finish speaking.',
+      'hero.taglineLead': 'An adapted 9B local full-duplex desktop model.',
+      'hero.taglineAccent': 'Not a cloud API wrapper. Not trained from scratch.',
+      'hero.videoSubLead': 'Acts before you finish speaking',
+      'hero.videoSubNote': '1x real-device demo — clicks mid-sentence (+3.92s early)',
       'hero.ctaDemo': 'More Demos',
       'hero.ctaGithub': 'GitHub',
       'hero.ctaHf': 'Hugging Face',
@@ -231,7 +234,10 @@
       'nav.setup': '快速上手',
       'nav.github': 'GitHub',
 
-      'hero.taglineLead': '本地真全双工桌面 AI — 话音未落，先行出手。',
+      'hero.taglineLead': '把开源 9B 视觉基模改造成本地真全双工',
+      'hero.taglineAccent': '不套云端 API，也不从头硬训。',
+      'hero.videoSubLead': '话音未落，先行出手',
+      'hero.videoSubNote': '真机 1x 实录 — 开口中途即抢先落点（提前 3.92s）',
       'hero.ctaDemo': '更多真机实录',
       'hero.ctaGithub': 'GitHub 源码',
       'hero.ctaHf': 'Hugging Face',
