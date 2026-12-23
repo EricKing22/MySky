@@ -996,8 +996,11 @@ class UiControlHub:
         self._status_seq: int = 0
         self._active_client_req_id: str | None = None
         self._cancelled_req_ids: collections.deque[str] = collections.deque(maxlen=64)
-        self._invalidated_utterance_ids: collections.deque[str] = collections.deque(maxlen=128)
-        self._active_partial_utterance_ids: set[str] = set()
+        self._invalidated_partial_keys: collections.deque[tuple[int, str]] = collections.deque(
+            maxlen=128
+        )
+        self._invalidated_legacy_uids: collections.deque[str] = collections.deque(maxlen=128)
+        self._active_partial_keys: set[tuple[int, str, str]] = set()
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
         self._audio_clients: dict[Any, _AudioClientState] = {}
@@ -1035,10 +1038,76 @@ class UiControlHub:
     def stop_epoch(self) -> int:
         return self._stop_epoch
 
-    def _invalidate_utterance_id(self, uid: str) -> None:
-        clean = (uid or "").strip()[:64]
-        if clean and clean not in self._invalidated_utterance_ids:
-            self._invalidated_utterance_ids.append(clean)
+    @staticmethod
+    def _partial_scope_key(uid: str, audio_session_id: str | None) -> str:
+        clean_uid = (uid or "").strip()[:64]
+        clean_sid = (audio_session_id or "").strip()[:64]
+        return f"{clean_sid}:{clean_uid}" if clean_sid else clean_uid
+
+    def _invalidate_partial_key(self, epoch: int, scoped_key: str, *, legacy_uid: str = "") -> None:
+        clean_key = (scoped_key or "").strip()[:130]
+        if clean_key:
+            entry = (epoch, clean_key)
+            if entry not in self._invalidated_partial_keys:
+                self._invalidated_partial_keys.append(entry)
+        clean_legacy = (legacy_uid or "").strip()[:64]
+        if clean_legacy and clean_legacy not in self._invalidated_legacy_uids:
+            self._invalidated_legacy_uids.append(clean_legacy)
+
+    def _invalidate_active_partials(
+        self,
+        *,
+        epoch: int,
+        utterance_id: str | None = None,
+        audio_session_id: str | None = None,
+        include_legacy_uid: bool = False,
+    ) -> None:
+        active_keys = set(self._active_partial_keys)
+        self._active_partial_keys.clear()
+        for key_epoch, skey, raw_uid in active_keys:
+            self._invalidate_partial_key(
+                key_epoch,
+                skey,
+                legacy_uid=raw_uid if include_legacy_uid or skey == raw_uid else "",
+            )
+            if include_legacy_uid and skey != raw_uid:
+                self._invalidate_partial_key(epoch, raw_uid)
+        ctrl = self._controller
+        if ctrl is not None and hasattr(ctrl, "active_partial_utterance_id"):
+            ctrl_uid = ctrl.active_partial_utterance_id()
+            if ctrl_uid:
+                already_scoped = any(raw_uid == ctrl_uid for _, _, raw_uid in active_keys)
+                if include_legacy_uid or not already_scoped:
+                    self._invalidate_partial_key(epoch, ctrl_uid, legacy_uid=ctrl_uid)
+        clean_uid = (utterance_id or "").strip()[:64]
+        if clean_uid:
+            clean_sid = (audio_session_id or "").strip()[:64]
+            skey = self._partial_scope_key(clean_uid, clean_sid)
+            self._invalidate_partial_key(
+                epoch,
+                skey,
+                legacy_uid=clean_uid if include_legacy_uid or not clean_sid else "",
+            )
+
+    def _is_partial_invalidated(
+        self,
+        uid: str,
+        *,
+        stop_epoch: int | None,
+        audio_session_id: str | None,
+    ) -> bool:
+        clean_sid = (audio_session_id or "").strip()[:64]
+        skey = self._partial_scope_key(uid, clean_sid)
+        if stop_epoch is None and not clean_sid:
+            return (
+                uid in self._invalidated_legacy_uids
+                or (self._stop_epoch, uid) in self._invalidated_partial_keys
+            )
+        if (self._stop_epoch, skey) in self._invalidated_partial_keys:
+            return True
+        if stop_epoch is None and clean_sid:
+            return any(k == skey for _, k in self._invalidated_partial_keys)
+        return False
 
     @contextlib.contextmanager
     def _trace_file_lock(self) -> Iterator[int | None]:
@@ -1601,7 +1670,7 @@ class UiControlHub:
         self._goal = ""
         self._step = 0
         self._active_client_req_id = None
-        self._active_partial_utterance_ids.clear()
+        self._active_partial_keys.clear()
         self._bump_status_seq()
         if active_rec is not None and (task is None or task.done()):
             rec_run_id, rec = active_rec
@@ -2019,16 +2088,9 @@ class UiControlHub:
                 self._cancelled_req_ids.append(clean_cancel_id)
             if self._active_client_req_id != clean_cancel_id:
                 return False
+        old_epoch = self._stop_epoch
         self._stop_epoch += 1
-        active_uids = set(self._active_partial_utterance_ids)
-        self._active_partial_utterance_ids.clear()
-        ctrl = self._controller
-        if ctrl is not None and hasattr(ctrl, "active_partial_utterance_id"):
-            ctrl_uid = ctrl.active_partial_utterance_id()
-            if ctrl_uid:
-                active_uids.add(ctrl_uid)
-        for uid in active_uids:
-            self._invalidate_utterance_id(uid)
+        self._invalidate_active_partials(epoch=old_epoch, include_legacy_uid=True)
         task, had_active, denied_req = self._invalidate_active_sync()
         if task is not None:
             with contextlib.suppress(BaseException):
@@ -2070,9 +2132,10 @@ class UiControlHub:
         run_id: int | None = None,
         reason: str = "error",
         require_run_id: bool = False,
+        utterance_id: str | None = None,
+        audio_session_id: str | None = None,
     ) -> bool:
         """Pin an active barge-in pause (disabling auto-resume) for the matching run."""
-        _ = reason
         ctrl = self._controller
         if ctrl is None or self._state == "idle" or not self._barge_in:
             return False
@@ -2080,10 +2143,23 @@ class UiControlHub:
             return False
         if run_id is not None and run_id != self._run_id:
             return False
+        clean_reason = (reason or "error").strip().lower() or "error"
+        invalidate_partials = clean_reason != "speech"
+        if invalidate_partials:
+            self._invalidate_active_partials(
+                epoch=self._stop_epoch,
+                utterance_id=utterance_id,
+                audio_session_id=audio_session_id,
+            )
         if not self._goal:
             # Never wedge an unpromoted empty `streaming_init` run in held barge-in.
             await self.resume_after_barge_in()
             return False
+        if invalidate_partials:
+            try:
+                return bool(ctrl.hold_barge_in(invalidate_partials=True))
+            except TypeError:
+                return bool(ctrl.hold_barge_in())
         return bool(ctrl.hold_barge_in())
 
     async def resume_after_barge_in(self) -> bool:
@@ -2103,26 +2179,29 @@ class UiControlHub:
         *,
         utterance_id: str,
         stop_epoch: int | None = None,
+        audio_session_id: str | None = None,
     ) -> bool:
         """Forward a live streaming partial utterance for speculative execution (active or idle)."""
         clean = (text or "").strip()
         uid = (utterance_id or "").strip()[:64]
+        clean_sid = (audio_session_id or "").strip()[:64]
         if not clean or not uid:
             return False
-        if uid in self._invalidated_utterance_ids:
-            return False
         if stop_epoch is not None and stop_epoch != self._stop_epoch:
+            return False
+        if self._is_partial_invalidated(uid, stop_epoch=stop_epoch, audio_session_id=clean_sid):
             return False
         ui_cfg = self._store.get()
         if not ui_cfg.act_while_speaking or not ui_cfg.voice_auto_send:
             return False
+        skey = self._partial_scope_key(uid, clean_sid)
         ctrl = self._controller
         if ctrl is not None and self._state != "idle":
             if not self._barge_in:
                 return False
             accepted = ctrl.partial_steer(clean, utterance_id=uid)
             if accepted:
-                self._active_partial_utterance_ids.add(uid)
+                self._active_partial_keys.add((self._stop_epoch, skey, uid))
             return accepted
         epoch_before = self._stop_epoch
         started = await self.start_goal("", start_in_barge_in=True)
@@ -2130,7 +2209,7 @@ class UiControlHub:
             not started
             or self._controller is None
             or self._stop_epoch != epoch_before
-            or uid in self._invalidated_utterance_ids
+            or self._is_partial_invalidated(uid, stop_epoch=stop_epoch, audio_session_id=clean_sid)
         ):
             return False
         live_cfg = self._store.get()
@@ -2139,7 +2218,7 @@ class UiControlHub:
             return False
         accepted = self._controller.partial_steer(clean, utterance_id=uid)
         if accepted:
-            self._active_partial_utterance_ids.add(uid)
+            self._active_partial_keys.add((self._stop_epoch, skey, uid))
         return accepted
 
     async def steer_goal(self, text: str) -> bool:
@@ -2215,7 +2294,7 @@ class UiControlHub:
         self._state = "idle"
         self._barge_in = False
         self._active_client_req_id = None
-        self._active_partial_utterance_ids.clear()
+        self._active_partial_keys.clear()
         self._controller = None
         self._task = None
         self._ready_event = None
@@ -2693,8 +2772,15 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
             if isinstance(raw_stop_epoch, int) and not isinstance(raw_stop_epoch, bool)
             else None
         )
+        raw_sid = msg.get("audio_session_id")
+        audio_session_id = raw_sid.strip()[:64] if isinstance(raw_sid, str) else None
         if text and uid:
-            await ctx.hub.partial_steer(text, utterance_id=uid, stop_epoch=stop_epoch)
+            await ctx.hub.partial_steer(
+                text,
+                utterance_id=uid,
+                stop_epoch=stop_epoch,
+                audio_session_id=audio_session_id or None,
+            )
     elif mtype == "confirm.reply":
         ctx.hub.resolve_confirm(msg.get("request_id"), msg.get("approved"))
     elif mtype == "recording.set":
@@ -3039,6 +3125,7 @@ async def _run_native_audio_loop(
     ctx: _UiAppContext,
     *,
     native_utt_prefix: str = "",
+    audio_session_id: str = "",
     client_state: _AudioClientState | None = None,
 ) -> None:
     """Resilient local VAD loop when upstream `/ws/audio` was unavailable at connect time.
@@ -3061,7 +3148,12 @@ async def _run_native_audio_loop(
     await _send_audio_json(
         ws,
         state.send_lock,
-        {"type": "audio.ready", "sample_rate": sample_rate, "native_audio": True},
+        {
+            "type": "audio.ready",
+            "sample_rate": sample_rate,
+            "native_audio": True,
+            "audio_session_id": audio_session_id or f"as-{secrets.token_hex(4)}",
+        },
     )
     while True:
         pkt = await ws.receive()
@@ -3254,9 +3346,11 @@ async def _relay_audio_streams(
     utt_stop_epoch: dict[str, int] = {}
     upstream_gate_speech_run: int | None = None
     upstream_gate_stop_epoch: int | None = None
+    upstream_final_seen_for_gate: bool = False
 
     def _feed_upstream_gate_pcm(pcm: bytes) -> None:
         nonlocal upstream_gate, upstream_gate_speech_run, upstream_gate_stop_epoch
+        nonlocal upstream_final_seen_for_gate
         if upstream_gate is None:
             upstream_gate = AudioGatePipeline(settings=audio_cfg)
             if last_state_ctrl is not None:
@@ -3265,20 +3359,32 @@ async def _relay_audio_streams(
             if ev.kind in {"speech_start", "barge_in"}:
                 upstream_gate_speech_run = ctx.hub.active_run_id()
                 upstream_gate_stop_epoch = ctx.hub.stop_epoch
+                upstream_final_seen_for_gate = False
+            elif (
+                ev.kind == "utterance_end"
+                and upstream_final_seen_for_gate
+                and not upstream_open_uids
+            ):
+                upstream_gate_speech_run = None
+                upstream_gate_stop_epoch = None
+                upstream_final_seen_for_gate = False
 
     def _feed_upstream_gate_ctrl(ctrl: dict[str, Any]) -> None:
         nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
+        nonlocal upstream_final_seen_for_gate
         if ctrl.get("type") == "reset":
             upstream_open_uids.clear()
             utt_stop_epoch.clear()
             upstream_gate_speech_run = None
             upstream_gate_stop_epoch = None
+            upstream_final_seen_for_gate = False
         if upstream_gate is not None:
             _apply_local_audio_control(upstream_gate, ctrl)
 
     async def _client_to_upstream() -> None:
         nonlocal local_gate, in_native_mode, native_active_run_id
         nonlocal last_state_ctrl, upstream_state_synced, upstream_gate_speech_run
+        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
         while True:
             pkt = await ws.receive()
             if pkt.get("type") == "websocket.disconnect":
@@ -3312,6 +3418,8 @@ async def _relay_audio_streams(
                             carry_pcm = upstream_gate.drain_pre_onset_pcm()
                             upstream_gate.reset()
                             upstream_gate_speech_run = None
+                            upstream_gate_stop_epoch = None
+                            upstream_final_seen_for_gate = False
                 else:
                     cur_run_id = ctx.hub.active_run_id()
                     if native_active_run_id is not None and cur_run_id != native_active_run_id:
@@ -3470,6 +3578,7 @@ async def _relay_audio_streams(
 
     async def _upstream_to_client() -> None:
         nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
+        nonlocal upstream_final_seen_for_gate
         async for raw_msg in upstream:
             if isinstance(raw_msg, bytes):
                 continue
@@ -3511,11 +3620,13 @@ async def _relay_audio_streams(
             elif mtype == "transcript.final":
                 if uid_key and not parsed.get("chunk_truncated"):
                     upstream_open_uids.discard(uid_key)
-                    if not upstream_open_uids and (
-                        upstream_gate is None or not upstream_gate.has_active_speech
-                    ):
-                        upstream_gate_speech_run = None
-                        upstream_gate_stop_epoch = None
+                    if not upstream_open_uids:
+                        if upstream_gate is not None and upstream_gate.has_active_speech:
+                            upstream_final_seen_for_gate = True
+                        else:
+                            upstream_gate_speech_run = None
+                            upstream_gate_stop_epoch = None
+                            upstream_final_seen_for_gate = False
                 if not parsed.get("suppressed") and is_asr_hallucination(
                     str(parsed.get("text") or ""),
                     prompt_hints=audio_cfg.asr_suppress_prompts,
@@ -3538,10 +3649,12 @@ async def _relay_audio_streams(
                 if not upstream_open_uids:
                     upstream_gate_speech_run = None
                     upstream_gate_stop_epoch = None
+                    upstream_final_seen_for_gate = False
             elif mtype == "audio.flushed":
                 upstream_open_uids.clear()
                 upstream_gate_speech_run = None
                 upstream_gate_stop_epoch = None
+                upstream_final_seen_for_gate = False
             await _send_audio_json(ws, send_lock, parsed)
 
     t_up = asyncio.create_task(_client_to_upstream())
@@ -3559,10 +3672,13 @@ async def _run_local_asr_loop(
     ws: WebSocket,
     send_lock: asyncio.Lock,
     ctx: _UiAppContext,
+    *,
+    audio_session_id: str = "",
 ) -> None:
     """Run streaming VAD + on-device SenseVoice ASR completely locally with zero network hop."""
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
+    session_tag = audio_session_id or f"as-{secrets.token_hex(4)}"
     try:
         local_asr = await ctx.hub.get_local_asr()
     except Exception as exc:
@@ -3578,6 +3694,7 @@ async def _run_local_asr_loop(
         mtype = payload.get("type")
         if mtype == "transcript.error":
             raw_uid = payload.get("utterance_id")
+            uid_clean = str(raw_uid).strip() if raw_uid is not None else ""
             stale_err = _is_utt_stale(
                 raw_uid,
                 utt_origin_run,
@@ -3585,12 +3702,15 @@ async def _run_local_asr_loop(
                 stop_epochs=utt_stop_epoch,
                 current_stop_epoch=ctx.hub.stop_epoch,
             )
-            if raw_uid is not None:
-                uid_clean = str(raw_uid).strip()
+            if uid_clean:
                 utt_origin_run.pop(uid_clean, None)
                 utt_stop_epoch.pop(uid_clean, None)
             if not stale_err:
-                await ctx.hub.hold_barge_in(reason="error")
+                await ctx.hub.hold_barge_in(
+                    reason="error",
+                    utterance_id=uid_clean or None,
+                    audio_session_id=session_tag,
+                )
         elif mtype == "transcript.partial":
             if _is_utt_stale(
                 payload.get("utterance_id"),
@@ -3625,6 +3745,7 @@ async def _run_local_asr_loop(
             "native_audio": False,
             "asr_mode": "local",
             "flush_ack": True,
+            "audio_session_id": session_tag,
         },
     )
     try:
@@ -3677,11 +3798,12 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
         return
 
     send_lock = asyncio.Lock()
+    audio_session_id = f"as-{secrets.token_hex(4)}"
     native_utt_prefix = f"native-{secrets.token_hex(4)}-"
     client_state = ctx.hub.register_audio_client(ws, send_lock)
     try:
         if ui_cfg.voice_channel == "local":
-            await _run_local_asr_loop(ws, send_lock, ctx)
+            await _run_local_asr_loop(ws, send_lock, ctx, audio_session_id=audio_session_id)
             return
         upstream_connected = False
         try:
@@ -3695,6 +3817,7 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                         "type": "audio.ready",
                         "sample_rate": ctx.hub.audio_settings.sample_rate,
                         "native_audio": ctx.hub.native_audio_active(),
+                        "audio_session_id": audio_session_id,
                     },
                 )
                 await _relay_audio_streams(
@@ -3725,6 +3848,7 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
             send_lock,
             ctx,
             native_utt_prefix=native_utt_prefix,
+            audio_session_id=audio_session_id,
             client_state=client_state,
         )
     except WebSocketDisconnect:

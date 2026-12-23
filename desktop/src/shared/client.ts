@@ -166,12 +166,15 @@ function pcm16HasSpeechEnergy(buf: ArrayBuffer): boolean {
   return Math.sqrt(sumSq / view.length) >= 0.008;
 }
 
+let audioStreamInstanceSeq = 0;
+
 export class AudioStreamHandle {
   private ws: WebSocket | null = null;
   private disposed = false;
   private backpressureActive = false;
   private droppedSpeechUnderBackpressure = false;
   private supportsFlushAck = false;
+  private audioSessionId: string;
   private readonly openUtteranceIds = new Set<string>();
   private drainTimer: number | null = null;
   private drainPromise: Promise<void> | null = null;
@@ -186,7 +189,13 @@ export class AudioStreamHandle {
     this.wsUrl = wsUrl;
     this.cb = cb;
     this.uiToken = uiToken;
+    audioStreamInstanceSeq += 1;
+    this.audioSessionId = `hud-as-${Date.now().toString(36)}-${audioStreamInstanceSeq}`;
     this.open();
+  }
+
+  getSessionId(): string {
+    return this.audioSessionId;
   }
 
   private open(): void {
@@ -238,6 +247,9 @@ export class AudioStreamHandle {
           : baseUtteranceId;
       if (mtype === "audio.ready") {
         this.supportsFlushAck = msg.flush_ack === true || msg.asr_mode === "local";
+        if (typeof msg.audio_session_id === "string" && msg.audio_session_id.trim()) {
+          this.audioSessionId = msg.audio_session_id.trim().slice(0, 64);
+        }
         this.cb.onReady();
       } else if (mtype === "audio.flushed") {
         if (this.drainTimer !== null) {
@@ -705,7 +717,12 @@ export class MySkyHudClient {
     return this.sendJson({ type: "task.steer", text: clean });
   }
 
-  partialSteer(text: string, utteranceId?: string, stopEpoch?: number): boolean {
+  partialSteer(
+    text: string,
+    utteranceId?: string,
+    stopEpoch?: number,
+    audioSessionId?: string,
+  ): boolean {
     const clean = text.trim();
     if (!clean) return false;
     const uid = (utteranceId || "").trim();
@@ -714,6 +731,8 @@ export class MySkyHudClient {
     if (typeof stopEpoch === "number" && Number.isInteger(stopEpoch) && stopEpoch >= 0) {
       payload.stop_epoch = stopEpoch;
     }
+    const sid = (audioSessionId || "").trim().slice(0, 64);
+    if (sid) payload.audio_session_id = sid;
     return this.sendJson(payload);
   }
 

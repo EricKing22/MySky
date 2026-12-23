@@ -834,6 +834,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           markUtteranceSettled(payload.utteranceId);
         } else if (payload.chunkTruncated) {
           poisonedUnidentifiedRef.current = true;
+        } else {
+          poisonedUnidentifiedRef.current = false;
         }
         return;
       }
@@ -1641,7 +1643,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             }
             effectiveUid = activeAnonPartialUidRef.current;
           }
-          if (clientRef.current?.partialSteer(text, effectiveUid, uttStopEpoch)) {
+          const audioSessionId = handle?.getSessionId() ?? audioStreamRef.current?.getSessionId();
+          if (clientRef.current?.partialSteer(text, effectiveUid, uttStopEpoch, audioSessionId)) {
             lastPartialSteerTextRef.current.set(previewKey, text);
             while (lastPartialSteerTextRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
               const oldestKey = lastPartialSteerTextRef.current.keys().next().value;

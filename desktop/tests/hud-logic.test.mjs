@@ -5703,13 +5703,59 @@ test("MySkyHudClient.partialSteer sends exact task.partial_steer wire payload", 
     assert.equal(client.partialSteer("点击确认"), true);
     assert.equal(client.partialSteer("带代次点击", "utt-2", 3), true);
     assert.equal(client.partialSteer("非法代次忽略", "utt-3", -1), true);
+    assert.equal(client.partialSteer("带音频会话点击", "1", 2, "as-deadbeef"), true);
     assert.deepEqual(sent, [
       { type: "task.partial_steer", text: "点击搜索框", utterance_id: "utt-1" },
       { type: "task.partial_steer", text: "点击确认" },
       { type: "task.partial_steer", text: "带代次点击", utterance_id: "utt-2", stop_epoch: 3 },
       { type: "task.partial_steer", text: "非法代次忽略", utterance_id: "utt-3" },
+      {
+        type: "task.partial_steer",
+        text: "带音频会话点击",
+        utterance_id: "1",
+        stop_epoch: 2,
+        audio_session_id: "as-deadbeef",
+      },
     ]);
     client.disconnect();
+
+    // AudioStreamHandle tracks per-connection audio_session_id from `audio.ready`.
+    let latestWs = null;
+    globalThis.WebSocket = class CapturingAudioWs extends FakeWebSocket {
+      constructor(url, protocols) {
+        super(url, protocols);
+        latestWs = this;
+      }
+    };
+    let readyCount = 0;
+    const stream = new AudioStreamHandle(
+      "http://127.0.0.1:8000",
+      "ws://127.0.0.1:8000/ws/hud-audio",
+      {
+        onReady() {
+          readyCount += 1;
+        },
+        onSpeechStart() {},
+        onPartial() {},
+        onFinal() {},
+        onUnavailable() {},
+        onClose() {},
+      },
+      "",
+    );
+    const initialSid = stream.getSessionId();
+    assert.ok(initialSid.startsWith("hud-as-"));
+    latestWs.onmessage({
+      data: JSON.stringify({
+        type: "audio.ready",
+        sample_rate: 16000,
+        asr_mode: "local",
+        audio_session_id: "as-1234abcd",
+      }),
+    });
+    assert.equal(readyCount, 1);
+    assert.equal(stream.getSessionId(), "as-1234abcd");
+    stream.closeImmediate();
   } finally {
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
@@ -5805,6 +5851,8 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   assert.match(hookSrc, /discardUnpromotedStreamingInit\(/);
   assert.match(hookSrc, /activeAnonPartialUidRef/);
   assert.match(hookSrc, /stopEpochIncreased/);
+  assert.match(hookSrc, /getSessionId\(\)/);
+  assert.match(hookSrc, /poisonedUnidentifiedRef\.current = false;/);
 
   const hudAppSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),

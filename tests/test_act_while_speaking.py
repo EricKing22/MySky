@@ -1841,3 +1841,260 @@ async def test_p2_1_aba_bounded_digest_set_prevents_reclick() -> None:
                 assert outcomes == ["landed", "landed", "duplicate_frame_digest"]
     finally:
         await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_rev3_p1_mid_task_error_hold_aborts_inflight_and_queued_partials(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rev 3 P1: mid-task hold_barge_in(reason=error|draft) aborts partials; speech still clicks."""
+    for reason in ("error", "draft", "speech"):
+        main_waiting = asyncio.Event()
+        partial_inflight = asyncio.Event()
+        release = asyncio.Event()
+        plan_cancelled = asyncio.Event()
+        seen_partials: list[str] = []
+
+        async def _plan(
+            ctx: TurnContext,
+            *,
+            _main: asyncio.Event = main_waiting,
+            _inflight: asyncio.Event = partial_inflight,
+            _release: asyncio.Event = release,
+            _cancelled: asyncio.Event = plan_cancelled,
+            _seen: list[str] = seen_partials,
+        ) -> DesktopAction:
+            if not ctx.streaming_partial:
+                _main.set()
+                await asyncio.sleep(10.0)
+                return DesktopAction(kind=ActionKind.DONE, reason="done")
+            _seen.append(ctx.goal)
+            if ctx.goal == "点重试按钮":
+                return DesktopAction(
+                    kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                )
+            _inflight.set()
+            try:
+                await asyncio.wait_for(_release.wait(), timeout=3.0)
+            except asyncio.CancelledError:
+                _cancelled.set()
+                raise
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+
+        rt = _StaticScreenRuntime()
+        gw_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+        )
+        gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+        gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+        ui_cfg = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="supervised", max_steps=8),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda _rt=rt: _rt,
+            state_dir=tmp_path / f"rev3_p1_{reason}",
+        )
+        ui_srv, ui_task, _ui_port = await _start_uvicorn(ui_app)
+        hub = ui_app.state.mysky_ui_hub
+        try:
+            assert await hub.start_goal("查看蓝色文件") is True
+            await asyncio.wait_for(main_waiting.wait(), timeout=2.0)
+            assert await hub.barge_in() is True
+            # 1st partial enters slow plan; 2nd partial queues behind it on the same utterance.
+            assert (
+                await hub.partial_steer(
+                    "点击打开第一个视频",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id="as-sess1",
+                )
+                is True
+            )
+            await asyncio.wait_for(partial_inflight.wait(), timeout=2.0)
+            assert (
+                await hub.partial_steer(
+                    "点击打开第一个视频然后放大",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id="as-sess1",
+                )
+                is True
+            )
+            rid = hub.status_dict()["run_id"]
+            assert await hub.hold_barge_in(run_id=rid, reason=reason, require_run_id=True) is True
+            await asyncio.sleep(0.12)
+            release.set()
+            await asyncio.sleep(0.35)
+
+            st = hub.status_dict()
+            assert st["active"] is True
+            assert st["barge_in"] is True
+            if reason == "speech":
+                assert rt.buttons[0].clicked_count >= 1
+            else:
+                assert rt.buttons[0].clicked_count == 0
+                assert plan_cancelled.is_set()
+                assert seen_partials == ["点击打开第一个视频"]
+                # Late partial of the failed utterance is rejected.
+                assert (
+                    await hub.partial_steer(
+                        "迟到的旧预览",
+                        utterance_id="1",
+                        stop_epoch=0,
+                        audio_session_id="as-sess1",
+                    )
+                    is False
+                )
+                # Next utterance in same audio session OR reopened mic session works immediately!
+                assert (
+                    await hub.partial_steer(
+                        "点重试按钮",
+                        utterance_id="2",
+                        stop_epoch=0,
+                        audio_session_id="as-sess1",
+                    )
+                    is True
+                )
+                for _ in range(30):
+                    if rt.buttons[0].clicked_count >= 1:
+                        break
+                    await asyncio.sleep(0.05)
+                assert rt.buttons[0].clicked_count == 1
+                assert (
+                    await hub.partial_steer(
+                        "重开麦第一句",
+                        utterance_id="1",
+                        stop_epoch=0,
+                        audio_session_id="as-sess2",
+                    )
+                    is True
+                )
+        finally:
+            release.set()
+            await hub.stop_goal()
+            await _stop_uvicorn(ui_srv, ui_task)
+            await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_rev3_p2_mic_reopen_after_stop_accepts_reused_utterance_id_1(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rev 3 P2: after Esc/stop, reopened /ws/hud-audio session reusing utterance_id='1' works."""
+
+    async def _plan(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    rt = _StaticScreenRuntime()
+    gw_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=_CallbackPlanner(_plan))
+    gw_srv, gw_task, gw_port = await _start_uvicorn(gw_app)
+    ui_cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=8),
+        gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+    )
+    ui_app = create_ui_app(
+        ui_cfg,
+        virtual_runtime=True,
+        runtime_factory=lambda: rt,
+        state_dir=tmp_path / "rev3_p2",
+        local_asr=MockASRBackend(["第一句", "第二句"]),
+    )
+    ui_srv, ui_task, ui_port = await _start_uvicorn(ui_app)
+    try:
+        token = ui_app.state.mysky_ui_token
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ui_port}",
+            headers={UI_TOKEN_HEADER: token},
+            trust_env=False,
+        ) as http:
+            # 1. First /ws/hud-audio session reports a fresh `audio_session_id`.
+            t1 = (await http.post("/api/ws-ticket", json={"scope": "audio"})).json()["ticket"]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
+                subprotocols=["mysky.ui.v1", f"mysky-ticket.{t1}"],
+            ) as a1:
+                ready1 = json.loads(await a1.recv())
+                assert ready1["type"] == "audio.ready"
+                sid1 = str(ready1.get("audio_session_id") or "")
+                assert sid1.startswith("as-")
+
+            hub = ui_app.state.mysky_ui_hub
+            assert (
+                await hub.partial_steer(
+                    "停一下点第一个视频",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id=sid1,
+                )
+                is True
+            )
+            for _ in range(40):
+                if rt.buttons[0].clicked_count >= 1:
+                    break
+                await asyncio.sleep(0.05)
+            assert rt.buttons[0].clicked_count == 1
+
+            # 2. User presses Esc / stop_goal -> stop_epoch becomes 1.
+            assert await hub.stop_goal("esc_key") is True
+            assert hub.status_dict()["stop_epoch"] == 1
+
+            # Late stale partial from session 1 is rejected (with old epoch OR omitted epoch).
+            assert (
+                await hub.partial_steer(
+                    "迟到预览",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id=sid1,
+                )
+                is False
+            )
+            assert (
+                await hub.partial_steer(
+                    "无代次迟到预览",
+                    utterance_id="1",
+                    audio_session_id=sid1,
+                )
+                is False
+            )
+
+            # 3. Reopened /ws/hud-audio gets a distinct `audio_session_id`; reusing utterance_id="1"
+            #    at stop_epoch=1 is ACCEPTED immediately and clicks!
+            t2 = (await http.post("/api/ws-ticket", json={"scope": "audio"})).json()["ticket"]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
+                subprotocols=["mysky.ui.v1", f"mysky-ticket.{t2}"],
+            ) as a2:
+                ready2 = json.loads(await a2.recv())
+                sid2 = str(ready2.get("audio_session_id") or "")
+                assert sid2.startswith("as-") and sid2 != sid1
+
+            assert (
+                await hub.partial_steer(
+                    "停下点左边按钮",
+                    utterance_id="1",
+                    stop_epoch=1,
+                    audio_session_id=sid2,
+                )
+                is True
+            )
+            for _ in range(40):
+                if rt.buttons[0].clicked_count >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            assert rt.buttons[0].clicked_count == 2
+            await hub.stop_goal()
+    finally:
+        await _stop_uvicorn(ui_srv, ui_task)
+        await _stop_uvicorn(gw_srv, gw_task)

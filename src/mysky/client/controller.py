@@ -175,11 +175,13 @@ class _RunToken:
         self._signal_steer_wakeup()
         return True
 
-    def hold_barge_in(self) -> bool:
+    def hold_barge_in(self, *, invalidate_partials: bool = False) -> bool:
         with self._state_lock:
             if self.flag.is_set() or not self.barge_in_active:
                 return False
             self.barge_in_hold = True
+            if invalidate_partials:
+                self._invalidate_partials_locked()
         self._signal_steer_wakeup()
         return True
 
@@ -750,13 +752,15 @@ class MySkyController:
                 return
         _do_reset()
 
-    def hold_barge_in(self) -> bool:
+    def hold_barge_in(self, *, invalidate_partials: bool = False) -> bool:
         """Hold an active barge-in pause so auto-resume waits for explicit user action."""
         with self._lock:
+            if invalidate_partials:
+                self._prestart_partial = None
             token = self._active_token
         if token is None:
             return False
-        return token.hold_barge_in()
+        return token.hold_barge_in(invalidate_partials=invalidate_partials)
 
     def resume_after_barge_in(self) -> bool:
         """Resume an active run that was paused via `barge_in()`."""
