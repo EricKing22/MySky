@@ -412,6 +412,7 @@ code, pre, kbd {
   box-shadow: var(--shadow-lg);
   overflow: hidden;
   text-align: left;
+  scroll-margin-top: 88px;
 }
 
 .video-chrome {
@@ -803,94 +804,6 @@ code, pre, kbd {
   background: var(--ink);
   color: #ffffff;
   box-shadow: 0 4px 12px rgba(11, 17, 24, 0.14);
-}
-
-/* Act-While-Speaking Spotlight Banner */
-.aws-spotlight {
-  margin-top: 26px;
-  padding: 20px 24px;
-  border-radius: 20px;
-  background: linear-gradient(135deg, #090f14 0%, #0d1d1c 56%, #0b161b 100%);
-  border: 1.5px solid rgba(52, 211, 153, 0.42);
-  box-shadow: 0 14px 36px rgba(5, 150, 105, 0.12);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  flex-wrap: wrap;
-}
-
-.aws-spot-left {
-  flex: 1 1 460px;
-  min-width: 0;
-}
-
-.aws-spot-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  color: #ecfdf5;
-  background: rgba(16, 185, 129, 0.24);
-  border: 1px solid rgba(52, 211, 153, 0.55);
-  padding: 3px 10px;
-  border-radius: 999px;
-}
-
-.aws-spot-title {
-  margin-top: 9px;
-  font-family: var(--font-display);
-  font-size: clamp(1.18rem, 1.9vw, 1.45rem);
-  font-weight: 850;
-  letter-spacing: -0.02em;
-  color: #ffffff;
-  line-height: 1.25;
-}
-
-.aws-spot-desc {
-  margin-top: 6px;
-  font-size: 13.5px;
-  color: #cbd5e1;
-  line-height: 1.56;
-  max-width: 640px;
-}
-
-.aws-spot-metrics {
-  display: flex;
-  align-items: stretch;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.aws-stat {
-  min-width: 112px;
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(52, 211, 153, 0.24);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 3px;
-}
-
-.aws-stat-val {
-  font-family: var(--font-mono);
-  font-size: 20px;
-  font-weight: 800;
-  color: var(--emerald-glow);
-  line-height: 1.1;
-}
-
-.aws-stat-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: #cbd5e1;
-  line-height: 1.25;
 }
 
 .demo-card.featured-aws {
@@ -2071,16 +1984,6 @@ code, pre, kbd {
     justify-content: flex-start;
   }
 
-  .aws-spot-metrics {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .aws-stat {
-    min-width: 0;
-  }
-
   .controls-left {
     position: static;
   }
@@ -2135,6 +2038,11 @@ code, pre, kbd {
   .video-stage {
     aspect-ratio: auto;
     min-height: 280px;
+  }
+
+  .video-stage.has-video {
+    aspect-ratio: 16 / 9;
+    min-height: 0;
   }
 
   .video-slate {
