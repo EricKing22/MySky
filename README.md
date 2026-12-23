@@ -13,7 +13,7 @@
 <p>
   <a href="https://ericking22.github.io/MySky/"><img src="https://img.shields.io/badge/Project%20Page-MySky-059669?style=flat-square" alt="Project Page"></a>
   <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f"><img src="https://img.shields.io/badge/Hugging%20Face-MySky%20Collection-FFD21E?style=flat-square&logo=huggingface&logoColor=111827" alt="Hugging Face MySky Collection"></a>
-  <a href="https://huggingface.co/syding9/MySky-9B-v1"><img src="https://img.shields.io/badge/Model-MySky--9B--v1-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v1"></a>
+  <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#models"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="Technical Report Coming Soon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS and Linux">
@@ -25,6 +25,7 @@
 
 <p>
   <sub>
+    <a href="#demos">Demos</a> &nbsp;·&nbsp;
     <a href="#models">Models</a> &nbsp;·&nbsp;
     <a href="#why-mysky">Why MySky</a> &nbsp;·&nbsp;
     <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
@@ -52,16 +53,43 @@
 
 ## News
 
-- **`[2026-12]`** Released merged full weights for **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
+- **`[2026-12]`** Released merged full weights for **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)** (upgraded Chinese GUI grounding, zero-`<think>` low-latency execution, and stronger multi-step autonomy) alongside **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
 - **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device SenseVoice ASR, and local `SafetyGuard` under MIT.
-- **`[Upcoming]`** **`MySky-9B-v2`** (long-horizon multi-step upgrade) and the Technical Report are coming soon.
+- **`[Upcoming]`** Technical Report (arXiv) is coming soon.
+
+## Demos
+
+Unedited **1× real-device Apple Silicon macOS** recordings showing the floating HUD capsule, centered live voice subtitle, emerald cursor, and native `skydive_17` atomic action trace side by side (on-device SenseVoice ASR, 0 cloud audio upload):
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-interrupt">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="MySky 1x Real-Device Demo 1: Live Voice Interruption on Bilibili" width="100%">
+      </a>
+      <br>
+      <strong>01 · Live Voice Interruption (1× Unedited)</strong><br>
+      <sub>Searches Bilibili for <em>"具身智能"</em>, scrolls the feed, and pivots mid-scroll via on-device SenseVoice barge-in (<em>"停一下，别往下滚了，点击打开第一个视频。"</em>) with instant <code>response.cancel</code> (<strong>9 steps · p50 315.8 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-interrupt">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-voice-interrupt.mp4">Direct 1× MP4</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-actions">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="MySky 1x Real-Device Demo 2: Autonomous Multi-Step Atomic Actions on Bilibili" width="100%">
+      </a>
+      <br>
+      <strong>02 · Autonomous Atomic Actions (1× Unedited)</strong><br>
+      <sub>End-to-end pure-vision run searching Bilibili for <em>"具身智能机器人"</em>, opening the top video, and finishing with a clean <code>stop</code> while streaming 1-line <code>skydive_17</code> actions (<strong>7 steps · p50 313.7 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-actions">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-atomic-actions.mp4">Direct 1× MP4</a></sub>
+    </td>
+  </tr>
+</table>
 
 ## Models
 
 | Model | Status | Highlights | Weights |
 | :--- | :---: | :--- | :---: |
-| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | Available | Locally deployable 9B full-duplex model (`skydive_17`), stable for everyday desktop tasks | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
-| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | Coming&nbsp;Soon | Stronger long-horizon multi-step execution and complex desktop reliability | [Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) |
+| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | Available&nbsp;(Recommended) | Merged 9B full-duplex weights (`skydive_17`), stronger Chinese GUI grounding, zero-`<think>` low latency, and reliable multi-step autonomy | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v2) |
+| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | Available | Baseline merged 9B full-duplex checkpoint (`skydive_17`), suitable for everyday desktop tasks and custom fine-tuning | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
 
 ## Why MySky
 
@@ -112,7 +140,7 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### 2. Connect Your Local `MySky-9B-v1` Server
+### 2. Connect Your Local `MySky-9B-v2` Server
 
 Point the gateway at your local `vLLM-Omni` realtime server (all endpoints are injected via `MYSKY_*` environment variables):
 
@@ -120,7 +148,7 @@ Point the gateway at your local `vLLM-Omni` realtime server (all endpoints are i
 # Terminal 1: start local gateway (default provider=duplex)
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
-export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v1"
+export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
 
 # Terminal 2: launch desktop client (keep MYSKY_VIRTUAL=1 first for safe sandbox dry-run)

@@ -13,7 +13,7 @@
 <p>
   <a href="https://ericking22.github.io/MySky/"><img src="https://img.shields.io/badge/Project%20Page-MySky-059669?style=flat-square" alt="项目主页"></a>
   <a href="https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f"><img src="https://img.shields.io/badge/Hugging%20Face-MySky%20Collection-FFD21E?style=flat-square&logo=huggingface&logoColor=111827" alt="Hugging Face MySky 合集"></a>
-  <a href="https://huggingface.co/syding9/MySky-9B-v1"><img src="https://img.shields.io/badge/Model-MySky--9B--v1-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v1"></a>
+  <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#开源模型"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="技术报告即将发布"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT 协议"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS 与 Linux">
@@ -25,6 +25,7 @@
 
 <p>
   <sub>
+    <a href="#真机演示">真机演示</a> &nbsp;·&nbsp;
     <a href="#开源模型">开源模型</a> &nbsp;·&nbsp;
     <a href="#为什么是-mysky">为什么是 MySky</a> &nbsp;·&nbsp;
     <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
@@ -52,16 +53,43 @@
 
 ## 最新动态
 
-- **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
+- **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)**（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
 - **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 SenseVoice 语音识别与本地 `SafetyGuard` 安全层。
-- **`[即将发布]`** **`MySky-9B-v2`**（更强长程多步能力）与技术报告正在推进，敬请期待。
+- **`[即将发布]`** 技术报告（arXiv）正在推进，敬请期待。
+
+## 真机演示
+
+以下为 **Apple Silicon macOS 1× 原速无剪辑真机实录**，同屏展示悬浮胶囊、居中实时语音字幕、翡翠绿跟随光标与原生 `skydive_17` 原子动作日志窗（100% 本机 SenseVoice 语音识别，音频零上传公网）：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-interrupt">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="MySky 1x 真机实录 Demo 1：B 站搜索滚页中途本机语音实时打断改向" width="100%">
+      </a>
+      <br>
+      <strong>01 · 语音实时打断改向（1× 原速实录）</strong><br>
+      <sub>在 B 站搜索「具身智能」并向下滚页中途，通过本机 SenseVoice 直接开口打断（<em>「停一下，别往下滚了，点击打开第一个视频。」</em>），毫秒级 <code>response.cancel</code> 急刹并直接点开首条视频（<strong>9 步 · p50 315.8 ms</strong>）。</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-interrupt">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-voice-interrupt.mp4">直链 1× MP4</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-actions">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="MySky 1x 真机实录 Demo 2：B 站纯视觉多步自主执行与原子动作日志" width="100%">
+      </a>
+      <br>
+      <strong>02 · 纯自主多步原子动作（1× 原速实录）</strong><br>
+      <sub>纯视觉一镜到底在 B 站搜索「具身智能机器人」、精准点开首条视频播放并以 <code>stop</code> 干净收尾，右上角实时滚动原始 <code>skydive_17</code> 单行原子指令（<strong>7 步 · p50 313.7 ms</strong>）。</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-actions">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-atomic-actions.mp4">直链 1× MP4</a></sub>
+    </td>
+  </tr>
+</table>
 
 ## 开源模型
 
 | 模型 | 状态 | 定位与特点 | 权重地址 |
 | :--- | :---: | :--- | :---: |
-| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | 已上线 | 本地可部署 9B 全双工模型（`skydive_17` 原子动作），稳定覆盖日常桌面任务 | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
-| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | Coming&nbsp;Soon | 强化长程多步自主执行与复杂桌面稳定性 | [MySky&nbsp;合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) |
+| <strong><code>MySky&#8209;9B&#8209;v2</code></strong> | 已上线（推荐） | 已合并 9B 全双工完整权重（`skydive_17`），中文界面理解、零冗余思考低延迟与多步自主执行全面增强 | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v2) |
+| <strong><code>MySky&#8209;9B&#8209;v1</code></strong> | 已上线 | 基础版已合并 9B 全双工权重（`skydive_17`），适合日常桌面任务与基于自有数据的继续微调 | [Hugging&nbsp;Face](https://huggingface.co/syding9/MySky-9B-v1) |
 
 ## 为什么是 MySky
 
@@ -112,7 +140,7 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### 2. 对接本地 `MySky-9B-v1` 全双工服务
+### 2. 对接本地 `MySky-9B-v2` 全双工服务
 
 所有地址与凭据均通过 `MYSKY_*` 环境变量注入，零硬编码：
 
@@ -120,7 +148,7 @@ cp .env.example .env
 # 终端 1：启动本地网关（默认 provider=duplex）
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
-export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v1"
+export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
 
 # 终端 2：启动桌面客户端（先保留 MYSKY_VIRTUAL=1 在安全虚拟沙盒中试跑）
