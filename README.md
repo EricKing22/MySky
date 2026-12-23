@@ -64,22 +64,62 @@ Unedited **1× real-device Apple Silicon macOS** recordings showing the floating
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://ericking22.github.io/MySky/#demo-interrupt">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="MySky 1x Real-Device Demo 1: Live Voice Interruption on Bilibili" width="100%">
+      <a href="https://ericking22.github.io/MySky/#demo-github">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-github-issue-steer-card.jpg" alt="Demo 01: GitHub Issue Mid-Task Voice Redirect (MySky-9B-v2)" width="100%">
       </a>
       <br>
-      <strong>01 · Live Voice Interruption (1× Unedited)</strong><br>
-      <sub>Searches Bilibili for <em>"具身智能"</em>, scrolls the feed, and pivots mid-scroll via on-device SenseVoice barge-in (<em>"停一下，别往下滚了，点击打开第一个视频。"</em>) with instant <code>response.cancel</code> (<strong>9 steps · p50 315.8 ms</strong>).</sub><br>
-      <sub><a href="https://ericking22.github.io/MySky/#demo-interrupt">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-voice-interrupt.mp4">Direct 1× MP4</a></sub>
+      <strong>01 · GitHub Issue Voice Redirect (<code>MySky-9B-v2</code> · 1×)</strong><br>
+      <sub>Enters repository Issues, pauses on voice barge-in before clicking <code>#18</code>, and pivots directly to <code>#6 audio</code> with clean <code>stop</code> (<strong>4 steps · p50 369.8 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-github">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-github-issue-steer.mp4">Direct 1× MP4</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="https://ericking22.github.io/MySky/#demo-actions">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="MySky 1x Real-Device Demo 2: Autonomous Multi-Step Atomic Actions on Bilibili" width="100%">
+      <a href="https://ericking22.github.io/MySky/#demo-interrupt">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="Demo 02: Bilibili Mid-Scroll Voice Interruption" width="100%">
       </a>
       <br>
-      <strong>02 · Autonomous Atomic Actions (1× Unedited)</strong><br>
-      <sub>End-to-end pure-vision run searching Bilibili for <em>"具身智能机器人"</em>, opening the top video, and finishing with a clean <code>stop</code> while streaming 1-line <code>skydive_17</code> actions (<strong>7 steps · p50 313.7 ms</strong>).</sub><br>
+      <strong>02 · Mid-Scroll Voice Interruption (1× Unedited)</strong><br>
+      <sub>Searches Bilibili for <em>"具身智能"</em>, scrolls the feed, and pivots mid-scroll via on-device SenseVoice with instant <code>response.cancel</code> (<strong>9 steps · p50 315.8 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-interrupt">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-voice-interrupt.mp4">Direct 1× MP4</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-pivot">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-bilibili-pivot-card.jpg" alt="Demo 03: Mid-Search Topic and Sort Pivot (MySky-9B-v2)" width="100%">
+      </a>
+      <br>
+      <strong>03 · Mid-Search Topic &amp; Sort Pivot (<code>MySky-9B-v2</code> · 1×)</strong><br>
+      <sub>Interrupts a <em>"具身智能"</em> search mid-scroll, clears the query cleanly, switches to <em>"人形机器人"</em>, and sorts by Most Played (<strong>11 steps · p50 431.3 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-pivot">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-bilibili-pivot.mp4">Direct 1× MP4</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-long-horizon">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-long-horizon-steer-card.jpg" alt="Demo 04: 100-Char Long-Horizon Prompt + Mid-Run Redirect (MySky-9B-v2)" width="100%">
+      </a>
+      <br>
+      <strong>04 · Long-Horizon Prompt + Mid-Run Redirect (<code>MySky-9B-v2</code> · 1×)</strong><br>
+      <sub>Runs 6 autonomous steps from a 100-char multi-stage prompt, then catches voice steer at Step 6 to sort by Latest and open video #1 (<strong>11 steps · p50 424.7 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-long-horizon">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-long-horizon-steer.mp4">Direct 1× MP4</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-actions">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="Demo 05: Autonomous Multi-Step Atomic Actions" width="100%">
+      </a>
+      <br>
+      <strong>05 · Autonomous Atomic Actions (1× Unedited)</strong><br>
+      <sub>End-to-end pure-vision run searching Bilibili for <em>"具身智能机器人"</em>, opening the top video, and finishing with clean <code>stop</code> (<strong>7 steps · p50 313.7 ms</strong>).</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-actions">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-atomic-actions.mp4">Direct 1× MP4</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-safety">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-safety-guard-card.jpg" alt="Demo 06: Local SafetyGuard Risk Confirmation Gate (MySky-9B-v2)" width="100%">
+      </a>
+      <br>
+      <strong>06 · Local <code>SafetyGuard</code> Confirmation Gate (<code>MySky-9B-v2</code> · 1×)</strong><br>
+      <sub>Intercepts risky <code>cmd+w</code> locally before OS dispatch with an inline <code>Reject (N) / Allow (Y)</code> card; tab stays 100% intact on deny (<strong>2 steps · p50 351.2 ms</strong>).</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-safety">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-safety-guard.mp4">Direct 1× MP4</a></sub>
     </td>
   </tr>
 </table>
