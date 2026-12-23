@@ -7,7 +7,7 @@
 
   /* ------------------------------------------------------------------------
      1. BILINGUAL I18N DICTIONARY (EN / ZH)
-     Aligned with EricKing22/MySky repository
+     Aligned with MINT-SJTU/MySky repository
      ------------------------------------------------------------------------ */
   const I18N = {
     en: {
@@ -25,7 +25,7 @@
       'hero.desc': 'Post-trained 9B vision model with native full-duplex over a persistent local WebSocket.',
       'hero.ctaDemo': 'Watch Demo',
       'hero.ctaGithub': 'GitHub',
-      'hero.ctaHf': 'Hugging Face (v1 & v2)',
+      'hero.ctaHf': 'Hugging Face',
       'hero.ctaArxiv': 'Technical Report',
       'hero.soon': 'Coming Soon',
 
@@ -60,7 +60,7 @@
       'demo.c1Stat': 'v2 · 4 steps · 370 ms',
       'demo.c1Title': 'GitHub Issue Mid-Task Voice Redirect',
       'demo.c1Desc': 'Opens repository Issues, pauses instantly on voice barge-in before clicking #18, and redirects straight to #6 audio.',
-      'demo.c1Goal': 'Open EricKing22/MySky Issues and view the first Linux X11 issue',
+      'demo.c1Goal': 'Open MySky GitHub Issues and view the first Linux X11 issue',
       'demo.c1Steer': '"Skip the Linux one — open the audio issue below instead."',
       'demo.c2Tag': 'VOICE BARGE-IN',
       'demo.c2Stat': '1x · 9 steps · 316 ms',
@@ -239,7 +239,7 @@
       'hero.desc': '基于 9B 视觉基模后训练，通过本地持久化 WebSocket 实现原生全双工。',
       'hero.ctaDemo': '查看真机演示',
       'hero.ctaGithub': 'GitHub 源码',
-      'hero.ctaHf': 'Hugging Face（v1 / v2 权重）',
+      'hero.ctaHf': 'Hugging Face',
       'hero.ctaArxiv': '技术报告',
       'hero.soon': 'Coming Soon',
 
@@ -274,7 +274,7 @@
       'demo.c1Stat': 'v2 · 4 步 · 370 ms',
       'demo.c1Title': 'GitHub Issue 中途语音换目标',
       'demo.c1Desc': '进入仓库 Issues 列表后语音瞬间打断，跳过 #18 直接精准点开 #6 audio 问题详情页并干净收尾。',
-      'demo.c1Goal': '打开 EricKing22/MySky 的 Issues，点开第一条 Linux X11 Issue',
+      'demo.c1Goal': '打开 MySky GitHub Issues，点开第一条 Linux X11 Issue',
       'demo.c1Steer': '「先停一下，别看那条 linux，帮我点开下面关于 audio 的那条。」',
       'demo.c2Tag': '滚页实时打断',
       'demo.c2Stat': '1x · 9 步 · 316 ms',
@@ -482,7 +482,7 @@
     sandbox: {
       en: [
         { type: 'comment', text: '# 1. Clone and install (Python 3.10+ & Node.js 20+)' },
-        { type: 'cmd', text: 'git clone https://github.com/EricKing22/MySky.git' },
+        { type: 'cmd', text: 'git clone https://github.com/MINT-SJTU/MySky.git' },
         { type: 'cmd', text: 'cd MySky && pip install -e ".[dev]" && cp .env.example .env' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 2. Zero-dependency virtual desktop demo & duplex bench' },
@@ -495,7 +495,7 @@
       ],
       zh: [
         { type: 'comment', text: '# 1. 拉取仓库并安装依赖（需 Python 3.10+ 与 Node.js 20+）' },
-        { type: 'cmd', text: 'git clone https://github.com/EricKing22/MySky.git' },
+        { type: 'cmd', text: 'git clone https://github.com/MINT-SJTU/MySky.git' },
         { type: 'cmd', text: 'cd MySky && pip install -e ".[dev]" && cp .env.example .env' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 2. 运行离线虚拟桌面演示与全双工基准自检（不碰真机鼠标）' },
