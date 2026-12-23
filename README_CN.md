@@ -53,31 +53,52 @@
 
 ## 最新动态
 
+- **`[2026-12]`** 重磅上线 **「边说边动」（Act-While-Speaking）** 抢先执行：依托本机 SenseVoice 实时流式字幕，MySky 在你**话还没说完前**即可抢先点击执行（中途打断提前 **+3.92 s**，空闲态起手提前 **+1.91 s**，话毕 **0 重复点击**无缝衔接）。
 - **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)**（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
 - **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 SenseVoice 语音识别与本地 `SafetyGuard` 安全层。
 - **`[即将发布]`** 技术报告（arXiv）正在推进，敬请期待。
 
 ## 真机演示
 
-以下为 **Apple Silicon macOS 1× 原速无剪辑真机实录**，同屏展示悬浮胶囊、居中实时语音字幕、翡翠绿跟随光标与原生 `skydive_17` 原子动作日志窗（100% 本机 SenseVoice 语音识别，音频零上传公网）：
+以下为 **Apple Silicon macOS 1× 原速真机实录**，同屏展示悬浮胶囊、居中实时语音字幕、翡翠绿跟随光标与原生 `skydive_17` 原子动作日志窗（100% 本机 SenseVoice 语音识别，音频零上传公网）。其中 **01–02** 带有实时阶段时间轴与标注，直观呈现 **「边说边动」**——**话还没说完，MySky 已经先出手点击了**：
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://ericking22.github.io/MySky/#demo-github">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-github-issue-steer-card.jpg" alt="Demo 01：GitHub Issue 中途语音打断换目标（MySky-9B-v2）" width="100%">
+      <a href="https://ericking22.github.io/MySky/#demo-aws-bargein">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-act-while-speaking-bargein-card.jpg" alt="Demo 01：边说边动 · 任务中途打断提前 3.92s 抢先点击" width="100%">
       </a>
       <br>
-      <strong>01 · GitHub Issue 中途语音换目标（<code>MySky-9B-v2</code> · 1×）</strong><br>
+      <strong>01 · 边说边动：任务中途打断（提前 <code>+3.92 s</code> · 1×）</strong><br>
+      <sub>执行中途语音打断，<strong>在话还没说完前提前 3.92 s 抢先点击 <code>#6 audio</code></strong>（<code>+5.82 s</code> 点击 vs <code>+9.74 s</code> 话毕），话音落定后 <strong>0 重复点击</strong>并无缝向下翻页。</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-aws-bargein">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-act-while-speaking-bargein.mp4">直链 1× MP4</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-aws-idle">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-act-while-speaking-idle-card.jpg" alt="Demo 02：边说边动 · 空闲态起手提前 1.91s 抢先点击" width="100%">
+      </a>
+      <br>
+      <strong>02 · 边说边动：空闲态直接起手（提前 <code>+1.91 s</code> · 1×）</strong><br>
+      <sub>从完全空闲桌面直接开口下达复合指令，<strong>提前 1.91 s 抢先点击 <code>#6 audio</code></strong>（<code>+6.11 s</code> 点击 vs <code>+8.02 s</code> 话毕），话毕 <strong>0 重复点击</strong>自动升格全目标并翻页。</sub><br>
+      <sub><a href="https://ericking22.github.io/MySky/#demo-aws-idle">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-act-while-speaking-idle.mp4">直链 1× MP4</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://ericking22.github.io/MySky/#demo-github">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-github-issue-steer-card.jpg" alt="Demo 03：GitHub Issue 中途语音打断换目标（MySky-9B-v2）" width="100%">
+      </a>
+      <br>
+      <strong>03 · GitHub Issue 中途语音换目标（<code>MySky-9B-v2</code> · 1×）</strong><br>
       <sub>进入公开仓库 Issues 列表后语音瞬间打断，跳过 <code>#18</code> 直接点开 <code>#6 audio</code> 详情页并干净 <code>stop</code>（<strong>4 步 · p50 369.8 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-github">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-github-issue-steer.mp4">直链 1× MP4</a></sub>
     </td>
     <td width="50%" valign="top">
       <a href="https://ericking22.github.io/MySky/#demo-interrupt">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="Demo 02：B 站搜索滚页中途本机语音实时打断改向" width="100%">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-voice-interrupt-card.jpg" alt="Demo 04：B 站搜索滚页中途本机语音实时打断改向" width="100%">
       </a>
       <br>
-      <strong>02 · B 站滚页实时打断改向（1× 原速实录）</strong><br>
+      <strong>04 · B 站滚页实时打断改向（1× 原速实录）</strong><br>
       <sub>搜索「具身智能」向下滚页中途，本机 SenseVoice 毫秒级 <code>response.cancel</code> 急刹并直接点开首条视频（<strong>9 步 · p50 315.8 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-interrupt">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-voice-interrupt.mp4">直链 1× MP4</a></sub>
     </td>
@@ -85,19 +106,19 @@
   <tr>
     <td width="50%" valign="top">
       <a href="https://ericking22.github.io/MySky/#demo-pivot">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-bilibili-pivot-card.jpg" alt="Demo 03：B 站检索中途语音清空改搜新主题并重排（MySky-9B-v2）" width="100%">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-bilibili-pivot-card.jpg" alt="Demo 05：B 站检索中途语音清空改搜新主题并重排（MySky-9B-v2）" width="100%">
       </a>
       <br>
-      <strong>03 · 检索中途彻底换词换排序（<code>MySky-9B-v2</code> · 1×）</strong><br>
+      <strong>05 · 检索中途彻底换词换排序（<code>MySky-9B-v2</code> · 1×）</strong><br>
       <sub>浏览「具身智能」中途语音换轨：回到搜索框清空旧词改搜「人形机器人」，并切换「最多播放」排序（<strong>11 步 · p50 431.3 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-pivot">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-bilibili-pivot.mp4">直链 1× MP4</a></sub>
     </td>
     <td width="50%" valign="top">
       <a href="https://ericking22.github.io/MySky/#demo-long-horizon">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-long-horizon-steer-card.jpg" alt="Demo 04：100 字超长程任务第 6 步语音打断改轨（MySky-9B-v2）" width="100%">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-long-horizon-steer-card.jpg" alt="Demo 06：100 字超长程任务第 6 步语音打断改轨（MySky-9B-v2）" width="100%">
       </a>
       <br>
-      <strong>04 · 100 字超长程任务 + 中途语音改轨（<code>MySky-9B-v2</code> · 1×）</strong><br>
+      <strong>06 · 100 字超长程任务 + 中途语音改轨（<code>MySky-9B-v2</code> · 1×）</strong><br>
       <sub>按 100 字多阶段长提示词自主连跑 6 步后，中途语音接管成功改切「最新发布」并打开首条视频（<strong>11 步 · p50 424.7 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-long-horizon">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-long-horizon-steer.mp4">直链 1× MP4</a></sub>
     </td>
@@ -105,19 +126,19 @@
   <tr>
     <td width="50%" valign="top">
       <a href="https://ericking22.github.io/MySky/#demo-actions">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="Demo 05：B 站纯视觉多步自主执行与原子动作日志" width="100%">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-atomic-actions-card.jpg" alt="Demo 07：B 站纯视觉多步自主执行与原子动作日志" width="100%">
       </a>
       <br>
-      <strong>05 · 纯自主多步原子动作（1× 原速实录）</strong><br>
+      <strong>07 · 纯自主多步原子动作（1× 原速实录）</strong><br>
       <sub>纯视觉一镜到底在 B 站搜索「具身智能机器人」、精准点开首条视频播放并以 <code>stop</code> 干净收尾（<strong>7 步 · p50 313.7 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-actions">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-atomic-actions.mp4">直链 1× MP4</a></sub>
     </td>
     <td width="50%" valign="top">
       <a href="https://ericking22.github.io/MySky/#demo-safety">
-        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-safety-guard-card.jpg" alt="Demo 06：本地 SafetyGuard 高危快捷键 Y/N 确认拦截（MySky-9B-v2）" width="100%">
+        <img src="https://raw.githubusercontent.com/EricKing22/MySky/gh-pages/assets/demo-safety-guard-card.jpg" alt="Demo 08：本地 SafetyGuard 高危快捷键 Y/N 确认拦截（MySky-9B-v2）" width="100%">
       </a>
       <br>
-      <strong>06 · 本地 <code>SafetyGuard</code> 高危确认拦截（<code>MySky-9B-v2</code> · 1×）</strong><br>
+      <strong>08 · 本地 <code>SafetyGuard</code> 高危确认拦截（<code>MySky-9B-v2</code> · 1×）</strong><br>
       <sub>模型尝试 <code>cmd+w</code> 关标签时本地毫秒拦下弹出 <code>拒绝 (N) / 允许 (Y)</code> 确认卡，拒绝后标签页 100% 完好（<strong>2 步 · p50 351.2 ms</strong>）。</sub><br>
       <sub><a href="https://ericking22.github.io/MySky/#demo-safety">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://ericking22.github.io/MySky/assets/demo-safety-guard.mp4">直链 1× MP4</a></sub>
     </td>
