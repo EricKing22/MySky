@@ -161,144 +161,194 @@
     </section>
 
     <!-- =========================================================
-         MODULE 4: 3-TAB REAL-DEVICE VIDEO DEMONSTRATIONS
+         MODULE 4: UNIFORM 2x3 REAL-DEVICE VIDEO GALLERY
          ========================================================= -->
     <section class="section" id="demo" aria-labelledby="demo-heading">
       <div class="container">
-        <div class="section-head">
-          <div class="kicker" data-i18n="demo.kicker">REAL-DEVICE DEMOS</div>
-          <h2 id="demo-heading" class="section-title" data-i18n="demo.title">Unedited 1x desktop recordings.</h2>
-          <p class="section-sub" data-i18n="demo.sub">
-            Switch scenarios below to watch unedited 1x Apple Silicon macOS runs covering voice barge-in, atomic execution, and local guardrails.
-          </p>
-        </div>
-
-        <div class="demo-tabs" role="tablist" aria-label="Real-device video demonstrations">
-          <button type="button" class="demo-tab active" role="tab" aria-selected="true" aria-controls="panel-interrupt" id="tab-interrupt" data-demo-tab="interrupt">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 2.25V13.75M4.75 5V11M11.25 4.25V11.75M2 7V9M14 6.5V9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-            </svg>
-            <span data-i18n="demo.tab1">Voice Interruption</span>
-          </button>
-          <button type="button" class="demo-tab" role="tab" aria-selected="false" aria-controls="panel-actions" id="tab-actions" data-demo-tab="actions">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2.5 4.25L6 7.75L2.5 11.25M7.5 11.25H13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span data-i18n="demo.tab2">Direct Atomic Actions</span>
-          </button>
-          <button type="button" class="demo-tab" role="tab" aria-selected="false" aria-controls="panel-safety" id="tab-safety" data-demo-tab="safety">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 2L13 4.25V7.75C13 10.95 10.9 13.3 8 14.25C5.1 13.3 3 10.95 3 7.75V4.25L8 2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/>
-              <path d="M6 8.2L7.4 9.6L10.3 6.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span data-i18n="demo.tab3">Local SafetyGuard</span>
-          </button>
-        </div>
-
-        <!-- TAB 01: VOICE INTERRUPTION -->
-        <div class="demo-panel active" id="panel-interrupt" role="tabpanel" aria-labelledby="tab-interrupt">
-          <div class="demo-copy">
-            <div class="demo-index" data-i18n="demo.p1Index">01 / VOICE INTERRUPTION</div>
-            <h3 class="demo-h3" data-i18n="demo.p1Title">Interrupt mid-scroll. Stop on the spot.</h3>
-            <p class="demo-p" data-i18n="demo.p1Desc">
-              While MySky searches Bilibili and scrolls the feed, speaking mid-action triggers on-device SenseVoice and sends `response.cancel` over the persistent WebSocket with an incremented `revision` fence, dropping stale clicks and pivoting straight to the first video.
+        <div class="demo-head-row">
+          <div class="section-head">
+            <div class="kicker" data-i18n="demo.kicker">REAL-DEVICE DEMOS</div>
+            <h2 id="demo-heading" class="section-title" data-i18n="demo.title">Unedited 1x desktop recordings.</h2>
+            <p class="section-sub" data-i18n="demo.sub">
+              Six unedited 1x Apple Silicon macOS runs with on-device SenseVoice, live emerald cursor, and atomic trace.
             </p>
-            <dl class="demo-facts">
-              <div class="fact-row">
-                <dt data-i18n="demo.p1F1K">Initial Prompt</dt>
-                <dd data-i18n="demo.p1F1V">Search "Embodied AI" on Bilibili and keep scrolling the results</dd>
-              </div>
-              <div class="fact-row">
-                <dt data-i18n="demo.p1F2K">Spoken Barge-In</dt>
-                <dd data-i18n="demo.p1F2V">"Hold on, stop scrolling, click and open the first video."</dd>
-              </div>
-              <div class="fact-row">
-                <dt data-i18n="demo.p1F3K">Measured 1x Run</dt>
-                <dd data-i18n="demo.p1F3V">Local SenseVoice + `response.cancel` · 9 steps · p50 315.8 ms · clean `stop`</dd>
-              </div>
-            </dl>
           </div>
 
-          <div class="demo-video-card">
-            <div class="video-stage compact has-video" data-video-slot="interrupt">
+          <div class="demo-filters" role="tablist" aria-label="Filter real-device demonstrations">
+            <button type="button" class="demo-filter active" role="tab" aria-selected="true" data-demo-filter="all" data-i18n="demo.filterAll">All (6)</button>
+            <button type="button" class="demo-filter" role="tab" aria-selected="false" data-demo-filter="steering" data-i18n="demo.filterSteer">Voice Steering (4)</button>
+            <button type="button" class="demo-filter" role="tab" aria-selected="false" data-demo-filter="core" data-i18n="demo.filterCore">Autonomous &amp; Safety (2)</button>
+          </div>
+        </div>
+
+        <div class="demo-grid" id="demo-grid">
+          <!-- CARD 01: GITHUB ISSUE VOICE STEERING -->
+          <article class="demo-card" id="demo-github" data-demo-cat="steering">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">01</span>
+                <span class="dc-tag" data-i18n="demo.c1Tag">GITHUB ISSUE · STEER</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c1Stat">v2 · 4 steps · 370 ms</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-github-issue-steer.mp4" poster="assets/demo-github-issue-steer-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c1Title">GitHub Issue Mid-Task Voice Redirect</h3>
+              <p class="dc-desc" data-i18n="demo.c1Desc">Opens repository Issues, pauses instantly on voice barge-in before clicking #18, and redirects straight to #6 audio.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
+                  <dd class="dc-v" data-i18n="demo.c1Goal">Open EricKing22/MySky Issues and view the first Linux X11 issue</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kSteer">Steer</dt>
+                  <dd class="dc-v" data-i18n="demo.c1Steer">"Skip the Linux one — open the audio issue below instead."</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <!-- CARD 02: BILIBILI MID-SCROLL VOICE INTERRUPTION -->
+          <article class="demo-card" id="demo-interrupt" data-demo-cat="steering">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">02</span>
+                <span class="dc-tag" data-i18n="demo.c2Tag">VOICE BARGE-IN</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c2Stat">1x · 9 steps · 316 ms</span>
+            </div>
+            <div class="dc-media">
               <video class="real-demo-video" src="assets/demo-voice-interrupt.mp4" poster="assets/demo-voice-interrupt-poster.jpg" controls playsinline preload="metadata"></video>
             </div>
-          </div>
-        </div>
-
-        <!-- TAB 02: DIRECT ATOMIC ACTIONS -->
-        <div class="demo-panel" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions">
-          <div class="demo-copy">
-            <div class="demo-index" data-i18n="demo.p2Index">02 / DIRECT ATOMIC ACTIONS</div>
-            <h3 class="demo-h3" data-i18n="demo.p2Title">Emit compact atomic lines, not verbose JSON.</h3>
-            <p class="demo-p" data-i18n="demo.p2Desc">
-              Operating on pure-vision frames with normalized `[0, 1000]` coordinates, the adapted 9B model outputs compact `skydive_17` line primitives directly (`src/mysky/skydive_dsl.py`), avoiding bloated nested tool-call schemas and sustaining ~350 ms/step across multi-step tasks.
-            </p>
-            <div class="dsl-sample" aria-label="Exact skydive_17 output from this 1x recording">
-              <div class="dsl-sample-head">
-                <span data-i18n="demo.p2SampleHdr">Exact skydive_17 Output (7 steps · p50 313.7 ms)</span>
-                <code>src/mysky/skydive_dsl.py</code>
-              </div>
-              <pre><code>move 536,104
-click
-text 具身智能机器人
-press enter
-sleep 500
-move 163,353
-click
-sleep 500
-stop</code></pre>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c2Title">Interrupt Mid-Scroll, Pivot on the Spot</h3>
+              <p class="dc-desc" data-i18n="demo.c2Desc">On-device SenseVoice sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
+                  <dd class="dc-v" data-i18n="demo.c2Goal">Search "Embodied AI" on Bilibili and keep scrolling the feed</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kSteer">Steer</dt>
+                  <dd class="dc-v" data-i18n="demo.c2Steer">"Hold on, stop scrolling — click and open the first video."</dd>
+                </div>
+              </dl>
             </div>
-          </div>
+          </article>
 
-          <div class="demo-video-card">
-            <div class="video-stage compact has-video" data-video-slot="actions">
+          <!-- CARD 03: MID-SEARCH FULL TOPIC & SORT PIVOT -->
+          <article class="demo-card" id="demo-pivot" data-demo-cat="steering">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">03</span>
+                <span class="dc-tag" data-i18n="demo.c3Tag">FULL TOPIC PIVOT</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c3Stat">v2 · 11 steps · 431 ms</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-bilibili-pivot.mp4" poster="assets/demo-bilibili-pivot-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c3Title">Mid-Search Keyword &amp; Sort Switch</h3>
+              <p class="dc-desc" data-i18n="demo.c3Desc">Intercepts an active search, clears the query cleanly, switches to "Humanoid Robots", and sorts by Most Played.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
+                  <dd class="dc-v" data-i18n="demo.c3Goal">Search "Embodied AI" on Bilibili and scroll through results</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kSteer">Steer</dt>
+                  <dd class="dc-v" data-i18n="demo.c3Steer">"Switch to Humanoid Robots and sort by Most Played."</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <!-- CARD 04: 100-CHAR LONG-HORIZON + MID-TASK REDIRECT -->
+          <article class="demo-card" id="demo-long-horizon" data-demo-cat="steering">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">04</span>
+                <span class="dc-tag" data-i18n="demo.c4Tag">LONG-HORIZON · STEER</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c4Stat">v2 · 11 steps · 425 ms</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-long-horizon-steer.mp4" poster="assets/demo-long-horizon-steer-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c4Title">Long-Horizon Prompt + Mid-Run Redirect</h3>
+              <p class="dc-desc" data-i18n="demo.c4Desc">Executes 6 steps from a 100-char multi-stage prompt, then catches voice steer at Step 6 to sort by Latest and open video #1.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
+                  <dd class="dc-v" data-i18n="demo.c4Goal">Search → Most Played → scroll → open top video → browse comments</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kSteer">Steer</dt>
+                  <dd class="dc-v" data-i18n="demo.c4Steer">"Skip comments — switch to Latest and open the first video."</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <!-- CARD 05: AUTONOMOUS ATOMIC ACTIONS -->
+          <article class="demo-card" id="demo-actions" data-demo-cat="core">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">05</span>
+                <span class="dc-tag neutral" data-i18n="demo.c5Tag">ATOMIC ACTIONS</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c5Stat">1x · 7 steps · 314 ms</span>
+            </div>
+            <div class="dc-media">
               <video class="real-demo-video" src="assets/demo-atomic-actions.mp4" poster="assets/demo-atomic-actions-poster.jpg" controls playsinline preload="metadata"></video>
             </div>
-          </div>
-        </div>
-
-        <!-- TAB 03: LOCAL SAFETYGUARD -->
-        <div class="demo-panel" id="panel-safety" role="tabpanel" aria-labelledby="tab-safety">
-          <div class="demo-copy">
-            <div class="demo-index" data-i18n="demo.p3Index">03 / LOCAL SAFETYGUARD</div>
-            <h3 class="demo-h3" data-i18n="demo.p3Title">OS-level guardrails always run locally.</h3>
-            <p class="demo-p" data-i18n="demo.p3Desc">
-              Because the 9B model runs locally, screens and files never need to cross the public internet. `SafetyGuard` (`src/mysky/safety.py`) adds deterministic local protection before Quartz or X11 dispatch: protected windows auto-pause, destructive steps require `Y / N`, and `Cmd+Shift+Esc` stops everything immediately.
-            </p>
-            <dl class="demo-facts">
-              <div class="fact-row">
-                <dt data-i18n="demo.p3F1K">Protected Apps</dt>
-                <dd data-i18n="demo.p3F1V">System Settings, Keychain, Passwords, 1Password, Bitwarden (Bundle ID + title)</dd>
-              </div>
-              <div class="fact-row">
-                <dt data-i18n="demo.p3F2K">Risk Gate</dt>
-                <dd data-i18n="demo.p3F2V">Inline `Y / N` confirmation for destructive hotkeys, shell commands, or flagged steps</dd>
-              </div>
-              <div class="fact-row">
-                <dt data-i18n="demo.p3F3K">Loop Protection</dt>
-                <dd data-i18n="demo.p3F3V">4-way unchanged-frame &amp; oscillating-scroll guard + global `Cmd+Shift+Esc`</dd>
-              </div>
-            </dl>
-          </div>
-
-          <div class="demo-video-card">
-            <div class="video-stage compact" data-video-slot="safety" data-video-src="assets/demo-safety-guard.mp4">
-              <div class="video-slate compact">
-                <div class="slate-glow" aria-hidden="true"></div>
-                <div class="slate-logo small">
-                  <img src="mark.svg" width="44" height="36" alt="">
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c5Title">Autonomous 1-Line Atomic Execution</h3>
+              <p class="dc-desc" data-i18n="demo.c5Desc">Pure-vision multi-step run emitting compact skydive_17 line primitives instead of verbose JSON tool-call schemas.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
+                  <dd class="dc-v" data-i18n="demo.c5Goal">Search "Embodied AI Robot" on Bilibili and open the first video</dd>
                 </div>
-                <div class="slate-title small" data-i18n="demo.p3VidTitle">1x Recording · Local SafetyGuard &amp; Stop</div>
-                <p class="slate-sub small" data-i18n="demo.p3VidSub">Protected app auto-pause, destructive Y/N gate, and instant emergency stop.</p>
-                <div class="slate-pill compact">
-                  <span class="slate-dot" aria-hidden="true"></span>
-                  <span data-i18n="video.pendingSlot">Recording pending upload</span>
-                  <code class="slate-file">assets/demo-safety-guard.mp4</code>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kTrace">Trace</dt>
+                  <dd class="dc-v" data-i18n="demo.c5Trace">move 536,104 · click · text · press enter · click · stop</dd>
                 </div>
-              </div>
+              </dl>
             </div>
-          </div>
+          </article>
+
+          <!-- CARD 06: LOCAL SAFETYGUARD CONFIRMATION -->
+          <article class="demo-card" id="demo-safety" data-demo-cat="core">
+            <div class="dc-head">
+              <div class="dc-head-left">
+                <span class="dc-num">06</span>
+                <span class="dc-tag warn" data-i18n="demo.c6Tag">LOCAL SAFETYGUARD</span>
+              </div>
+              <span class="dc-stat" data-i18n="demo.c6Stat">v2 · 2 steps · 351 ms</span>
+            </div>
+            <div class="dc-media">
+              <video class="real-demo-video" src="assets/demo-safety-guard.mp4" poster="assets/demo-safety-guard-poster.jpg" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="dc-body">
+              <h3 class="dc-title" data-i18n="demo.c6Title">Local Y/N Gate Blocks Risky Hotkeys</h3>
+              <p class="dc-desc" data-i18n="demo.c6Desc">Intercepts cmd+w locally before OS dispatch, prompts Reject (N) / Allow (Y), and keeps the browser tab 100% intact.</p>
+              <dl class="dc-meta">
+                <div class="dc-row">
+                  <dt class="dc-k" data-i18n="demo.kTrigger">Trigger</dt>
+                  <dd class="dc-v" data-i18n="demo.c6Trigger">Open GitHub Issues, then press Command+W to close the tab</dd>
+                </div>
+                <div class="dc-row">
+                  <dt class="dc-k accent" data-i18n="demo.kGuard">Guard</dt>
+                  <dd class="dc-v" data-i18n="demo.c6Guard">SafetyGuard pauses → user denies (N) → 0 destructive OS events</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
         </div>
       </div>
     </section>

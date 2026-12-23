@@ -47,41 +47,51 @@
 
       'demo.kicker': 'REAL-DEVICE DEMOS',
       'demo.title': 'Unedited 1x desktop recordings.',
-      'demo.sub': 'Unedited 1x macOS runs: voice barge-in, atomic actions, and local guardrails.',
-      'demo.tab1': 'Voice Interruption',
-      'demo.tab2': 'Direct Atomic Actions',
-      'demo.tab3': 'Local SafetyGuard',
-
-      'demo.p1Index': '01 / VOICE INTERRUPTION',
-      'demo.p1Title': 'Interrupt mid-scroll. Stop on the spot.',
-      'demo.p1Desc': 'Speak mid-action to cancel immediately and pivot to the new target.',
-      'demo.p1F1K': 'Initial Prompt',
-      'demo.p1F1V': 'Search "Embodied AI" on Bilibili and scroll results',
-      'demo.p1F2K': 'Voice Barge-In',
-      'demo.p1F2V': '"Stop scrolling, open the first video."',
-      'demo.p1F3K': '1x Measured',
-      'demo.p1F3V': '9 steps · p50 315.8 ms · on-device SenseVoice',
-      'demo.p1VidTitle': '1x Recording · Voice Barge-In',
-      'demo.p1VidSub': 'Real macOS capture with local voice preemption.',
-
-      'demo.p2Index': '02 / DIRECT ATOMIC ACTIONS',
-      'demo.p2Title': 'Emit 1-line actions, not bulky JSON.',
-      'demo.p2Desc': 'Compact 1-line atomic primitives replace verbose tool-call JSON for ~350 ms steps.',
-      'demo.p2SampleHdr': 'Recorded Output (7 steps · p50 313.7 ms)',
-      'demo.p2VidTitle': '1x Recording · Atomic Actions',
-      'demo.p2VidSub': 'Unedited multi-step macOS run.',
-
-      'demo.p3Index': '03 / LOCAL SAFETYGUARD',
-      'demo.p3Title': 'OS-level guardrails stay local.',
-      'demo.p3Desc': 'Deterministic local checks run before OS input, independent of prompts.',
-      'demo.p3F1K': 'Protected Apps',
-      'demo.p3F1V': 'Settings, Keychain, 1Password, Bitwarden',
-      'demo.p3F2K': 'Risk Gate',
-      'demo.p3F2V': 'Inline Y / N prompt before destructive steps',
-      'demo.p3F3K': 'Emergency Stop',
-      'demo.p3F3V': 'Loop breaker + global `Cmd+Shift+Esc`',
-      'demo.p3VidTitle': '1x Recording · Local SafetyGuard',
-      'demo.p3VidSub': 'Auto-pause, Y/N confirmation, and instant stop.',
+      'demo.sub': 'Six unedited 1x Apple Silicon macOS runs with on-device SenseVoice, emerald cursor, and atomic trace.',
+      'demo.filterAll': 'All (6)',
+      'demo.filterSteer': 'Voice Steering (4)',
+      'demo.filterCore': 'Autonomous & Safety (2)',
+      'demo.kGoal': 'Goal',
+      'demo.kSteer': 'Steer',
+      'demo.kTrace': 'Trace',
+      'demo.kTrigger': 'Trigger',
+      'demo.kGuard': 'Guard',
+      'demo.c1Tag': 'GITHUB ISSUE · STEER',
+      'demo.c1Stat': 'v2 · 4 steps · 370 ms',
+      'demo.c1Title': 'GitHub Issue Mid-Task Voice Redirect',
+      'demo.c1Desc': 'Opens repository Issues, pauses instantly on voice barge-in before clicking #18, and redirects straight to #6 audio.',
+      'demo.c1Goal': 'Open EricKing22/MySky Issues and view the first Linux X11 issue',
+      'demo.c1Steer': '"Skip the Linux one — open the audio issue below instead."',
+      'demo.c2Tag': 'VOICE BARGE-IN',
+      'demo.c2Stat': '1x · 9 steps · 316 ms',
+      'demo.c2Title': 'Interrupt Mid-Scroll, Pivot on the Spot',
+      'demo.c2Desc': 'On-device SenseVoice sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.',
+      'demo.c2Goal': 'Search "Embodied AI" on Bilibili and keep scrolling the feed',
+      'demo.c2Steer': '"Hold on, stop scrolling — click and open the first video."',
+      'demo.c3Tag': 'FULL TOPIC PIVOT',
+      'demo.c3Stat': 'v2 · 11 steps · 431 ms',
+      'demo.c3Title': 'Mid-Search Keyword & Sort Switch',
+      'demo.c3Desc': 'Intercepts an active search, clears the query cleanly, switches to "Humanoid Robots", and sorts by Most Played.',
+      'demo.c3Goal': 'Search "Embodied AI" on Bilibili and scroll through results',
+      'demo.c3Steer': '"Switch to Humanoid Robots and sort by Most Played."',
+      'demo.c4Tag': 'LONG-HORIZON · STEER',
+      'demo.c4Stat': 'v2 · 11 steps · 425 ms',
+      'demo.c4Title': 'Long-Horizon Prompt + Mid-Run Redirect',
+      'demo.c4Desc': 'Runs 6 autonomous steps from a 100-char prompt, then catches voice steer to sort by Latest and open video #1.',
+      'demo.c4Goal': 'Search → Most Played → scroll → open top video → browse comments',
+      'demo.c4Steer': '"Skip comments — switch to Latest and open the first video."',
+      'demo.c5Tag': 'ATOMIC ACTIONS',
+      'demo.c5Stat': '1x · 7 steps · 314 ms',
+      'demo.c5Title': 'Autonomous 1-Line Atomic Execution',
+      'demo.c5Desc': 'Pure-vision multi-step run emitting compact skydive_17 line primitives instead of verbose JSON tool-call schemas.',
+      'demo.c5Goal': 'Search "Embodied AI Robot" on Bilibili and open the first video',
+      'demo.c5Trace': 'move 536,104 · click · text · press enter · click · stop',
+      'demo.c6Tag': 'LOCAL SAFETYGUARD',
+      'demo.c6Stat': 'v2 · 2 steps · 351 ms',
+      'demo.c6Title': 'Local Y/N Gate Blocks Risky Hotkeys',
+      'demo.c6Desc': 'Intercepts cmd+w locally before OS dispatch, prompts Reject (N) / Allow (Y), and keeps the browser tab 100% intact.',
+      'demo.c6Trigger': 'Open GitHub Issues, then press Command+W to close the tab',
+      'demo.c6Guard': 'SafetyGuard pauses → user denies (N) → 0 destructive OS events',
 
       'model.kicker': 'MODEL ADAPTATION & TRUE FULL-DUPLEX',
       'model.title': 'Adapting a 9B vision backbone into native full-duplex.',
@@ -250,42 +260,52 @@
       'metrics.thesisBody': 'Top 25 开源桌面项目中 88% 仍依赖云端 API，MySky 本地直出真全双工。',
 
       'demo.kicker': '真机实录演示',
-      'demo.title': '1x 原速真机演示。',
-      'demo.sub': 'Apple Silicon macOS 1x 原速实录：语音打断、原子动作与本地安全护栏。',
-      'demo.tab1': '语音实时打断',
-      'demo.tab2': '紧凑原子动作',
-      'demo.tab3': '本地安全护栏',
-
-      'demo.p1Index': '01 / 语音实时打断',
-      'demo.p1Title': '滚页中途开口，瞬间刹停。',
-      'demo.p1Desc': '滚页中途直接开口打断，瞬间急刹并转向新目标。',
-      'demo.p1F1K': '初始指令',
-      'demo.p1F1V': '在 B 站搜索「具身智能」并往下滚',
-      'demo.p1F2K': '现场语音打断',
-      'demo.p1F2V': '「停一下，别往下滚了，点击打开第一个视频。」',
-      'demo.p1F3K': '1x 实测',
-      'demo.p1F3V': '9 步 · p50 315.8 ms · 本机 SenseVoice 语音',
-      'demo.p1VidTitle': '1x 真机实录 · 语音实时打断',
-      'demo.p1VidSub': '真实 macOS 桌面下本机语音实时抢占。',
-
-      'demo.p2Index': '02 / 紧凑原子动作',
-      'demo.p2Title': '省掉冗长 JSON，直出单行动作。',
-      'demo.p2Desc': '跳过冗长 JSON 封装，直接按行输出紧凑原子动作。',
-      'demo.p2SampleHdr': '实录输出指令（7 步 · p50 313.7 ms）',
-      'demo.p2VidTitle': '1x 真机实录 · 原子动作',
-      'demo.p2VidSub': '真实 macOS 一镜到底多步执行。',
-
-      'demo.p3Index': '03 / 本地安全护栏',
-      'demo.p3Title': '安全护栏始终在本机。',
-      'demo.p3Desc': '本地确定性拦截始终在系统执行前生效，不靠提示词赌运气。',
-      'demo.p3F1K': '受保护窗口',
-      'demo.p3F1V': '系统设置、钥匙串、密码管理器自动停手',
-      'demo.p3F2K': '高危确认',
-      'demo.p3F2V': '删除与高危操作先弹 Y / N 确认',
-      'demo.p3F3K': '防循环与急停',
-      'demo.p3F3V': '自动防死循环 + 全局 `Cmd+Shift+Esc`',
-      'demo.p3VidTitle': '1x 真机实录 · 本地安全护栏',
-      'demo.p3VidSub': '敏感窗口停手、Y/N 确认与全局急停。',
+      'demo.title': '1x 原速真机演示矩阵。',
+      'demo.sub': '6 段 Apple Silicon macOS 1x 原速实录：同屏呈现本机 SenseVoice 字幕、翡翠绿光标与原生原子动作日志。',
+      'demo.filterAll': '全部实录 (6)',
+      'demo.filterSteer': '打断换指令 (4)',
+      'demo.filterCore': '自主执行与安全 (2)',
+      'demo.kGoal': '初始指令',
+      'demo.kSteer': '语音打断',
+      'demo.kTrace': '原子动作',
+      'demo.kTrigger': '触发场景',
+      'demo.kGuard': '护栏结果',
+      'demo.c1Tag': 'GITHUB ISSUE · 改向',
+      'demo.c1Stat': 'v2 · 4 步 · 370 ms',
+      'demo.c1Title': 'GitHub Issue 中途语音换目标',
+      'demo.c1Desc': '进入仓库 Issues 列表后语音瞬间打断，跳过 #18 直接精准点开 #6 audio 问题详情页并干净收尾。',
+      'demo.c1Goal': '打开 EricKing22/MySky 的 Issues，点开第一条 Linux X11 Issue',
+      'demo.c1Steer': '「先停一下，别看那条 linux，帮我点开下面关于 audio 的那条。」',
+      'demo.c2Tag': '滚页实时打断',
+      'demo.c2Stat': '1x · 9 步 · 316 ms',
+      'demo.c2Title': 'B 站滚页中途开口，瞬间刹停改点',
+      'demo.c2Desc': '本机 SenseVoice 开口即发 response.cancel 急刹，丢弃过时点击并直接打开首条目标视频播放。',
+      'demo.c2Goal': '在 B 站搜索「具身智能」并持续向下滚动浏览结果',
+      'demo.c2Steer': '「停一下，别往下滚了，点击打开第一个视频。」',
+      'demo.c3Tag': '检索彻底换词换排序',
+      'demo.c3Stat': 'v2 · 11 步 · 431 ms',
+      'demo.c3Title': '搜索中途清空旧词，改搜新主题并重排',
+      'demo.c3Desc': '浏览中途语音彻底换轨：回到搜索框清空旧词，改搜「人形机器人」并一键切换「最多播放」排序。',
+      'demo.c3Goal': '在 B 站搜索「具身智能」并向下滚动浏览列表',
+      'demo.c3Steer': '「先停一下，别看具身智能了，改成搜索人形机器人并切到最多播放。」',
+      'demo.c4Tag': '超长程 · 中途改向',
+      'demo.c4Stat': 'v2 · 11 步 · 425 ms',
+      'demo.c4Title': '100 字超长程任务第 6 步丝滑打断改轨',
+      'demo.c4Desc': '按 100 字多阶段长提示词自主连跑 6 步后，中途语音接管成功改切「最新发布」并点开最新首条视频。',
+      'demo.c4Goal': '搜具身智能 → 最多播放 → 滚页 → 打开最高播视频 → 翻看评论区',
+      'demo.c4Steer': '「先停一下，不用看评论区了，直接切到最新发布排序并打开第一条。」',
+      'demo.c5Tag': '自主多步原子动作',
+      'demo.c5Stat': '1x · 7 步 · 314 ms',
+      'demo.c5Title': '纯视觉一镜到底，直出单行原子指令',
+      'demo.c5Desc': '无需冗余 JSON 工具封装，纯视觉连续输出紧凑 skydive_17 单行动作完成搜索并点播首条视频。',
+      'demo.c5Goal': '在 B 站搜索「具身智能机器人」并点击打开第一个视频',
+      'demo.c5Trace': 'move 536,104 · click · text · press enter · click · stop',
+      'demo.c6Tag': '本地安全护栏',
+      'demo.c6Stat': 'v2 · 2 步 · 351 ms',
+      'demo.c6Title': '高危快捷键本地拦截与 Y/N 二次确认',
+      'demo.c6Desc': '模型尝试 cmd+w 关标签时本地 SafetyGuard 毫秒弹出红点确认卡，点击拒绝 (N) 后页面 100% 完好。',
+      'demo.c6Trigger': '进入 GitHub Issues 列表后尝试按下 Command+W 关闭标签页',
+      'demo.c6Guard': '本地拦截弹确认卡 → 点击拒绝 (N) → 零破坏副作用，标签页完好',
 
       'model.kicker': '模型改造与真全双工',
       'model.title': '为什么改造 9B 基模，而不是套 API 或从头训？',
@@ -722,56 +742,63 @@
   }
 
   /* ------------------------------------------------------------------------
-     7. DEMO SCENARIO TABS
+     7. DEMO GALLERY FILTERS, SINGLE-PLAYBACK MUTEX & HASH HIGHLIGHT
      ------------------------------------------------------------------------ */
   function initDemoTabs() {
-    const tabs = document.querySelectorAll('[data-demo-tab]');
-    const panels = document.querySelectorAll('.demo-panel');
+    const filterBtns = document.querySelectorAll('[data-demo-filter]');
+    const cards = document.querySelectorAll('.demo-card');
+    const allVideos = document.querySelectorAll('video.real-demo-video');
 
-    function activateTab(target) {
-      let matched = false;
-      tabs.forEach(function (btn) {
-        const on = btn.getAttribute('data-demo-tab') === target;
-        if (on) matched = true;
-        btn.classList.toggle('active', on);
-        btn.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      if (!matched) return false;
-      panels.forEach(function (panel) {
-        const on = panel.id === 'panel-' + target;
-        panel.classList.toggle('active', on);
-        if (!on) {
-          const vid = panel.querySelector('video');
-          if (vid && !vid.paused) vid.pause();
-        }
-      });
-      return true;
-    }
-
-    tabs.forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        activateTab(tab.getAttribute('data-demo-tab'));
+    allVideos.forEach(function (vid) {
+      vid.addEventListener('play', function () {
+        allVideos.forEach(function (other) {
+          if (other !== vid && !other.paused) {
+            other.pause();
+          }
+        });
       });
     });
 
-    function syncTabFromHash() {
-      const hash = (window.location.hash || '').replace(/^#/, '');
-      const map = {
-        'demo-interrupt': 'interrupt',
-        'demo-actions': 'actions',
-        'demo-safety': 'safety'
-      };
-      const target = map[hash];
-      if (target && activateTab(target)) {
-        const demoSection = document.getElementById('demo');
-        if (demoSection) {
-          demoSection.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+    function applyFilter(cat) {
+      filterBtns.forEach(function (btn) {
+        const on = btn.getAttribute('data-demo-filter') === cat;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      cards.forEach(function (card) {
+        const match = cat === 'all' || card.getAttribute('data-demo-cat') === cat;
+        card.classList.toggle('is-hidden', !match);
+        if (!match) {
+          const vid = card.querySelector('video');
+          if (vid && !vid.paused) vid.pause();
         }
-      }
+      });
     }
 
-    window.addEventListener('hashchange', syncTabFromHash);
-    syncTabFromHash();
+    filterBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        applyFilter(btn.getAttribute('data-demo-filter') || 'all');
+      });
+    });
+
+    let highlightTimer = null;
+    function syncCardFromHash() {
+      const hash = (window.location.hash || '').replace(/^#/, '');
+      if (!hash) return;
+      const targetCard = document.getElementById(hash);
+      if (!targetCard || !targetCard.classList.contains('demo-card')) return;
+      applyFilter('all');
+      cards.forEach(function (c) { c.classList.remove('is-target'); });
+      targetCard.classList.add('is-target');
+      targetCard.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'center' });
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(function () {
+        targetCard.classList.remove('is-target');
+      }, 2400);
+    }
+
+    window.addEventListener('hashchange', syncCardFromHash);
+    syncCardFromHash();
   }
 
   /* ------------------------------------------------------------------------
